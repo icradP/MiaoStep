@@ -1,0 +1,34 @@
+# Cargo and packaged applications
+/target/
+/dist/
+/build/
+*.exe
+*.dll
+*.pdb
+*.app/
+*.dmg
+*.zip
+*.res
+
+# Local profile and generated previews
+/settings.json
+/settings.*.tmp
+/MiaoStep-Actions.html
+*.preview.bmp
+/*.bmp
+*.mp4
+*.rgb
+*.bgra
+*.rgba
+*.log
+
+# Local development
+.DS_Store
+Thumbs.db
+.vs/
+.idea/
+.vscode/
+__pycache__/
+*.pyc
+.env
+.env.*

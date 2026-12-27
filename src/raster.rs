@@ -1,0 +1,498 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Orthographic CPU renderer. Sweep short tapered segments and solve per-ray
+//! depths for ellipsoids. Keep the smooth outline separate from visibility.
+#[cfg(target_arch = "x86_64")]
+mod wide;
+use crate::pose::{Vec3 as V, vec3 as v};
+#[derive(Clone, Copy)]
+pub struct Frame {
+    pub o: V,
+    pub x: V,
+    pub y: V,
+    pub z: V,
+}
+impl Frame {
+    pub fn new(o: V, transform: impl Fn(V) -> V) -> Self {
+        Self {
+            o,
+            x: transform(V::X),
+            y: transform(V::Y),
+            z: transform(V::Z),
+        }
+    }
+    pub fn dir(&self, q: V) -> V {
+        self.x * q.x + self.y * q.y + self.z * q.z
+    }
+    pub fn pos(&self, q: V) -> V {
+        self.o + self.dir(q)
+    }
+    pub fn local(&self, q: V) -> V {
+        let p = q - self.o;
+        v(self.x.dot(p), self.y.dot(p), self.z.dot(p))
+    }
+}
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Sample {
+    d: f32,
+    z: f32,
+}
+const EMPTY: Sample = Sample {
+    d: 1000.,
+    z: -1000.,
+};
+#[derive(Clone, Copy)]
+struct Pixel {
+    d: f32,
+    edge: f32,
+    z: f32,
+    color: u32,
+}
+const BLANK: Pixel = Pixel {
+    d: 1000.,
+    edge: 1000.,
+    z: -1000.,
+    color: 0,
+};
+#[inline]
+fn union(a: f32, b: f32, k: f32) -> f32 {
+    let h = (k - (a - b).abs()).max(0.);
+    a.min(b) - 0.25 * h * h / k
+}
+#[inline]
+pub fn clamp(t: f32) -> f32 {
+    t.clamp(0., 1.)
+}
+#[inline]
+pub fn smooth(t: f32) -> f32 {
+    let u = clamp(t);
+    u * u * (3. - 2. * u)
+}
+#[inline]
+pub fn mix(a: u32, b: u32, t: f32) -> u32 {
+    if t <= 0. {
+        return a;
+    }
+    if t >= 1. {
+        return b;
+    }
+    let t = (t * 256. + 0.5) as u32;
+    let rb = ((a & 0xff00ff) * (256 - t) + (b & 0xff00ff) * t) >> 8;
+    let g = ((a & 0xff00) * (256 - t) + (b & 0xff00) * t) >> 8;
+    (rb & 0xff00ff) | (g & 0xff00)
+}
+#[derive(Clone, Copy)]
+struct Box2 {
+    l: usize,
+    r: usize,
+    t: usize,
+    b: usize,
+}
+impl Box2 {
+    fn empty(n: usize) -> Self {
+        Self {
+            l: n,
+            t: n,
+            r: 0,
+            b: 0,
+        }
+    }
+    fn include(&mut self, rect: Self) {
+        self.l = self.l.min(rect.l);
+        self.r = self.r.max(rect.r);
+        self.t = self.t.min(rect.t);
+        self.b = self.b.max(rect.b);
+    }
+    fn include_ellipse(&mut self, x: f32, y: f32, rx: f32, ry: f32, n: usize) {
+        // Include partial samples at the boundary before projecting
+        // back to the output resolution.
+        self.include(Self {
+            l: ((x - rx - 1.) as usize).min(n),
+            r: ((x + rx + 2.) as usize).min(n),
+            t: ((y - ry - 1.) as usize).min(n),
+            b: ((y + ry + 2.) as usize).min(n),
+        });
+    }
+}
+pub struct Raster {
+    pub line: Option<(u32, f32)>,
+    pub n: usize,
+    pub scale: f32,
+    ox: f32,
+    oy: f32,
+    touched: Box2,
+    painted: Box2,
+    scratch: Vec<Sample>,
+    pixels: Vec<Pixel>,
+}
+impl Raster {
+    pub fn new(n: usize, span: f32, ground: f32) -> Self {
+        Self {
+            n,
+            line: None,
+            scale: n as f32 / span,
+            ox: n as f32 * 0.5 - 0.5,
+            oy: n as f32 * ground / span - 0.5,
+            touched: Box2::empty(n),
+            painted: Box2::empty(n),
+            scratch: vec![EMPTY; n * n],
+            pixels: vec![BLANK; n * n],
+        }
+    }
+    pub fn clear(&mut self) {
+        // Only the previous silhouette can contain nonblank depth.
+        let rect = std::mem::replace(&mut self.painted, Box2::empty(self.n));
+        for j in rect.t..rect.b {
+            self.pixels[j * self.n + rect.l..j * self.n + rect.r].fill(BLANK);
+        }
+    }
+    fn bounds(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) -> Box2 {
+        let s = self.scale;
+        let rect = Box2 {
+            l: ((self.ox + (x0 - 7.) * s) as usize).min(self.n),
+            r: ((self.ox + (x1 + 7.) * s + 2.) as usize).min(self.n),
+            t: ((self.oy - (y1 + 7.) * s) as usize).min(self.n),
+            b: ((self.oy - (y0 - 7.) * s + 2.) as usize).min(self.n),
+        };
+        self.touched.include(rect);
+        rect
+    }
+    #[inline]
+    fn plot(s: &mut Sample, d: f32, z: f32, k: f32) {
+        if s.d > 0. && d < s.d {
+            s.z = z;
+        } else if d <= 0. {
+            s.z = s.z.max(z);
+        }
+        s.d = union(s.d, d, k);
+    }
+    pub fn ellipsoid(&mut self, f: Frame, r: V) {
+        let (a, b, c) = (f.x / r.x, f.y / r.y, f.z / r.z);
+        let xx = a.x * a.x + b.x * b.x + c.x * c.x;
+        let yy = a.y * a.y + b.y * b.y + c.y * c.y;
+        let zz = a.z * a.z + b.z * b.z + c.z * c.z;
+        let xy = a.x * a.y + b.x * b.y + c.x * c.y;
+        let xz = a.x * a.z + b.x * b.z + c.x * c.z;
+        let yz = a.y * a.z + b.y * b.z + c.y * c.z;
+        let iz = 1. / zz;
+        let (aa, ab, bb) = (xx - xz * xz * iz, xy - xz * yz * iz, yy - yz * yz * iz);
+        let rad = r.x.max(r.y).max(r.z);
+        let rect = self.bounds(f.o.x - rad, f.o.y - rad, f.o.x + rad, f.o.y + rad);
+        let inv = 1. / self.scale;
+        for j in rect.t..rect.b {
+            let y = (self.oy - j as f32) * inv - f.o.y;
+            for i in rect.l..rect.r {
+                let x = (i as f32 - self.ox) * inv - f.o.x;
+                let gx = aa * x + ab * y;
+                let gy = ab * x + bb * y;
+                let q = (gx * x + gy * y).max(0.);
+                let d = if q < 0.0001 {
+                    -rad
+                } else {
+                    (q - q.sqrt()) / (gx * gx + gy * gy).sqrt()
+                };
+                let z = f.o.z - (xz * x + yz * y) * iz + ((1. - q) * iz).max(0.).sqrt();
+                Self::plot(&mut self.scratch[j * self.n + i], d, z, 0.25);
+            }
+        }
+    }
+    // Project the conical envelope, then maximize z(t)+sqrt(r(t)^2-distance(t)^2)
+    // along the segment, including the two ball caps. This keeps a paw above
+    // the floor and hides the far half of the tail when the cat turns.
+    pub fn sweep(&mut self, a: V, ra: f32, b: V, rb: f32, k: f32) {
+        self.sweep_rays::<true>(a, ra, b, rb, k)
+    }
+
+    fn sweep_rays<const PACKED: bool>(&mut self, a: V, ra: f32, b: V, rb: f32, k: f32) {
+        let rect = self.bounds(
+            (a.x - ra).min(b.x - rb),
+            (a.y - ra).min(b.y - rb),
+            (a.x + ra).max(b.x + rb),
+            (a.y + ra).max(b.y + rb),
+        );
+        let inv = 1. / self.scale;
+        let delta = b - a;
+        let dr = rb - ra;
+        let l2 = delta.x * delta.x + delta.y * delta.y;
+        let c = l2 - dr * dr;
+        let il = 1. / l2.max(0.000001);
+        let tilt = dr / c.max(0.000001).sqrt();
+        let slope = delta.z / (c * (c + delta.z * delta.z)).max(0.000001).sqrt();
+        for j in rect.t..rect.b {
+            let y = (self.oy - j as f32) * inv - a.y;
+            let start = rect.l;
+            #[cfg(target_arch = "x86_64")]
+            let start = if PACKED && c > 0.00001 {
+                let row = &mut self.scratch[j * self.n + start..j * self.n + rect.r];
+                let groups = row.as_chunks_mut::<4>().0;
+                // SAFETY: SSE2 is part of the x86-64 baseline.
+                unsafe {
+                    wide::sweep(
+                        groups, start, self.ox, inv, a, ra, delta, dr, y, l2, c, il, tilt, slope, k,
+                    );
+                }
+                start + 4 * groups.len()
+            } else {
+                start
+            };
+            for i in start..rect.r {
+                let x = (i as f32 - self.ox) * inv - a.x;
+                let p2 = x * x + y * y;
+                let dot = x * delta.x + y * delta.y;
+                let t = if c > 0.00001 {
+                    clamp((dot + tilt * (p2 * l2 - dot * dot).max(0.).sqrt()) * il)
+                } else if dr > 0. {
+                    1.
+                } else {
+                    0.
+                };
+                let d = (p2 + t * (l2 * t - 2. * dot)).max(0.).sqrt() - ra - dr * t;
+                if d > 6.5 {
+                    continue;
+                }
+                let mut z = a.z + delta.z * t;
+                if d <= 0. {
+                    let base = ra * ra - p2;
+                    let bb = dot + ra * dr;
+                    if c > 0.00001 {
+                        let mid = bb / c;
+                        let h2 = (base + mid * bb).max(0.);
+                        let u = clamp(mid + slope * h2.sqrt());
+                        z = a.z + delta.z * u + (base + u * (2. * bb - u * c)).max(0.).sqrt();
+                    } else {
+                        let end = base + 2. * bb - c;
+                        if base >= 0. {
+                            z = a.z + base.sqrt();
+                        }
+                        if end >= 0. {
+                            let far = b.z + end.sqrt();
+                            z = if base < 0. { far } else { z.max(far) };
+                        }
+                    }
+                }
+                Self::plot(&mut self.scratch[j * self.n + i], d, z, k);
+            }
+        }
+    }
+    // "seam" controls the subtle interior line where two volumes at different depths overlap.
+    pub fn layer(&mut self, k: f32, seam: f32, paint: impl Fn(V) -> u32) {
+        let rect = std::mem::replace(&mut self.touched, Box2::empty(self.n));
+        self.painted.include(rect);
+        let inv = 1. / self.scale;
+        for j in rect.t..rect.b {
+            for i in rect.l..rect.r {
+                let idx = j * self.n + i;
+                let s = std::mem::replace(&mut self.scratch[idx], EMPTY);
+                if s.d > 7. {
+                    continue;
+                }
+                let p = &mut self.pixels[idx];
+                let near = if p.d > 0. {
+                    s.d < p.d
+                } else {
+                    s.d <= 0. && s.z > p.z
+                };
+                let (fd, bd, dz) = if near {
+                    (s.d, p.d, s.z - p.z)
+                } else {
+                    (p.d, s.d, p.z - s.z)
+                };
+                if near {
+                    p.z = s.z;
+                    p.color = paint(v(
+                        (i as f32 - self.ox) * inv,
+                        (self.oy - j as f32) * inv,
+                        s.z,
+                    ));
+                }
+                if fd.abs() < 1.4 && bd < -0.5 && dz > 2.5 && seam > 0. {
+                    let t = clamp(0.5 + (0.90 - fd.abs()) * self.scale)
+                        * smooth((-bd - 0.5) * 0.35)
+                        * smooth((dz - 2.5) * 0.12);
+                    let line = if let Some((color, _)) = self.line {
+                        color
+                    } else if (p.color >> 8) & 255 > 105 {
+                        0x251c27
+                    } else {
+                        0x8e8e8e
+                    };
+                    p.color = mix(p.color, line, t * seam);
+                }
+                p.d = union(p.d, s.d, k);
+                p.edge = union(p.edge, s.d, k + 1.65);
+            }
+        }
+    }
+    pub fn finish(
+        &self,
+        out: usize,
+        edge: u32,
+        shadow: [f32; 3],
+        mark: Option<(u32, u32)>,
+        shift: V,
+    ) -> Vec<u32> {
+        let aa = self.n / out;
+        match aa {
+            1 => self.resolve(out, 1, edge, shadow, mark, shift),
+            2 => self.resolve(out, 2, edge, shadow, mark, shift),
+            _ => self.resolve(out, aa, edge, shadow, mark, shift),
+        }
+    }
+    #[inline(always)]
+    fn resolve(
+        &self,
+        out: usize,
+        aa: usize,
+        edge: u32,
+        shadow: [f32; 3],
+        mark: Option<(u32, u32)>,
+        shift: V,
+    ) -> Vec<u32> {
+        let mut buf = vec![0; out * out];
+        let [rx, ry, opacity] = shadow;
+        let (mx, my) = mark.map_or((-1000., -1000.), |(x, y)| {
+            (
+                (x as f32 + 0.5) * aa as f32 - 0.5,
+                (y as f32 + 0.5) * aa as f32 - 0.5,
+            )
+        });
+        let dot = (2.45 * self.scale).max(1.45 * aa as f32);
+        let inv = 1. / self.scale;
+        // Everything outside the silhouette, shadow and optional marker
+        // is transparent. A tall cursor often has more than 70% padding.
+        let mut rect = self.painted;
+        rect.include_ellipse(
+            self.ox + shift.x * self.scale,
+            self.oy - shift.y * self.scale,
+            rx.max(0.1) * self.scale,
+            ry.max(0.1) * self.scale,
+            self.n,
+        );
+        if mark.is_some() {
+            rect.include_ellipse(mx, my, 2. * dot, 2. * dot, self.n);
+        }
+        for j in rect.t / aa..rect.b.div_ceil(aa).min(out) {
+            for i in rect.l / aa..rect.r.div_ceil(aa).min(out) {
+                let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
+                for y in j * aa..(j + 1) * aa {
+                    let sy = ((self.oy - y as f32) * inv - shift.y) / ry.max(0.1);
+                    for x in i * aa..(i + 1) * aa {
+                        let p = self.pixels[y * self.n + x];
+                        let sx = ((x as f32 - self.ox) * inv - shift.x) / rx.max(0.1);
+                        let md = (x as f32 - mx).powi(2) + (y as f32 - my).powi(2);
+                        if p.edge > 4.1 && sx * sx + sy * sy > 1. && md > (dot * 2.).powi(2) {
+                            continue;
+                        }
+                        let shade = opacity * clamp(1. - sx * sx - sy * sy).powi(2);
+                        let stroke = clamp(0.5 + (2.95 - p.edge) * self.scale);
+                        let mut rgb = if let Some((ink, w)) = self.line {
+                            mix(
+                                edge,
+                                mix(ink, p.color, 0.5 - (p.d + w * 0.45) * self.scale),
+                                0.5 + (w * 0.55 - p.d) * self.scale,
+                            )
+                        } else {
+                            mix(edge, p.color, 0.5 - p.d * self.scale)
+                        };
+                        let mut alpha = stroke + shade * (1. - stroke);
+                        if stroke < 1. && alpha > 0. {
+                            rgb = mix(0, rgb, stroke / alpha)
+                        }
+                        if md < (dot * 2.).powi(2) {
+                            let dist = md.sqrt() - dot;
+                            let w = clamp(0.5 + 1.1 * self.scale - dist);
+                            let new_a = alpha + w * (1. - alpha);
+                            rgb = mix(
+                                rgb,
+                                mix(0xffffff, 0xe9b637, 0.5 - dist),
+                                w / new_a.max(0.0001),
+                            );
+                            alpha = new_a;
+                        }
+                        a += (alpha * 255. + 0.5) as u32;
+                        r += (((rgb >> 16) & 255) as f32 * alpha + 0.5) as u32;
+                        g += (((rgb >> 8) & 255) as f32 * alpha + 0.5) as u32;
+                        b += ((rgb & 255) as f32 * alpha + 0.5) as u32;
+                    }
+                }
+                let div = (aa * aa) as u32;
+                buf[j * out + i] =
+                    ((a / div) << 24) | ((r / div) << 16) | ((g / div) << 8) | (b / div);
+            }
+        }
+        buf
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_rays_match_individual_rays_in_depth_and_distance() {
+        for n in [64, 96, 152, 227, 304, 320] {
+            let mut packed = Raster::new(n, 120., 83.);
+            let mut individual = Raster::new(n, 120., 83.);
+            for i in 0..30 {
+                let t = i as f32 * 0.463;
+                let a = v(56. * t.sin(), 18. + 41. * (t * 2.).cos(), -10. * t.cos());
+                let b = a + v(21. * t.cos(), 29. * t.sin(), 14. * t.sin());
+                for (p, rp, q, rq) in [
+                    (a, 5.25, b, 1.25),
+                    (b, 2., a, 2.),
+                    (b, 3., a, 6.),
+                    (a, 2., a + V::Z, 5.),
+                ] {
+                    packed.sweep_rays::<true>(p, rp, q, rq, 1.45);
+                    individual.sweep_rays::<false>(p, rp, q, rq, 1.45);
+                }
+                for (j, (p, s)) in packed.scratch.iter().zip(&individual.scratch).enumerate() {
+                    assert_eq!((p.d, p.z), (s.d, s.z), "canvas {n}, turn {i}, sample {j}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cropped_resolve_preserves_shadow_and_marker_and_clear_removes_the_last_pose() {
+        for (n, out) in [
+            (64, 64),
+            (152, 76),
+            (227, 227),
+            (304, 152),
+            (315, 105),
+            (320, 320),
+        ] {
+            let mut raster = Raster::new(n, 159., 110.);
+            for i in 0..16 {
+                raster.clear();
+                assert!(raster.pixels.iter().all(|p| p.d == BLANK.d
+                    && p.z == BLANK.z
+                    && p.edge == BLANK.edge
+                    && p.color == 0));
+                let t = 2.1 * i as f32;
+                let a = v(t.cos() * 78., 42. + t.sin() * 73., 0.);
+                if i % 4 != 0 {
+                    raster.sweep(a, 9., a + V::Y * 15., 5., 1.);
+                    raster.layer(1., 1., |_| 0xaabb55);
+                }
+                let shift = v(t.sin() * 110., 15. + t.cos() * 70., 0.);
+                let mark =
+                    (i % 3 != 1).then_some((i * (out as u32 - 1) / 15, (i % 2) * (out as u32 - 1)));
+                let render = |r: &Raster| r.finish(out, 0x112233, [14., 5., 0.35], mark, shift);
+                let cropped = render(&raster);
+                let bounds = std::mem::replace(
+                    &mut raster.painted,
+                    Box2 {
+                        l: 0,
+                        t: 0,
+                        r: n,
+                        b: n,
+                    },
+                );
+                assert!(cropped == render(&raster), "canvas {n} to {out}, turn {i}");
+                raster.painted = bounds;
+            }
+        }
+    }
+}

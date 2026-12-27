@@ -1,0 +1,24 @@
+1 ICON "cat.ico"
+1 VERSIONINFO
+FILEVERSION 0,4,26,0
+PRODUCTVERSION 0,4,26,0
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "MiaoStep - 3D cat cursor\0"
+      VALUE "ProductName", "MiaoStep\0"
+      VALUE "FileVersion", "0.4.26\0"
+      VALUE "ProductVersion", "0.4.26\0"
+      VALUE "OriginalFilename", "MiaoStep.exe\0"
+      VALUE "LegalCopyright", "AGPL-3.0-only. See LICENSE and README.md.\0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

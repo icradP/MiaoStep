@@ -1,0 +1,874 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The default profile is embedded at build time. Only settings.json is watched.
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    path::PathBuf,
+    time::{Duration, Instant, SystemTime},
+};
+
+// Some JSON editors preserve a decimal suffix even for 120.0. Accept
+// numeric values with the panel's midpoint rounding, then apply the usual
+// per-control limits in validated(). A plain u32 would reject the profile.
+fn whole_number<'de, D, T>(input: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: TryFrom<u32>,
+{
+    let n = f64::deserialize(input)?.round_ties_even() as u32;
+    T::try_from(n).map_err(|_| serde::de::Error::custom("integer is out of range"))
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    pub skin: String,
+    #[serde(deserialize_with = "whole_number")]
+    pub size: usize,
+    pub shadow_strength: f32,
+    pub cursor: String,
+    #[serde(deserialize_with = "whole_number")]
+    pub fps: u32,
+    #[serde(deserialize_with = "whole_number")]
+    pub transition_fps: u32,
+    #[serde(deserialize_with = "whole_number")]
+    pub idle_fps: u32,
+    #[serde(deserialize_with = "whole_number")]
+    pub sleep_fps: u32,
+    #[serde(deserialize_with = "whole_number")]
+    pub follow_ms: u32,
+    pub auto_pause: bool,
+    pub walk: bool,
+    pub run: bool,
+    pub backstep: bool,
+    pub reposition: bool,
+    pub left_click: bool,
+    pub right_click: bool,
+    pub middle_click: bool,
+    pub chord: bool,
+    pub hold: bool,
+    pub drag: bool,
+    pub text: bool,
+    pub scroll: bool,
+    pub soft_shake: bool,
+    pub hard_shake: bool,
+    pub loading: bool,
+    pub resize_pose: bool,
+    pub forbidden_pose: bool,
+    pub volume: bool,
+    pub bubble: bool,
+    pub bubble_text: String,
+    pub say_click: String,
+    pub say_combo: String,
+    pub say_hold: String,
+    pub say_drag: String,
+    pub say_select: String,
+    pub say_scroll: String,
+    pub say_back: String,
+    pub say_run: String,
+    pub say_stop: String,
+    pub say_sit: String,
+    pub say_groom: String,
+    pub say_doze: String,
+    pub say_sleep: String,
+    pub say_wake: String,
+    pub say_wait: String,
+    pub say_shake: String,
+    pub say_left: String,
+    pub say_right: String,
+    pub say_middle: String,
+    pub say_chord: String,
+    pub say_multi: String,
+    pub say_release: String,
+    pub say_drag_end: String,
+    pub say_select_end: String,
+    pub say_drag_pause: String,
+    pub say_select_pause: String,
+    pub say_scroll_up: String,
+    pub say_scroll_down: String,
+    pub say_scroll_end: String,
+    pub say_soft_shake: String,
+    pub say_hard_shake: String,
+    pub say_text: String,
+    pub say_move: String,
+    pub say_walk: String,
+    pub say_turn: String,
+    pub say_brake: String,
+    pub say_reposition: String,
+    pub say_lie: String,
+    pub say_stretch: String,
+    pub say_wait_end: String,
+    pub say_edge: String,
+    pub say_resize: String,
+    pub say_forbidden: String,
+    pub say_link: String,
+    pub say_volume_up: String,
+    pub say_volume_down: String,
+    pub say_mute: String,
+    pub say_unmute: String,
+    pub say_seconds: f32,
+    pub sit: bool,
+    pub stretch: bool,
+    pub lie: bool,
+    pub sleep: bool,
+    pub sleep_fx: bool,
+    pub sleep_breath_s: f32,
+    pub sleep_z_s: f32,
+    pub sleep_return_s: f32,
+    pub idle_fx: bool,
+    pub wake: bool,
+    pub quick_nap: bool,
+    pub nap_after: f32,
+    pub scroll_up: bool,
+    pub scroll_down: bool,
+    pub blink_fx: bool,
+    pub ear_fx: bool,
+    pub blink_min_s: f32,
+    pub blink_max_s: f32,
+    pub blink_s: f32,
+    pub ear_min_s: f32,
+    pub ear_max_s: f32,
+    pub awake_breath_s: f32,
+    pub idle_sway: f32,
+    pub tail_sway: f32,
+    pub groom: bool,
+    pub doze: bool,
+    pub move_px: f32,
+    pub sit_move_px: f32,
+    pub nap_cancel: f32,
+    pub groom_delay: f32,
+    pub groom_s: f32,
+    pub doze_delay: f32,
+    pub doze_s: f32,
+    pub combo_ms: f32,
+    pub edge_range: f32,
+    pub edge_glide: f32,
+    pub corner_arc: f32,
+    pub corner_min: f32,
+    pub edge_fold_s: f32,
+    pub edge_swing_s: f32,
+    pub dash: bool,
+    pub dash_min: f32,
+    pub dash_speed: f32,
+    pub signature: bool,
+    pub edge: bool,
+    pub edge_line: bool,
+    pub walk_speed: f32,
+    pub run_speed: f32,
+    pub reverse_px: f32,
+    pub turn_rate: f32,
+    pub return_delay: f32,
+    pub resume_turn_px: f32,
+    pub resume_hold_s: f32,
+    pub click_speed: f32,
+    pub combo_speed: f32,
+    #[serde(deserialize_with = "whole_number")]
+    pub chord_ms: u32,
+    pub hold_delay: f32,
+    pub long_press: f32,
+    pub impact_fx: bool,
+    pub impact_ms: f32,
+    pub sharp_turn_deg: f32,
+    pub sharp_turn_gap: f32,
+    pub brake_speed: f32,
+    pub stop_delay: f32,
+    pub drag_px: f32,
+    pub drag_reach: f32,
+    pub drag_rebound: f32,
+    pub drag_close: f32,
+    pub drag_tail: f32,
+    pub select_px: f32,
+    pub selection_tail: f32,
+    pub drag_pause_s: f32,
+    pub release_px: f32,
+    pub drag_resume_px: f32,
+    pub scroll_speed: f32,
+    pub scroll_tail: f32,
+    pub scroll_stop_s: f32,
+    pub shake_px: f32,
+    pub spin_px: f32,
+    pub shake_window: f32,
+    pub spin_speed: f32,
+    pub sit_after: f32,
+    pub stretch_after: f32,
+    pub stretch_s: f32,
+    pub lie_after: f32,
+    pub sleep_after: f32,
+    pub sleep_blend_s: f32,
+    pub wake_px: f32,
+    pub wake_s: f32,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            skin: "小黑喵".into(),
+            size: 1,
+            shadow_strength: 1.,
+            cursor: "ring".into(),
+            fps: 120,
+            transition_fps: 60,
+            idle_fps: 30,
+            sleep_fps: 21,
+            follow_ms: 64,
+            auto_pause: true,
+            walk: true,
+            run: true,
+            backstep: true,
+            reposition: true,
+            left_click: true,
+            right_click: true,
+            middle_click: true,
+            chord: true,
+            hold: true,
+            drag: true,
+            text: true,
+            scroll: true,
+            soft_shake: true,
+            hard_shake: true,
+            loading: true,
+            resize_pose: true,
+            forbidden_pose: true,
+            volume: true,
+            bubble: true,
+            bubble_text: String::new(),
+            say_click: String::new(),
+            say_combo: String::new(),
+            say_hold: String::new(),
+            say_drag: String::new(),
+            say_select: String::new(),
+            say_scroll: String::new(),
+            say_back: String::new(),
+            say_run: String::new(),
+            say_stop: String::new(),
+            say_sit: String::new(),
+            say_groom: String::new(),
+            say_doze: String::new(),
+            say_sleep: String::new(),
+            say_wake: String::new(),
+            say_wait: String::new(),
+            say_shake: String::new(),
+            say_left: String::new(),
+            say_right: String::new(),
+            say_middle: String::new(),
+            say_chord: String::new(),
+            say_multi: String::new(),
+            say_release: String::new(),
+            say_drag_end: String::new(),
+            say_select_end: String::new(),
+            say_drag_pause: String::new(),
+            say_select_pause: String::new(),
+            say_scroll_up: String::new(),
+            say_scroll_down: String::new(),
+            say_scroll_end: String::new(),
+            say_soft_shake: String::new(),
+            say_hard_shake: String::new(),
+            say_text: String::new(),
+            say_move: String::new(),
+            say_walk: String::new(),
+            say_turn: String::new(),
+            say_brake: String::new(),
+            say_reposition: String::new(),
+            say_lie: String::new(),
+            say_stretch: String::new(),
+            say_wait_end: String::new(),
+            say_edge: String::new(),
+            say_resize: String::new(),
+            say_forbidden: String::new(),
+            say_link: String::new(),
+            say_volume_up: String::new(),
+            say_volume_down: String::new(),
+            say_mute: String::new(),
+            say_unmute: String::new(),
+            say_seconds: 1.2,
+            sit: true,
+            stretch: true,
+            lie: true,
+            sleep: true,
+            sleep_fx: true,
+            sleep_breath_s: 3.48,
+            sleep_z_s: 3.4,
+            sleep_return_s: 0.12,
+            idle_fx: true,
+            wake: true,
+            quick_nap: true,
+            nap_after: 4.0,
+            scroll_up: true,
+            scroll_down: true,
+            blink_fx: true,
+            ear_fx: true,
+            blink_min_s: 1.8,
+            blink_max_s: 4.5,
+            blink_s: 0.16,
+            ear_min_s: 2.5,
+            ear_max_s: 6.,
+            awake_breath_s: 3.7,
+            idle_sway: 1.,
+            tail_sway: 1.,
+            groom: true,
+            doze: true,
+            move_px: 2.5,
+            sit_move_px: 3.5,
+            nap_cancel: 1.25,
+            groom_delay: 2.15,
+            groom_s: 1.85,
+            doze_delay: 3.,
+            doze_s: 7.0,
+            combo_ms: 350.,
+            edge_range: 1.,
+            edge_glide: 1.,
+            corner_arc: 1.,
+            corner_min: 1.,
+            edge_fold_s: 0.4,
+            edge_swing_s: 0.7,
+            dash: true,
+            dash_min: 480.,
+            dash_speed: 1.,
+            signature: false,
+            edge: true,
+            edge_line: true,
+            walk_speed: 20.0,
+            run_speed: 185.0,
+            reverse_px: 18.0,
+            turn_rate: 1.0,
+            return_delay: 0.46,
+            resume_turn_px: 3.5,
+            resume_hold_s: 0.18,
+            click_speed: 1.0,
+            combo_speed: 1.7,
+            chord_ms: 65,
+            hold_delay: 0.35,
+            long_press: 0.5,
+            impact_fx: true,
+            impact_ms: 105.,
+            sharp_turn_deg: 120.,
+            sharp_turn_gap: 0.18,
+            brake_speed: 400.,
+            stop_delay: 0.10,
+            drag_px: 6.0,
+            drag_reach: 1.,
+            drag_rebound: 1.,
+            drag_close: 1.,
+            drag_tail: 0.20,
+            select_px: 3.5,
+            selection_tail: 0.21,
+            drag_pause_s: 0.5,
+            release_px: 12.,
+            drag_resume_px: 12.,
+            scroll_speed: 1.0,
+            scroll_tail: 0.16,
+            scroll_stop_s: 0.16,
+            shake_px: 16.0,
+            spin_px: 55.0,
+            shake_window: 0.9,
+            spin_speed: 1350.0,
+            sit_after: 6.0,
+            stretch_after: 10.1,
+            stretch_s: 2.8,
+            lie_after: 13.0,
+            sleep_after: 40.0,
+            sleep_blend_s: 1.2,
+            wake_px: 5.0,
+            wake_s: 2.8,
+        }
+    }
+}
+pub fn beside(file: &str) -> PathBuf {
+    std::env::current_exe()
+        .unwrap_or_default()
+        .with_file_name(file)
+}
+impl Settings {
+    pub fn validated(mut self) -> Self {
+        self.size = self.size.min(2);
+        self.shadow_strength = self.shadow_strength.clamp(0., 1.5);
+        self.follow_ms = self.follow_ms.min(140);
+        self.fps = self.fps.clamp(30, 144);
+        self.transition_fps = self.transition_fps.clamp(30, 144);
+        self.idle_fps = self.idle_fps.clamp(20, 144);
+        self.sleep_fps = self.sleep_fps.clamp(20, 144);
+        self.say_seconds = self.say_seconds.clamp(0.4, 3.);
+        for line in [
+            &mut self.bubble_text,
+            &mut self.say_click,
+            &mut self.say_combo,
+            &mut self.say_hold,
+            &mut self.say_drag,
+            &mut self.say_select,
+            &mut self.say_scroll,
+            &mut self.say_back,
+            &mut self.say_run,
+            &mut self.say_stop,
+            &mut self.say_sit,
+            &mut self.say_groom,
+            &mut self.say_doze,
+            &mut self.say_sleep,
+            &mut self.say_wake,
+            &mut self.say_wait,
+            &mut self.say_shake,
+            &mut self.say_left,
+            &mut self.say_right,
+            &mut self.say_middle,
+            &mut self.say_chord,
+            &mut self.say_multi,
+            &mut self.say_release,
+            &mut self.say_drag_end,
+            &mut self.say_select_end,
+            &mut self.say_drag_pause,
+            &mut self.say_select_pause,
+            &mut self.say_scroll_up,
+            &mut self.say_scroll_down,
+            &mut self.say_scroll_end,
+            &mut self.say_soft_shake,
+            &mut self.say_hard_shake,
+            &mut self.say_text,
+            &mut self.say_move,
+            &mut self.say_walk,
+            &mut self.say_turn,
+            &mut self.say_brake,
+            &mut self.say_reposition,
+            &mut self.say_lie,
+            &mut self.say_stretch,
+            &mut self.say_wait_end,
+            &mut self.say_edge,
+            &mut self.say_resize,
+            &mut self.say_forbidden,
+            &mut self.say_link,
+            &mut self.say_volume_up,
+            &mut self.say_volume_down,
+            &mut self.say_mute,
+            &mut self.say_unmute,
+        ] {
+            line.retain(|c| !c.is_control());
+            *line = line.trim().chars().take(8).collect();
+        }
+        if !matches!(self.cursor.as_str(), "native" | "ring" | "dot") {
+            self.cursor = "ring".into();
+        }
+        self.walk_speed = self.walk_speed.clamp(3.0, 100.0);
+        self.run_speed = self.run_speed.clamp(60.0, 600.0);
+        self.reverse_px = self.reverse_px.clamp(4.0, 55.0);
+        self.turn_rate = self.turn_rate.clamp(0.4, 2.0);
+        self.return_delay = self.return_delay.clamp(0.0, 3.0);
+        self.resume_turn_px = self.resume_turn_px.clamp(0., 12.);
+        self.resume_hold_s = self.resume_hold_s.clamp(0., 0.5);
+        self.click_speed = self.click_speed.clamp(0.5, 2.0);
+        self.hold_delay = self.hold_delay.clamp(0.12, 1.0);
+        self.long_press = self.long_press.clamp(0.12, 2.);
+        self.impact_ms = self.impact_ms.clamp(50., 300.);
+        self.sharp_turn_deg = self.sharp_turn_deg.clamp(45., 175.);
+        self.sharp_turn_gap = self.sharp_turn_gap.clamp(0., 1.);
+        self.brake_speed = self.brake_speed.clamp(80., 2000.);
+        self.stop_delay = self.stop_delay.clamp(0.05, 0.5);
+        self.combo_speed = self.combo_speed.clamp(1., 3.);
+        self.chord_ms = self.chord_ms.min(150);
+        self.drag_px = self.drag_px.clamp(2.0, 40.0);
+        self.drag_reach = self.drag_reach.clamp(0., 1.);
+        self.drag_rebound = self.drag_rebound.clamp(0., 1.);
+        self.drag_close = self.drag_close.clamp(0., 1.);
+        self.drag_tail = self.drag_tail.clamp(0., 2.);
+        self.select_px = self.select_px.clamp(1.0, 20.0);
+        self.selection_tail = self.selection_tail.clamp(0., 2.);
+        self.drag_pause_s = self.drag_pause_s.clamp(0.1, 3.);
+        self.release_px = self.release_px.clamp(0., 60.);
+        self.drag_resume_px = self.drag_resume_px.clamp(0., 60.);
+        self.scroll_speed = self.scroll_speed.clamp(0.5, 2.0);
+        self.scroll_tail = self.scroll_tail.clamp(0.05, 0.5);
+        self.scroll_stop_s = self.scroll_stop_s.clamp(0., 1.);
+        self.shake_px = self.shake_px.clamp(6.0, 60.0);
+        self.spin_px = self.spin_px.clamp(25.0, 180.0);
+        self.shake_window = self.shake_window.clamp(0.3, 2.0);
+        self.spin_speed = self.spin_speed.clamp(300.0, 4000.0);
+        self.sit_after = self.sit_after.clamp(1.0, 60.0);
+        self.stretch_after = self.stretch_after.clamp(2.0, 120.0);
+        self.stretch_s = self.stretch_s.clamp(1.4, 5.6);
+        self.lie_after = self.lie_after.clamp(3.0, 180.0);
+        self.sleep_after = self.sleep_after.clamp(4.0, 600.0);
+        self.sleep_blend_s = self.sleep_blend_s.clamp(0.5, 3.0);
+        self.wake_px = self.wake_px.clamp(1.0, 50.0);
+        self.wake_s = self.wake_s.clamp(1.4, 5.6);
+        self.nap_after = self.nap_after.clamp(3., 20.);
+        self.move_px = self.move_px.clamp(0., 12.);
+        self.sit_move_px = self.sit_move_px.clamp(0., 25.);
+        self.nap_cancel = self.nap_cancel.clamp(0.25, 5.);
+        self.groom_delay = self.groom_delay.clamp(0., 25.);
+        self.groom_s = self.groom_s.clamp(0.8, 4.0);
+        self.sleep_breath_s = self.sleep_breath_s.clamp(2., 8.);
+        self.blink_min_s = self.blink_min_s.clamp(0.5, 30.);
+        self.blink_max_s = self.blink_max_s.clamp(self.blink_min_s, 30.);
+        self.blink_s = self.blink_s.clamp(0.12, 0.32);
+        self.ear_min_s = self.ear_min_s.clamp(0.5, 30.);
+        self.ear_max_s = self.ear_max_s.clamp(self.ear_min_s, 30.);
+        self.awake_breath_s = self.awake_breath_s.clamp(1.5, 8.);
+        self.idle_sway = self.idle_sway.clamp(0., 2.);
+        self.tail_sway = self.tail_sway.clamp(0., 2.);
+        self.sleep_z_s = self.sleep_z_s.clamp(1.5, 8.);
+        self.sleep_return_s = self.sleep_return_s.clamp(0., 0.5);
+        self.doze_delay = self.doze_delay.clamp(0., 60.);
+        self.doze_s = self.doze_s.clamp(1.0, 20.0);
+        self.combo_ms = self.combo_ms.clamp(80., 800.);
+        self.edge_range = self.edge_range.clamp(0.5, 2.);
+        self.edge_glide = self.edge_glide.clamp(0., 1.);
+        self.corner_arc = self.corner_arc.clamp(0., 1.);
+        self.corner_min = self.corner_min.clamp(0.5, 3.);
+        self.edge_fold_s = self.edge_fold_s.clamp(0.15, 1.);
+        self.edge_swing_s = self.edge_swing_s.clamp(0.2, 1.5);
+        self.dash_min = self.dash_min.clamp(240., 1200.);
+        self.dash_speed = self.dash_speed.clamp(0.75, 1.5);
+        // Only enabled actions compete for the same gesture or time slot.
+        // Keep dormant thresholds intact when the tray saves the profile.
+        // A decimal boundary entered in the panel (e.g. 1.57 and 2.07)
+        // can round one f32 step apart after adding the required gap.
+        let at_least = |value: f32, min: f32| {
+            if value.next_up() < min { min } else { value }
+        };
+        if self.walk && self.run {
+            self.run_speed = at_least(self.run_speed, self.walk_speed + 1.);
+        }
+        if self.soft_shake && self.hard_shake {
+            self.spin_px = at_least(self.spin_px, self.shake_px + 1.);
+        }
+        let mut next = 0.;
+        for (enabled, time) in [
+            (self.sit, &mut self.sit_after),
+            (self.stretch, &mut self.stretch_after),
+            (self.lie, &mut self.lie_after),
+            (self.sleep, &mut self.sleep_after),
+        ] {
+            if enabled {
+                *time = at_least(*time, next);
+                next = *time + 0.5;
+            }
+        }
+        self
+    }
+    pub fn save(&self) -> Result<(), String> {
+        let path = beside("settings.json");
+        let temp = beside(&format!("settings-{}.tmp", std::process::id()));
+        let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        fs::write(&temp, json)
+            .and_then(|_| fs::rename(&temp, &path))
+            .map_err(|e| format!("设置保存失败，当前选择仍在本次运行生效。{e}"))
+    }
+}
+pub struct Watch {
+    next: Instant,
+    snapshot: String,
+    modified: Option<SystemTime>,
+}
+impl Watch {
+    pub fn new() -> Self {
+        Self {
+            next: Instant::now(),
+            snapshot: String::new(),
+            modified: None,
+        }
+    }
+    pub fn read(&mut self) -> Option<Settings> {
+        let now = Instant::now();
+        if now < self.next {
+            return None;
+        }
+        self.next = now + Duration::from_millis(260);
+        self.read_at(&beside("settings.json"))
+    }
+    fn read_at(&mut self, path: &std::path::Path) -> Option<Settings> {
+        let meta = fs::metadata(path).ok()?;
+        if meta.len() > 65536 {
+            return None;
+        }
+        let modified = meta.modified().ok();
+        let text = fs::read_to_string(path).ok()?;
+        // Reapplying the same profile in the panel must also undo any
+        // temporary skin selection made with the playground's arrow keys.
+        if self.snapshot == text && self.modified == modified {
+            return None;
+        }
+        let value = serde_json::from_str::<Settings>(text.trim_start_matches('\u{feff}')).ok()?;
+        self.snapshot = text;
+        self.modified = modified;
+        Some(value.validated())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn applying_identical_settings_again_restores_the_panel_skin_once() {
+        let path =
+            std::env::temp_dir().join(format!("MiaoStep-reapply-{}.json", std::process::id()));
+        let file = fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        use std::io::Write;
+        (&file)
+            .write_all(r#"{"skin":"小黑喵"}"#.as_bytes())
+            .unwrap();
+        let mut watch = Watch::new();
+        let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        file.set_modified(stamp).unwrap();
+        assert_eq!(watch.read_at(&path).unwrap().skin, "小黑喵");
+        assert!(watch.read_at(&path).is_none());
+        file.set_modified(stamp + Duration::from_secs(2)).unwrap();
+        assert_eq!(watch.read_at(&path).unwrap().skin, "小黑喵");
+        assert!(watch.read_at(&path).is_none());
+        drop(file);
+        fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn small_restart_settings_accept_old_profiles_and_clamp_their_own_ranges() {
+        let old: Settings = serde_json::from_str(r#"{"turn_rate":1.25,"move_px":1.5}"#).unwrap();
+        assert_eq!((old.resume_turn_px, old.resume_hold_s), (3.5, 0.18));
+        for (distance, hold, wanted) in [
+            (-0.1, 1., (0., 0.5)),
+            (13., -1., (12., 0.)),
+            (6.5, 0.24, (6.5, 0.24)),
+        ] {
+            let cfg = Settings {
+                resume_turn_px: distance,
+                resume_hold_s: hold,
+                ..old.clone()
+            }
+            .validated();
+            assert_eq!((cfg.resume_turn_px, cfg.resume_hold_s), wanted);
+            assert_eq!((cfg.turn_rate, cfg.move_px), (1.25, 1.5));
+        }
+    }
+
+    #[test]
+    fn panel_and_motion_defaults_match() {
+        let defaults: Settings = serde_json::from_str(include_str!("../defaults.json")).unwrap();
+        // Deserializing a partial file can silently fill in missing controls.
+        // Check the panel's real key set before comparing validated values.
+        let panel: serde_json::Value =
+            serde_json::from_str(include_str!("../defaults.json")).unwrap();
+        let engine = serde_json::to_value(Settings::default()).unwrap();
+        let fields = |v: &serde_json::Value| {
+            v.as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(fields(&panel), fields(&engine));
+        assert_eq!(defaults.validated(), Settings::default());
+        assert_eq!(
+            serde_json::from_str::<Settings>("{}").unwrap(),
+            Settings::default()
+        );
+    }
+    #[test]
+    fn drag_pose_controls_are_independent_and_default_to_full_strength() {
+        let old: Settings = serde_json::from_str(r#"{"drag_px":9,"drag_tail":0.35}"#).unwrap();
+        let pose = |s: &Settings| (s.drag_reach, s.drag_rebound, s.drag_close);
+        assert_eq!(pose(&old), (1., 1., 1.));
+        for (reach, rebound, close, expected) in [
+            (-1., 1.5, 0.45, (0., 1., 0.45)),
+            (0.35, -0.2, 2., (0.35, 0., 1.)),
+            (1.5, 0.65, -1., (1., 0.65, 0.)),
+        ] {
+            let s = Settings {
+                drag_reach: reach,
+                drag_rebound: rebound,
+                drag_close: close,
+                ..old.clone()
+            }
+            .validated();
+            assert_eq!(pose(&s), expected);
+            assert_eq!((s.drag_px, s.drag_tail), (9., 0.35));
+        }
+    }
+    #[test]
+    fn resume_and_sleep_delay_are_independent_of_release_and_sleep_effects() {
+        let old = serde_json::from_str::<Settings>(
+            r#"{"release_px":1.5,"sleep_z_s":4.25,"skin":"芝麻酥喵","say_drag":"跟上"}"#,
+        )
+        .unwrap()
+        .validated();
+        assert_eq!((old.drag_resume_px, old.sleep_return_s), (12., 0.12));
+        for (distance, delay, expected) in [
+            (-1., -1., (0., 0.)),
+            (0., 0.5, (0., 0.5)),
+            (23.5, 0.09, (23.5, 0.09)),
+            (64., 1., (60., 0.5)),
+        ] {
+            let s = Settings {
+                drag_resume_px: distance,
+                sleep_return_s: delay,
+                ..old.clone()
+            }
+            .validated();
+            assert_eq!((s.drag_resume_px, s.sleep_return_s), expected);
+            assert_eq!((s.release_px, s.sleep_z_s), (1.5, 4.25));
+            assert_eq!((s.skin.as_str(), s.say_drag.as_str()), ("芝麻酥喵", "跟上"));
+            let bytes = serde_json::to_vec(&s).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Settings>(&bytes)
+                    .unwrap()
+                    .validated(),
+                s
+            );
+        }
+    }
+    #[test]
+    fn resize_and_forbidden_poses_are_independent_in_older_profiles() {
+        for (json, resize, forbidden) in [
+            (r#"{"loading":false}"#, true, true),
+            (r#"{"resize_pose":false}"#, false, true),
+            (r#"{"forbidden_pose":false}"#, true, false),
+            (
+                r#"{"resize_pose":false,"forbidden_pose":false}"#,
+                false,
+                false,
+            ),
+        ] {
+            let profile = serde_json::from_str::<Settings>(json).unwrap().validated();
+            assert_eq!(
+                (profile.resize_pose, profile.forbidden_pose),
+                (resize, forbidden)
+            );
+            let saved = serde_json::to_value(&profile).unwrap();
+            assert_eq!(saved["resize_pose"], resize);
+            assert_eq!(saved["forbidden_pose"], forbidden);
+        }
+    }
+    #[test]
+    fn older_profiles_enable_new_behaviours_and_bound_backsteps() {
+        let old: Settings = serde_json::from_str(r#"{"run":false}"#).unwrap();
+        assert!(!old.run && old.backstep && old.reposition && old.sleep_fx && old.idle_fx);
+        assert_eq!(old.reverse_px, 18.);
+        for (reverse_px, expected) in [(-5., 4.), (9.5, 9.5), (82., 55.)] {
+            let profile = Settings {
+                reverse_px,
+                ..old.clone()
+            };
+            assert_eq!(profile.validated().reverse_px, expected);
+        }
+    }
+    #[test]
+    fn bubble_text_keeps_eight_unicode_characters() {
+        let profile: Settings =
+            serde_json::from_str(r#"{"bubble_text":"  喵\n🐾AB中文CDE  "}"#).unwrap();
+        assert!(profile.bubble);
+        assert_eq!(profile.validated().bubble_text, "喵🐾AB中文CD");
+        assert!(Settings::default().bubble_text.is_empty());
+    }
+    #[test]
+    fn extra_event_labels_are_opt_in_and_bounded() {
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        let mut count = 0;
+        for (k, s) in v.as_object_mut().unwrap() {
+            if k.starts_with("say_") && k != "say_seconds" {
+                assert_eq!(s, "");
+                *s = serde_json::json!("  好\n🐱再退一步就转身啦  ");
+                count += 1;
+            }
+        }
+        assert_eq!(count, 48);
+        v["say_seconds"] = serde_json::json!(10);
+        let checked = serde_json::from_value::<Settings>(v).unwrap().validated();
+        assert_eq!(checked.say_seconds, 3.);
+        let out = serde_json::to_value(checked).unwrap();
+        for (k, s) in out.as_object().unwrap() {
+            if k.starts_with("say_") && k != "say_seconds" {
+                assert_eq!(s, "好🐱再退一步就转");
+            }
+        }
+    }
+    #[test]
+    fn disabled_thresholds_neither_delay_other_actions_nor_change_on_save() {
+        for (first, second) in [(false, false), (false, true), (true, false), (true, true)] {
+            let s = Settings {
+                walk: first,
+                run: second,
+                walk_speed: 100.,
+                run_speed: 60.,
+                soft_shake: first,
+                hard_shake: second,
+                shake_px: 60.,
+                spin_px: 25.,
+                ..Settings::default()
+            }
+            .validated();
+            let pair = if first && second {
+                (101., 61.)
+            } else {
+                (60., 25.)
+            };
+            assert_eq!((s.run_speed, s.spin_px), pair);
+        }
+        for mask in 0..16 {
+            let s = Settings {
+                sit: mask & 1 != 0,
+                stretch: mask & 2 != 0,
+                lie: mask & 4 != 0,
+                sleep: mask & 8 != 0,
+                sit_after: 60.,
+                stretch_after: 30.,
+                lie_after: 15.,
+                sleep_after: 4.,
+                ..Settings::default()
+            }
+            .validated();
+            let mut last: f32 = 0.;
+            for (bit, value, original) in [
+                (1, s.sit_after, 60.),
+                (2, s.stretch_after, 30.),
+                (4, s.lie_after, 15.),
+                (8, s.sleep_after, 4.),
+            ] {
+                if mask & bit != 0 {
+                    assert_eq!(value, (last + 0.5).max(original));
+                    last = value;
+                } else {
+                    assert_eq!(value, original);
+                }
+            }
+            assert_eq!(s.clone().validated(), s);
+        }
+    }
+    #[test]
+    fn exact_decimal_gaps_from_the_panel_survive_tray_roundtrips() {
+        let profile = Settings {
+            walk_speed: 63.02,
+            run_speed: 64.02,
+            sit_after: 1.57,
+            stretch_after: 2.07,
+            ..Settings::default()
+        };
+        let saved = serde_json::to_vec(&profile.clone().validated()).unwrap();
+        assert_eq!(serde_json::from_slice::<Settings>(&saved).unwrap(), profile);
+    }
+    #[test]
+    fn decimal_notation_for_integer_controls_keeps_the_entire_profile_live() {
+        let s: Settings = serde_json::from_str(
+            r#"{"size":1.0,"fps":120.0,"follow_ms":99.5,"chord_ms":64.5,"skin":"阿喵","say_click":"拍拍"}"#,
+        )
+        .unwrap();
+        assert_eq!((s.size, s.fps, s.follow_ms, s.chord_ms), (1, 120, 100, 64));
+        assert_eq!((s.skin.as_str(), s.say_click.as_str()), ("阿喵", "拍拍"));
+        let json = serde_json::to_value(s).unwrap();
+        for k in ["size", "fps", "follow_ms", "chord_ms"] {
+            assert!(json[k].is_u64());
+        }
+        let s = serde_json::from_str::<Settings>(
+            r#"{"size":3.4,"fps":-1,"follow_ms":200.0,"chord_ms":-0.8}"#,
+        )
+        .unwrap()
+        .validated();
+        assert_eq!((s.size, s.fps, s.follow_ms, s.chord_ms), (2, 30, 140, 0));
+    }
+    #[test]
+    fn partial_settings_keep_safe_intervals() {
+        let s = serde_json::from_str::<Settings>(
+            r#"{"size":9,"cursor":"custom","fps":0,"scroll_speed":0,"sit_after":25,"lie_after":5}"#,
+        )
+        .unwrap()
+        .validated();
+        assert_eq!((s.size, s.fps, s.cursor.as_str()), (2, 30, "ring"));
+        assert!(
+            s.scroll_speed > 0. && s.sit_after < s.stretch_after && s.stretch_after < s.lie_after
+        );
+    }
+}
