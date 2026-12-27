@@ -170,5 +170,7 @@
   "follow_speed": 1,
   "follow_gap": 0,
   "follow_position": 0,
-  "home_speed": 90
+  "home_speed": 90,
+  "idle_position": 0,
+  "idle_gap": 0
 }

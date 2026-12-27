@@ -42,6 +42,9 @@ pub struct Settings {
     #[serde(deserialize_with = "whole_number")]
     pub follow_position: u8,
     pub home_speed: f32,
+    #[serde(deserialize_with = "whole_number")]
+    pub idle_position: u8,
+    pub idle_gap: f32,
     pub auto_pause: bool,
     pub walk: bool,
     pub run: bool,
@@ -219,6 +222,8 @@ impl Default for Settings {
             follow_gap: 0.,
             follow_position: 0,
             home_speed: 90.,
+            idle_position: 0,
+            idle_gap: 0.,
             auto_pause: true,
             walk: true,
             run: true,
@@ -386,6 +391,22 @@ pub fn beside(file: &str) -> PathBuf {
         .unwrap_or_default()
         .with_file_name(file)
 }
+// Clockwise from east in screen coordinates (positive Y down).
+pub(crate) fn direction(position: u8) -> Option<crate::pose::Vec2> {
+    let (x, y) = match position {
+        1 => (1., 0.),
+        2 => (1., 1.),
+        3 => (0., 1.),
+        4 => (-1., 1.),
+        5 => (-1., 0.),
+        6 => (-1., -1.),
+        7 => (0., -1.),
+        8 => (1., -1.),
+        _ => return None,
+    };
+    Some(crate::pose::vec2(x, y).normalize_or_zero())
+}
+
 impl Settings {
     // The standalone pose sampler keeps its original timing. Both desktop
     // hosts and the gallery start from this one interactive profile.
@@ -416,6 +437,8 @@ impl Settings {
         self.follow_gap = self.follow_gap.clamp(0., 160.);
         self.follow_position = self.follow_position.min(8);
         self.home_speed = self.home_speed.clamp(60., 300.);
+        self.idle_position = self.idle_position.min(8);
+        self.idle_gap = self.idle_gap.clamp(0., 160.);
         self.fps = self.fps.clamp(30, 144);
         self.transition_fps = self.transition_fps.clamp(30, 144);
         self.idle_fps = self.idle_fps.clamp(20, 144);

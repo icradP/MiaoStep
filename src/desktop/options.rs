@@ -31,6 +31,7 @@ pub struct Behavior {
     roll_speed: f32,
     home_speed: f32,
     home_wait: f32,
+    idle_gap: f32,
     stretch: u8,
     lie: u8,
     sleep: u8,
@@ -39,6 +40,7 @@ pub struct Behavior {
     signature: u8,
     position: u8,
     shake_fall: u8,
+    idle_position: u8,
 }
 
 #[repr(C)]
@@ -103,22 +105,6 @@ impl Details {
     }
 }
 
-// Clockwise from east in screen coordinates (positive Y down).
-fn fixed_direction(position: u8) -> Option<pose::Vec2> {
-    let (x, y) = match position {
-        1 => (1., 0.),
-        2 => (1., 1.),
-        3 => (0., 1.),
-        4 => (-1., 1.),
-        5 => (-1., 0.),
-        6 => (-1., -1.),
-        7 => (0., -1.),
-        8 => (1., -1.),
-        _ => return None,
-    };
-    Some(pose::vec2(x, y).normalize_or_zero())
-}
-
 impl Pet {
     pub(crate) fn set_options(&mut self, roll: bool, sit: bool, volume: bool) {
         let s = &mut self.scene.motion.settings;
@@ -140,6 +126,8 @@ impl Pet {
         s.follow_gap = b.gap.clamp(0., 160.);
         s.follow_position = b.position.min(8);
         s.home_speed = b.home_speed.clamp(60., 300.);
+        s.idle_position = b.idle_position.min(8);
+        s.idle_gap = b.idle_gap.clamp(0., 160.);
         s.return_delay = b.home_wait.clamp(0.30, 2.);
         s.follow_ms = b.delay.clamp(0., 140.).round() as u32;
         s.turn_rate = b.turn.clamp(0.4, 2.);
@@ -181,9 +169,16 @@ impl Pet {
 
     pub(super) fn sync_tracking(&mut self) {
         let s = &self.scene.motion.settings;
+        let idle = (s.idle_position, s.idle_gap);
+        if self.idle_settings != idle {
+            self.idle_settings = idle;
+            self.scene.motion.change_idle_target();
+            self.placement.rest = None;
+        }
+        let s = &self.scene.motion.settings;
         self.tracking.speed = s.follow_speed;
         self.tracking.gap = s.follow_gap;
-        self.tracking.fixed = fixed_direction(s.follow_position);
+        self.tracking.fixed = crate::settings::direction(s.follow_position);
     }
 }
 
@@ -283,6 +278,8 @@ mod tests {
             roll_speed: 1.,
             home_speed: 120.,
             home_wait: 0.62,
+            idle_position: 6,
+            idle_gap: 68.,
             stretch: 1,
             lie: 1,
             sleep: 1,
@@ -311,6 +308,8 @@ mod tests {
         assert_eq!(pet.scene.motion.settings.sit_after, 1.4);
         assert_eq!(pet.tracking.gap, 48.);
         assert_eq!(pet.scene.motion.settings.home_speed, 120.);
+        assert_eq!(pet.scene.motion.settings.idle_position, 6);
+        assert_eq!(pet.scene.motion.settings.idle_gap, 68.);
         assert_eq!(pet.scene.motion.settings.return_delay, 0.62);
         assert!(pet.scene.motion.sleep_age() < 0.);
         for _ in 0..360 {

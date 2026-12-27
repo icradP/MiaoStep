@@ -84,11 +84,88 @@ impl Rush {
     }
 }
 
+// The idle destination is relative to the mouse, not the previous
+// following offset. Keep the starting radius and bearing for the whole
+// arc so the sit timer cannot redirect the cat halfway through a turn.
+struct IdleRoute {
+    angle: f32,
+    arc: f32,
+    radius: f32,
+    target: f32,
+    turn: f32,
+    duration: f32,
+    elapsed: f32,
+    projected: bool,
+    settled: bool,
+}
+
+impl IdleRoute {
+    fn new(start: Vec2, yaw: f32, goal: f32, distance: f32) -> Self {
+        let projected = distance > 0.;
+        let initial = if projected {
+            vec2(start.x, start.y * GROUND_Y)
+        } else {
+            start
+        };
+        let to = forward(goal);
+        let angle = if initial.length() > 0.01 {
+            initial.x.atan2(initial.y)
+        } else {
+            yaw
+        };
+        let end = if projected {
+            to.x.atan2(to.y * GROUND_Y)
+        } else {
+            goal
+        };
+        let arc = wrap(end - angle);
+        let radius = initial.length();
+        let target = if projected {
+            distance
+        } else {
+            radius.max(REACH)
+        };
+        // A distance-only edit still needs a walking approach.
+        let duration = ((target - radius).abs() / 220.)
+            .max(arc.abs() / 6.)
+            .max(0.12);
+        Self {
+            angle,
+            arc,
+            radius,
+            target,
+            turn: wrap(goal - yaw).abs(),
+            duration,
+            elapsed: 0.,
+            projected,
+            settled: false,
+        }
+    }
+
+    fn advance(&mut self, dt: f32, remaining: f32) -> Vec2 {
+        self.elapsed += dt;
+        let angular = if self.turn > 0.0001 {
+            (1. - remaining / self.turn).clamp(0., 1.)
+        } else {
+            1.
+        };
+        let t = angular.min(curve(0., self.duration, self.elapsed));
+        self.settled = t >= 0.99999;
+        let mut at =
+            forward(self.angle + self.arc * t) * (self.radius + (self.target - self.radius) * t);
+        if self.projected {
+            at.y /= GROUND_Y;
+        }
+        at
+    }
+}
+
 pub(super) struct Ground {
     pub(super) rush: Rush,
     chase: Chase,
     gap: Vec2,
     pivoted: bool,
+    idle: Option<IdleRoute>,
     leap: f32,
     wall_jump: f32,
     pub(super) parallel: f32,
@@ -130,6 +207,7 @@ impl Default for Ground {
             chase: Chase::default(),
             gap: vec2(0., REACH),
             pivoted: false,
+            idle: None,
             leap: 0.,
             rush: Rush::default(),
             wall_jump: 0.,
@@ -171,7 +249,7 @@ impl Default for Ground {
 impl Motion {
     pub fn reset_chase(&mut self) {
         self.ground.support = Default::default();
-        self.ground.pivoted = false;
+        self.clear_idle_route();
         self.ground.spring_paws = None;
         self.ground.chase = Chase::default();
         self.roll.wake_age = None;
@@ -248,13 +326,46 @@ impl Motion {
         // the projection at once could shift the body a full stance width.
         self.ground.gap.x = self.project_drag(self.ground.gap).x;
     }
-    pub fn hotspot(&self, n: usize) -> (u32, u32) {
+    pub(crate) fn desktop_hotspot(&self, n: usize) -> Vec2 {
         let gap = self.project_drag(self.ground.gap);
         let scale = n as f32 / 190.;
-        (
-            ((95. + gap.x) * scale).round() as u32,
-            ((126. + gap.y * GROUND_Y) * scale).round() as u32,
+        vec2(
+            ((95. + gap.x) * scale).round(),
+            ((126. + gap.y * GROUND_Y) * scale).round(),
         )
+    }
+
+    pub fn hotspot(&self, n: usize) -> (u32, u32) {
+        let hot = self.desktop_hotspot(n);
+        (hot.x as u32, hot.y as u32)
+    }
+
+    pub(super) fn clear_idle_route(&mut self) {
+        self.ground.pivoted = false;
+        self.ground.idle = None;
+    }
+
+    // Give the excess reach back to the desktop pursuit. This preserves
+    // the displayed origin while a click catches up from a distant slot.
+    pub(crate) fn leave_idle(&mut self) -> Vec2 {
+        if self.ground.idle.is_none() {
+            return Vec2::ZERO;
+        }
+        let old = self.ground.gap;
+        self.clear_idle_route();
+        let next = forward(self.yaw) * REACH * (1. - self.center_weight);
+        self.ground.gap = next;
+        let extra = old - next;
+        vec2(extra.x, extra.y * GROUND_Y) * self.pixels_per_unit
+    }
+
+    pub(super) fn hold_idle_origin(&mut self) {
+        self.ground.idle = None;
+        self.ground.pivoted = true;
+    }
+
+    pub(super) fn idle_travelling(&self) -> bool {
+        self.ground.idle.as_ref().is_some_and(|path| !path.settled)
     }
 
     // At 3 px/s a diagonal pixel arrives only once every 471 ms. Adapt
@@ -880,8 +991,40 @@ impl Motion {
             || self.purr > 0.
         {
             g.pivoted = false;
+            g.idle = None;
         }
-        if self.recovery.pivoting && !contact && !stay {
+        let offset = vec2(self.follow_offset.x, self.follow_offset.y / GROUND_Y) / scale;
+        if let Some(goal) = self.idle_bearing
+            && g.idle.is_none()
+            && !contact
+            && !stay
+        {
+            let yaw = self.yaw
+                - if self.recovery.pivoting {
+                    self.recovery.yaw_step
+                } else {
+                    0.
+                };
+            let distance = if self.settings.idle_gap > 0. {
+                self.settings.idle_gap / scale
+            } else if self.follow_offset.length() > 1. {
+                let v = old + offset;
+                v.x.hypot(v.y * GROUND_Y).max(REACH)
+            } else {
+                0.
+            };
+            g.idle = Some(IdleRoute::new(old + offset, yaw, goal, distance));
+        }
+        if let Some(route) = &mut g.idle {
+            if route.settled {
+                g.gap = old + travel;
+            } else {
+                let remaining = self
+                    .idle_bearing
+                    .map_or(0., |goal| wrap(goal - self.yaw).abs());
+                g.gap = route.advance(dt, remaining) - offset;
+            }
+        } else if self.recovery.pivoting && !contact && !stay {
             let (sin, cos) = self.recovery.yaw_step.sin_cos();
             let v = old + travel;
             g.gap = vec2(cos * v.x + sin * v.y, cos * v.y - sin * v.x);
@@ -1003,7 +1146,13 @@ impl Motion {
     pub(super) fn turn_center(&self) -> Vec2 {
         let f = forward(self.yaw);
         let l = left(self.yaw);
-        let v = self.ground.gap / self.cursor_zoom;
+        let v = if self.ground.idle.is_some() {
+            let offset =
+                vec2(self.follow_offset.x, self.follow_offset.y / GROUND_Y) / self.pixels_per_unit;
+            limit((self.ground.gap + offset) / self.cursor_zoom, 50.)
+        } else {
+            self.ground.gap / self.cursor_zoom
+        };
         vec2(v.dot(l), v.dot(f))
     }
 

@@ -100,6 +100,7 @@ sealed class ControlPanel {
         whole("idle_fps",20,144);
         whole("sleep_fps",12,144);
         whole("follow_position",0,8);
+        whole("idle_position",0,8);
         whole("follow_ms",0,140);
         whole("chord_ms",0,150);
         return result;
@@ -700,9 +701,12 @@ sealed class ControlPanel {
                     Number("follow_ms","跟随延迟",0,140,1,"毫秒");
                     Number("follow_speed","跟随速度",.4,2,.05,"倍");
                     Number("follow_gap","跟随距离",0,160,1,"点");
-                    Segments("follow_position","停靠方位",new[]{"自动","→","↘","↓","↙","←","↖","↑","↗"},new object[]{0,1,2,3,4,5,6,7,8});
+                    Segments("follow_position","跟随落点",new[]{"自动","→","↘","↓","↙","←","↖","↑","↗"},new object[]{0,1,2,3,4,5,6,7,8});
                     Number("turn_rate","移动转身速度",.4,2,.01,"倍");
+                    Segments("idle_position","待机落点",new[]{"默认","→","↘","↓","↙","←","↖","↑","↗"},new object[]{0,1,2,3,4,5,6,7,8});
+                    Number("idle_gap","待机距离",0,160,1,"点");
                     Number("home_speed","回正速度",60,300,5,"°/秒");
+                    Hint("停下后直接绕到待机落点，站稳再坐下。方位以鼠标为中心，距离量到脚下，0 表示自动。");
                     Number("dash_min","远距离追赶门槛",240,1200,10,"单位","dash");
                     Number("dash_speed","追赶速度",.75,1.5,.05,"倍");
                     Hint("停稳后，鼠标一次跳过这段距离，猫咪会追到再拍爪。默认门槛在中号下约为 384 像素。继续移动或开始拖动会结束追赶。");
@@ -1109,7 +1113,7 @@ sealed class ControlPanel {
                 Snapshot(output,i==2?"drag-controls":"detail-"+i,882,608);
             }
         }
-        if(rendered.Count!=172 || !rendered.SetEquals(defaults.Keys))throw new Exception("Settings fields differ from panel controls.");
+        if(rendered.Count!=174 || !rendered.SetEquals(defaults.Keys))throw new Exception("Settings fields differ from panel controls.");
         // Exercise the real controls on an isolated profile, even if the
         // installed settings differ from the defaults. Never save that profile.
         changed.Clear();

@@ -22,8 +22,8 @@ MiaoFrame miaostep_frame(MiaoInput input);
 typedef struct {
     float speed, gap, delay, turn, dashMin, dashSpeed, start, stand;
     float sitAfter, stretchAfter, stretchDuration, lieAfter, sleepAfter, sleepBlend;
-    float napAfter, wakeDistance, wakeDuration, shadow, rollSpeed, homeSpeed, homeWait;
-    uint8_t stretch, lie, sleep, quickNap, sleepFx, signature, position, shakeFall;
+    float napAfter, wakeDistance, wakeDuration, shadow, rollSpeed, homeSpeed, homeWait, idleGap;
+    uint8_t stretch, lie, sleep, quickNap, sleepFx, signature, position, shakeFall, idlePosition;
 } MiaoBehavior;
 typedef struct {
     float head, eyes, ears, torso, height, legs, paws, tail, tailWidth, sway, tailSway;

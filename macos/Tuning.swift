@@ -9,6 +9,8 @@ struct TrackingSettings: Codable {
     var position: Int?
     var homeSpeed: Double?
     var homeWait: Double?
+    var idlePosition: Int?
+    var idleGap: Double?
     var wheelMode: Int?
     var reverseWheel: Bool?
     var shakeFall: Bool?
@@ -79,10 +81,12 @@ extension PetSettings {
                             wakeDistance: Float(r.wakeDistance), wakeDuration: Float(r.wakeDuration),
                             shadow: Float(t.shadow), rollSpeed: Float(t.rollSpeed),
                             homeSpeed: Float(t.homeSpeed ?? 90), homeWait: Float(t.homeWait ?? 0.46),
+                            idleGap: Float(t.idleGap ?? 0),
                             stretch: r.stretch ? 1 : 0, lie: r.lie ? 1 : 0, sleep: r.sleep ? 1 : 0,
                             quickNap: r.quickNap ? 1 : 0, sleepFx: r.sleepFx ? 1 : 0,
                             signature: r.signature ? 1 : 0, position: UInt8(clamping: t.position ?? 0),
-                            shakeFall: (t.shakeFall ?? true) ? 1 : 0)
+                            shakeFall: (t.shakeFall ?? true) ? 1 : 0,
+                            idlePosition: UInt8(clamping: t.idlePosition ?? 0))
     }
 }
 
@@ -185,7 +189,8 @@ struct FollowView: View {
             Button("恢复跟随默认值") {
                 let old = settings.tracking
                 settings.tracking = TrackingSettings(turn: old.turn, rollSpeed: old.rollSpeed, shadow: old.shadow,
-                    homeSpeed: old.homeSpeed, homeWait: old.homeWait, wheelMode: old.wheelMode,
+                    homeSpeed: old.homeSpeed, homeWait: old.homeWait, idlePosition: old.idlePosition,
+                    idleGap: old.idleGap, wheelMode: old.wheelMode,
                     reverseWheel: old.reverseWheel, shakeFall: old.shakeFall)
             }
         }
@@ -199,6 +204,19 @@ struct TurningView: View {
         Form {
             Section {
                 SettingRow("移动转身速度", $settings.tracking.turn, 0.4...2, 0.01)
+                Picker("待机落点", selection: Binding(
+                    get: { settings.tracking.idlePosition ?? 0 },
+                    set: { settings.tracking.idlePosition = $0 }
+                )) {
+                    Text("角色默认").tag(0)
+                    ForEach(1..<TrackingSettings.positions.count, id: \.self) { index in
+                        Text(TrackingSettings.positions[index]).tag(index)
+                    }
+                }
+                SettingRow("待机距离", Binding(
+                    get: { settings.tracking.idleGap ?? 0 },
+                    set: { settings.tracking.idleGap = $0 }
+                ), 0...160, 1, "点")
                 SettingRow("回正速度", Binding(
                     get: { settings.tracking.homeSpeed ?? 90 },
                     set: { settings.tracking.homeSpeed = $0 }
@@ -208,7 +226,7 @@ struct TurningView: View {
                     set: { settings.tracking.homeWait = $0 }
                 ), 0.3...2, 0.01, "秒")
             } header: { Text("转身与回正") } footer: {
-                Text("停下后绕鼠标沿短弧转身，前爪迈小碎步，后脚交叉换步，站稳后再坐下。")
+                Text("停下后直接绕到待机落点，站稳再坐下。方位以鼠标为中心，距离量到脚下，0 表示自动。移动时仍按“鼠标跟随”设置。")
             }
             Section {
                 Toggle("滚动时翻滚", isOn: $settings.roll)
@@ -241,6 +259,8 @@ struct TurningView: View {
                 next.turn = 1.24
                 next.homeSpeed = nil
                 next.homeWait = nil
+                next.idlePosition = nil
+                next.idleGap = nil
                 next.rollSpeed = 1
                 next.wheelMode = nil
                 next.reverseWheel = nil

@@ -400,6 +400,8 @@ pub struct Motion {
     pub(crate) at_destination: bool,
     pub(crate) wait_for_reach: bool,
     pub(crate) center_weight: f32,
+    pub(crate) follow_offset: Vec2,
+    idle_bearing: Option<f32>,
     pub(crate) desktop_overlay: bool,
     pub(crate) cursor_zoom: f32,
     pub(crate) pouncing: bool,
@@ -513,6 +515,8 @@ impl Motion {
             at_destination: false,
             wait_for_reach: false,
             center_weight: 0.,
+            follow_offset: Vec2::ZERO,
+            idle_bearing: None,
             desktop_overlay: false,
             cursor_zoom: 1.,
             pouncing: false,
@@ -1109,6 +1113,20 @@ impl Motion {
         self.pose(dt);
     }
 
+    fn movement_threshold(&self) -> f32 {
+        if self.rest >= self.tucked_after() {
+            self.settings.wake_px
+        } else if self.settings.sit && self.rest >= self.sit_at() {
+            self.settings.sit_move_px
+        } else {
+            self.settings.move_px
+        }
+    }
+
+    pub(crate) fn resumes_from_idle(&self, delta: Vec2) -> bool {
+        delta != Vec2::ZERO && (self.rest_delta + delta).length() > self.movement_threshold()
+    }
+
     fn track(&mut self, delta: Vec2, dt: f32, buttons: u8) {
         // A shallow diagonal can arrive as separate X and Y pixels with
         // hundreds of milliseconds between them. During a slow stroke,
@@ -1131,13 +1149,7 @@ impl Motion {
         // decay out of the steering filter. Opposing jitter cancels out.
         self.rest_delta += delta;
         let tucked = self.rest >= self.tucked_after();
-        let threshold = if tucked {
-            self.settings.wake_px
-        } else if self.settings.sit && self.rest >= self.sit_at() {
-            self.settings.sit_move_px
-        } else {
-            self.settings.move_px
-        };
+        let threshold = self.movement_threshold();
         let excursion = self.rest_delta.length();
         // A slow hand can take a third of a second to cross one pixel.
         // Extend a walk for net progress along or across its heading.
@@ -1266,11 +1278,13 @@ impl Motion {
         } else {
             next_rest
         };
-        let waiting = self.travelled
-            && self.settings.reposition
+        let waiting = self.settings.reposition
             && self.since_travel <= self.settings.return_delay + self.sparse_extension() + dt;
         let replant = self.desktop_overlay
-            && (self.recovery.collecting() || self.recovery.pivoting || waiting)
+            && (self.recovery.collecting()
+                || self.recovery.pivoting
+                || waiting
+                || self.idle_travelling())
             && self.rest <= onset
             && self.rest + dt >= onset;
         self.rest = if travel || activity || animating {
@@ -1680,7 +1694,9 @@ impl Motion {
     }
 
     pub(crate) fn pivoting_after_travel(&self) -> bool {
-        self.travelled && self.recovery.pivoting
+        (self.travelled && self.recovery.pivoting)
+            || (self.settings.idle_position != 0 || self.settings.idle_gap > 0.)
+                && self.idle_travelling()
     }
 
     // The spiral eyes fade in after the spin begins and fade out during
@@ -1693,7 +1709,52 @@ impl Motion {
         self.roll.active
     }
 
+    pub(crate) fn start_desktop(&mut self) {
+        self.desktop_overlay = true;
+        // A freshly opened panel has not already waited for a return.
+        self.since_travel = 0.;
+    }
+
+    // Use the same bearing from the end of the last stride through the
+    // seated and sleeping poses. A screen diagonal must be unprojected
+    // before taking its angle on the desk.
+    fn idle_heading(&self) -> f32 {
+        if let Some(side) = crate::settings::direction(self.settings.idle_position) {
+            return (-side.x).atan2(-side.y / GROUND_Y);
+        }
+        if self.settings.follow_position != 0 && self.follow_offset.length() > 0.5 {
+            return self.follow_offset.x.atan2(self.follow_offset.y / GROUND_Y);
+        }
+        if self.directional_sit {
+            let side = self.aim.sin();
+            if side.abs() > 0.12 {
+                return side.signum() * (1.08 * side.abs()).max(0.55);
+            }
+        }
+        -PI * 0.25
+    }
+
+    pub(crate) fn change_idle_target(&mut self) {
+        self.clear_idle_route();
+        if self.rest > 0.
+            && self.buttons == 0
+            && self.tap >= 1.
+            && self.fall <= 0.
+            && !self.roll.active
+            && !self.pouncing
+        {
+            // Get up at the current location before turning towards the new one.
+            self.hold_idle_origin();
+            self.aim = self.yaw;
+            self.rest = 0.;
+            self.since_travel = 0.;
+            self.drowsy = false;
+            self.recovery = recovery::Recovery::default();
+        }
+    }
+
     fn steer(&mut self, dt: f32) {
+        self.idle_bearing = None;
         // Integrate whole-body turns independently of the steering spring.
         // Keep the current yaw if the user interrupts a purr with a click.
         if self.wake > 0. {
@@ -1933,18 +1994,8 @@ impl Motion {
             && self.pointer.reach < 0.01
             && self.drag_landing().is_none()
         {
-            // The standing neutral is front-facing. Sit and sleep retain
-            // their own bearings, including Columbia's directional seat.
-            if !self.text && !self.returning_to_sleep() {
-                let preseat = self.settings.sit && self.rest_approach() > 0.;
-                goal = if !preseat {
-                    0.
-                } else if self.directional_sit {
-                    1.08 * self.aim.sin()
-                } else {
-                    -PI * 0.25
-                };
-            }
+            goal = self.idle_heading();
+            self.idle_bearing = Some(goal);
             self.turn_home(goal, dt);
             return;
         }

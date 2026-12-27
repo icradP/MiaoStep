@@ -359,6 +359,7 @@ pub(crate) struct Pet {
     pub(crate) scene: Scene,
     pub(crate) originals: Vec<cat::Cat>,
     tracking: Tracking,
+    idle_settings: (u8, f32),
     pub(crate) pixels: Vec<u32>,
     pursuit: Pursuit,
     pounce: actions::Pounce,
@@ -382,7 +383,7 @@ impl Pet {
     }
 
     pub(crate) fn from_scene(mut scene: Scene) -> Self {
-        scene.motion.desktop_overlay = true;
+        scene.motion.start_desktop();
         let skin = scene.motion.settings.skin.clone();
         scene.motion.settings = crate::settings::Settings {
             skin,
@@ -391,6 +392,7 @@ impl Pet {
         Self {
             originals: scene.cats.clone(),
             tracking: Tracking::default(),
+            idle_settings: (0, 0.),
             scene,
             pixels: vec![],
             pursuit: Pursuit::default(),
@@ -496,6 +498,13 @@ impl Pet {
         let planted = self.upper_rest.filter(|&(p, _, size)| {
             size == input.points && (p - point).length() <= 3. && self.pursuit.behind.length() < 2.
         });
+        let stroke = self
+            .pursuit
+            .previous
+            .is_some_and(|old| self.scene.motion.resumes_from_idle(point - old));
+        if !holding_fall && (pressing && planted.is_none() || stroke || input.wheel != 0) {
+            self.pursuit.behind += self.scene.motion.leave_idle();
+        }
         // Pointer packets during a fall do not drive walking, a second
         // shake, or a pounce. Only the current destination matters on wake.
         let (raw, step) = if holding_fall {
@@ -530,6 +539,17 @@ impl Pet {
         motion.destination = self.pursuit.destination;
         motion.at_destination =
             motion.destination.is_some() && self.pursuit.motion_span == 0. && step.length() <= 0.05;
+        // A fixed following side remains the idle anchor unless the user
+        // explicitly chose a separate destination for stationary animation.
+        if motion.at_destination
+            && (self.tracking.fixed.is_none()
+                || motion.settings.idle_position != 0
+                || motion.settings.idle_gap > 0.)
+        {
+            motion.destination = None;
+            motion.at_destination = false;
+        }
+        motion.follow_offset = self.pursuit.spacing + self.pursuit.behind;
         motion.center_weight = if self.pursuit.contact_left > 0. {
             0.
         } else {
@@ -582,9 +602,11 @@ impl Pet {
         let mut state = scene.advance_frame(dt, d.x, d.y, buttons, input.wheel, n as usize);
         let grip = scene.motion.push_grip();
         let (cx, cy) = scene.motion.chased(0, 0);
+        // A distant idle target can put the real pointer outside the bitmap.
+        let hot = scene.motion.desktop_hotspot(n as usize);
         let origin = vec2(
-            cx as f32 - scene.hot.0 as f32,
-            cy as f32 - scene.hot.1 as f32 - scene.motion.pointer_lift(n as usize) as f32,
+            cx as f32 - hot.x,
+            cy as f32 - hot.y - scene.motion.pointer_lift(n as usize) as f32,
         ) / density
             - self.pursuit.behind
             - self.pursuit.spacing;
@@ -1284,6 +1306,170 @@ mod tests {
                 turning >= hz && seated.is_some(),
                 "skin {skin}: {turning}, {seated:?}"
             );
+        }
+    }
+
+    fn idle_sample(pet: &mut Pet, x: f32, y: f32, skin: usize, paint: bool) -> Vec2 {
+        let f = pet.sample(Input {
+            points: 152.,
+            scale: 1.5,
+            skin: skin as u32,
+            paint: u8::from(paint),
+            ..at(x, y)
+        });
+        vec2(f.x + 76., f.y + 100.8)
+    }
+
+    #[test]
+    fn even_the_first_idle_waits_for_the_target_before_sitting() {
+        let mut pet = Pet::new();
+        pet.scene.motion.settings.sit_after = 1.;
+        pet.scene.motion.settings.return_delay = 2.;
+        for _ in 0..105 {
+            idle_sample(&mut pet, 640., 360., 0, false);
+        }
+        assert!(pet.scene.motion.heading().abs() < 0.01);
+        assert!(pet.scene.motion.rest_seconds() < 1.);
+        for _ in 0..160 {
+            idle_sample(&mut pet, 640., 360., 0, false);
+        }
+        let pos = idle_sample(&mut pet, 640., 360., 0, true);
+        assert!(pos.x > 15. && pos.y < 0.);
+        assert!(pet.scene.motion.rest_seconds() > 1.);
+    }
+
+    #[test]
+    fn one_idle_bearing_from_the_first_return_through_sleep() {
+        for skin in 0..3 {
+            let mut pet = Pet::new();
+            pet.select_skin(skin);
+            pet.scene.motion.settings.sit_after = 6.;
+            for i in 0..60 {
+                idle_sample(&mut pet, 420. + i as f32 * 3., 350., skin, false);
+            }
+            let mut anchor = None;
+            for i in 0..2700 {
+                let draw = i % 30 == 0 && i >= 180;
+                let foot = idle_sample(&mut pet, 597., 350., skin, draw);
+                if draw {
+                    let yaw = pet.scene.motion.heading();
+                    let first = *anchor.get_or_insert((foot, yaw));
+                    assert!(
+                        first.1.abs() > 0.45,
+                        "unexpected front stop: {skin} {first:?}"
+                    );
+                    assert!(
+                        (foot - first.0).length() < 1. && (yaw - first.1).abs() < 0.001,
+                        "{skin} {i} {first:?} vs {foot:?} {yaw}"
+                    );
+                }
+            }
+            assert!(pet.scene.motion.effects.sleep > 0.98);
+        }
+    }
+
+    #[test]
+    fn idle_slots_are_screen_relative_and_independent_of_follow_spacing() {
+        for i in 1..=8 {
+            for gap in [0., 80.] {
+                let mut pet = Pet::new();
+                let skin = i as usize % 3;
+                pet.select_skin(skin);
+                let cfg = &mut pet.scene.motion.settings;
+                cfg.sit_after = 1.;
+                cfg.follow_gap = gap;
+                cfg.follow_position = if gap == 0. { 0 } else { 5 };
+                cfg.idle_position = i;
+                cfg.idle_gap = if i % 2 == 0 { 120. } else { 95. };
+                let target = crate::settings::direction(i).unwrap() * cfg.idle_gap;
+                pet.sync_tracking();
+                for k in 0..90 {
+                    idle_sample(&mut pet, 412. + k as f32 * 2., 340., skin, false);
+                }
+                let mut last = None;
+                for k in 0..300 {
+                    let pos = idle_sample(&mut pet, 590., 340., skin, k >= 220);
+                    if k >= 220 {
+                        assert!(
+                            (pos - target).length() < 1.,
+                            "idle {i} follow {gap} at frame {k}: {pos:?} vs {target:?}"
+                        );
+                        if let Some(at) = last {
+                            assert!((pos - at).length() < 0.1);
+                        }
+                        last = Some(pos);
+                    }
+                }
+                assert!(pet.scene.motion.rest_seconds() > 1.);
+            }
+        }
+    }
+
+    #[test]
+    fn a_live_idle_edit_moves_a_seated_cat_and_can_be_interrupted() {
+        let mut pet = Pet::new();
+        pet.scene.motion.settings.sit_after = 1.;
+        for _ in 0..230 {
+            idle_sample(&mut pet, 640., 360., 0, false);
+        }
+        assert!(pet.scene.motion.rest_seconds() > 1.);
+        pet.scene.motion.settings.idle_position = 1;
+        pet.scene.motion.settings.idle_gap = 120.;
+        pet.sync_tracking();
+        for _ in 0..210 {
+            idle_sample(&mut pet, 640., 360., 0, false);
+        }
+        let pos = idle_sample(&mut pet, 640., 360., 0, true);
+        assert!((pos - vec2(120., 0.)).length() < 1., "{pos:?}");
+        pet.scene.motion.settings.idle_position = 5;
+        pet.sync_tracking();
+        for _ in 0..55 {
+            idle_sample(&mut pet, 640., 360., 0, false);
+        }
+        assert!(pet.scene.motion.pivoting_after_travel() || pet.scene.motion.rest_seconds() < 1.);
+        for i in 0..35 {
+            idle_sample(&mut pet, 640. + i as f32 * 3., 360., 0, false);
+        }
+        assert!(pet.scene.motion.rest_seconds() < 0.06);
+    }
+
+    #[test]
+    fn a_distant_idle_slot_releases_for_a_click_then_reacquires_the_same_slot() {
+        for slot in 1..=8 {
+            let mut pet = Pet::new();
+            let cfg = &mut pet.scene.motion.settings;
+            cfg.idle_position = slot;
+            cfg.idle_gap = 160.;
+            cfg.sit_after = 1.;
+            pet.sync_tracking();
+            let target = crate::settings::direction(slot).unwrap() * 160.;
+            for _ in 0..240 {
+                idle_sample(&mut pet, 640., 360., 0, false);
+            }
+            let pos = idle_sample(&mut pet, 640., 360., 0, true);
+            assert!((pos - target).length() < 1., "{slot} {pos:?}");
+            let mut hit = false;
+            for frame in 0..50 {
+                let f = pet.sample(Input {
+                    buttons: u8::from(frame < 3),
+                    paint: 1,
+                    points: 152.,
+                    scale: 2.,
+                    ..at(640., 360.)
+                });
+                if pet.scene.motion.contact().is_some() {
+                    let (x, y) = pet.scene.render.forepaws[0];
+                    let miss = vec2(f.x + x / 2., f.y + y / 2.).length();
+                    assert!(miss < 3., "slot {slot} at {frame} missed by {miss}");
+                    hit = true;
+                }
+            }
+            assert!(hit, "slot {slot} missed tap");
+            for _ in 0..210 {
+                idle_sample(&mut pet, 640., 360., 0, false);
+            }
+            let after = idle_sample(&mut pet, 640., 360., 0, true);
+            assert!((after - target).length() < 1., "after {slot} {after:?}");
         }
     }
 
