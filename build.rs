@@ -11,6 +11,26 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    // Native MSVC uses the Windows SDK below. Cross builds can embed
+    // the same icon and version resource using MinGW's resource compiler.
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+        println!("cargo:rerun-if-env-changed=WINDRES");
+        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("cat.o");
+        let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+        let tool = env::var("WINDRES").unwrap_or_else(|_| format!("{arch}-w64-mingw32-windres"));
+        let status = Command::new(tool)
+            .args(["-i", "cat.rc", "-O", "coff", "-o"])
+            .arg(&out)
+            .status();
+        if matches!(status, Ok(s) if s.success()) {
+            println!("cargo:rustc-link-arg={}", out.display());
+        } else {
+            println!(
+                "cargo:warning=MinGW resource compiler unavailable. Building without app icon."
+            );
+        }
+        return;
+    }
     let root = PathBuf::from(env::var_os("ProgramFiles(x86)").unwrap_or_default())
         .join("Windows Kits/10/bin");
     let rc = std::fs::read_dir(root)

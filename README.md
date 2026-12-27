@@ -1,11 +1,17 @@
 # 喵步 MiaoStep
 
-一只跟着鼠标走、跑、后退、伸爪和睡觉的桌面猫。角色由 Rust 软件渲染器绘制，皮肤和行为配置保存在 JSON 里。
+一只跟着鼠标走、跑、后退、伸爪和睡觉的桌面猫。Windows 和 macOS 共用 Rust 动作与绘制核心。两端读取相同的角色 JSON，Windows 将个人设置保存到 settings.json，macOS 保存到用户偏好设置。
 
 | 版本 0.4.26 | 当前可用范围 |
 | --- | --- |
 | Windows x64 | 桌面指针、试玩窗口、托盘、控制面板和离线预览 |
 | macOS 14+ | 原生透明桌面跟随、菜单栏、角色八视图和离线动作帧 |
+
+## 两端共用的动作
+
+[桌面核心](src/desktop.rs) 每帧接收鼠标位置、按键、滚轮、屏幕边界和缩放，返回相对鼠标的画面位置、像素和刷新率。桌面、Windows 试玩与回放、离线图集都调用 `desktop::Pet::sample`。
+
+停步时，脚底稳住，胸腹回弹。回正以鼠标为轴，前爪迈短步，后腿交叉换步，完成最后一次落脚后再坐下。调节移动速度、跟随距离和回正角速度时，两端使用同一套计算。
 
 ## 从 Mac 开始
 
@@ -42,11 +48,12 @@ open target/black.bmp
 
 | 路径 | 内容 |
 | --- | --- |
+| `src/desktop.rs`、`src/desktop/` | 共用的追赶、落点、边缘限制、飞扑、拍击、视线与设置映射 |
 | `src/motion.rs`、`src/motion/` | 输入状态、步态、转向、拖动、休息、动作切换和气泡 |
 | `src/pose.rs`、`src/model.rs`、`src/raster.rs` | 姿态、角色几何、光栅化和阴影 |
-| `macos/`、`src/macos.rs` | AppKit 输入、透明绘制、追赶、屏幕边界与打包 |
-| `src/win.rs`、`src/win/`、`src/playground/` | Windows 原生输入、光标合成、屏幕边缘和交互验证 |
-| `panel/`、`defaults.json` | WPF 面板及 168 个配置字段 |
+| `macos/`、`src/macos.rs` | AppKit 输入、透明窗口、菜单栏、原生设置与打包 |
+| `src/win.rs`、`src/win/`、`src/playground/` | Win32 输入、DPI 换算、系统光标、拖放徽标和试玩窗口 |
+| `panel/`、`defaults.json` | WPF 面板及桌面默认设置 |
 | `cats/`、`thumbnails/`、`examples/` | 内置皮肤、缩略图和自定义示例 |
 | `tools/` | 动作图鉴和回放生成脚本 |
 

@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Offline skin gallery: sample the very same input -> pose -> pixel path used
 //! on the desktop. Durations describe the reference clips, not input delays.
-use crate::{Scene, cat, preview::composite};
+use crate::{
+    cat,
+    desktop::{Input, Pet},
+    pose::{Vec2, vec2},
+    preview::composite,
+};
 use std::{
     fs::File,
     io::{BufWriter, Write},
@@ -34,14 +39,6 @@ const CLIPS: [(usize, f32); 24] = [
     (32, 2.),
     (32, 1.2),
 ];
-// Keep a single desktop placement per replay, including unsaved simulation
-// ticks. The painted cursor and the motion input share the same pixel path.
-#[derive(Default)]
-struct Stage {
-    #[cfg(windows)]
-    place: crate::win::Placement,
-}
-
 fn pointer(id: usize, tick: i32) -> Option<(i32, i32)> {
     let ramp = |start: i32, span: i32, pixels: f32| {
         (pixels * crate::raster::smooth((tick - start) as f32 / span as f32)).round() as i32
@@ -55,20 +52,13 @@ fn pointer(id: usize, tick: i32) -> Option<(i32, i32)> {
     }
 }
 
-#[cfg(windows)]
-fn screen() -> crate::win::Screen {
-    crate::win::Screen {
-        rect: windows_sys::Win32::Foundation::RECT {
-            left: 0,
-            top: 0,
-            right: N as i32,
-            bottom: N as i32,
-        },
-        n: N,
-    }
-}
-
-fn sample(stage: &mut Stage, m: &mut Scene, id: usize, tick: i32, render: bool) -> Option<Vec<u8>> {
+fn sample(
+    position: &mut Vec2,
+    pet: &mut Pet,
+    id: usize,
+    tick: i32,
+    render: bool,
+) -> Option<Vec<u8>> {
     let mut buttons = 0;
     let mut dx = 0.;
     let mut dy = 0.;
@@ -117,44 +107,32 @@ fn sample(stage: &mut Stage, m: &mut Scene, id: usize, tick: i32, render: bool) 
         dx = (x - px) as f32;
         dy = (y - py) as f32;
     }
-    // Only #22 models a screen edge. The other demos are a crop of the desktop.
-    #[cfg(windows)]
-    let (ex, ey) = cursor.filter(|_| id == 21).map_or((0., 0.), |(x, y)| {
-        screen().edges(windows_sys::Win32::Foundation::POINT { x, y })
+    *position += vec2(dx, dy);
+    let (x, y) = cursor.unwrap_or((144, 144));
+    // Only clip 22 has a real edge. Other clips are desktop crops.
+    let border = if id == 21 { 0. } else { 1000. };
+    let frame = pet.sample(Input {
+        dt: 1. / 60.,
+        x: position.x,
+        y: position.y,
+        left: x as f32 + border,
+        top: y as f32 + border,
+        right: (N as i32 - x) as f32 + border,
+        bottom: (N as i32 - y) as f32 + border,
+        volume: vol,
+        buttons,
+        wheel,
+        loading: u8::from(id == 4),
+        role: u8::from(text),
+        points: N as f32,
+        scale: 1.,
+        paint: u8::from(render || cursor.is_some()),
+        ..Input::default()
     });
-    #[cfg(not(windows))]
-    let (ex, ey) = (0., 0.);
-    m.context(text, id == 4, vol, ex, ey);
-    if !render && cursor.is_none() {
-        m.simulate(1. / 60., dx, dy, buttons, wheel);
-        return None;
-    }
-    #[cfg(windows)]
-    let (pixels, offset) = if let Some((x, y)) = cursor {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{OCR_IBEAM, OCR_NORMAL};
-        let role = Some(if text { OCR_IBEAM } else { OCR_NORMAL });
-        m.pointer_role(role);
-        let mut pixels = m.body_frame(1. / 60., dx, dy, buttons, wheel, N);
-        let pos = m.place(
-            &mut stage.place,
-            &screen(),
-            &mut pixels,
-            crate::win::Pointer {
-                pt: windows_sys::Win32::Foundation::POINT { x, y },
-                role,
-                avoid: m.motion.needs_clearance(),
-            },
-            1. / 60.,
-        );
-        (pixels, (pos.x, pos.y))
-    } else {
-        (m.frame(1. / 60., dx, dy, buttons, wheel, N), (0, 0))
-    };
-    #[cfg(not(windows))]
-    let pixels = m.frame(1. / 60., dx, dy, buttons, wheel, N);
-    #[cfg(not(windows))]
-    let offset = cursor.map_or((0, 0), |(x, y)| (x - m.hot.0 as i32, y - m.hot.1 as i32));
-    render.then(|| show(&pixels, offset, cursor, id == 18, text))
+    let offset = cursor.map_or((0, 0), |(x, y)| {
+        (x + frame.x.round() as i32, y + frame.y.round() as i32)
+    });
+    render.then(|| show(&pet.pixels, offset, cursor, id == 18, text))
 }
 fn offset(id: usize) -> i32 {
     match id {
@@ -212,22 +190,6 @@ fn show(
         let bg = u32::from_be_bytes([0, buf[j], buf[j + 1], buf[j + 2]]);
         buf[j..j + 3].copy_from_slice(&composite(px, bg));
     }
-    #[cfg(windows)]
-    if let Some((x, y)) = cursor {
-        let side = 48;
-        let mark = crate::win::preview_marker(side, text);
-        for (i, px) in mark.into_iter().enumerate() {
-            let col = x + (i % side) as i32 - side as i32 / 2;
-            let row = y + (i / side) as i32 - side as i32 / 2;
-            if px >> 24 == 0 || col as usize >= N || row as usize >= N {
-                continue;
-            }
-            let k = (row as usize * N + col as usize) * 3;
-            let bg = u32::from_be_bytes([0, buf[k], buf[k + 1], buf[k + 2]]);
-            buf[k..k + 3].copy_from_slice(&composite(px, bg));
-        }
-    }
-    #[cfg(not(windows))]
     if let Some((x, y)) = cursor {
         for dy in -14i32..=14 {
             for dx in -6i32..=6 {
@@ -264,27 +226,33 @@ pub fn write(folder: &Path, skins: &Path) -> Result<(), String> {
             File::create(folder.join(format!("cat{k}.rgb"))).map_err(|e| e.to_string())?,
         );
         for (id, (count, seconds)) in CLIPS.into_iter().enumerate() {
-            let mut stage = Stage::default();
-            let mut m = Scene::new();
-            m.motion.set_scale(N as f32 / 190.);
-            m.motion.settings.signature = id == 22;
-            m.cats = vec![c.clone()];
-            if id == 15 || id == 19 || id == 20 {
+            let mut position = Vec2::ZERO;
+            let mut pet = Pet::from_cats(vec![c.clone()]);
+            pet.scene.motion.settings.signature = id == 22;
+            if matches!(id, 15 | 19 | 20) {
                 for _ in 0..20 {
-                    m.simulate(1. / 60., 5., 1.3, 0, 0);
+                    position += vec2(5., 1.3);
+                    pet.sample(Input {
+                        x: position.x,
+                        y: position.y,
+                        dt: 1. / 60.,
+                        points: N as f32,
+                        scale: 1.,
+                        ..Input::default()
+                    });
                 }
             }
             for tick in -offset(id)..0 {
-                sample(&mut stage, &mut m, id, tick, false);
+                sample(&mut position, &mut pet, id, tick, false);
             }
             let mut tick = 0;
             for idx in 0..count {
                 let target = ((idx as f32 / count as f32) * seconds * 60.).round() as i32;
                 while tick < target {
-                    sample(&mut stage, &mut m, id, tick, false);
+                    sample(&mut position, &mut pet, id, tick, false);
                     tick += 1;
                 }
-                let rgb = sample(&mut stage, &mut m, id, tick, true).unwrap();
+                let rgb = sample(&mut position, &mut pet, id, tick, true).unwrap();
                 frames.write_all(&rgb).map_err(|e| e.to_string())?;
                 tick += 1;
             }

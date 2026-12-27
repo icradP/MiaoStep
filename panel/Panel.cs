@@ -98,7 +98,8 @@ sealed class ControlPanel {
         whole("fps",30,144);
         whole("transition_fps",30,144);
         whole("idle_fps",20,144);
-        whole("sleep_fps",20,144);
+        whole("sleep_fps",12,144);
+        whole("follow_position",0,8);
         whole("follow_ms",0,140);
         whole("chord_ms",0,150);
         return result;
@@ -697,7 +698,11 @@ sealed class ControlPanel {
                     Number("reverse_px","反向后退距离",4,55,.5,"像素","backstep");
                     Group("跟随");
                     Number("follow_ms","跟随延迟",0,140,1,"毫秒");
-                    Number("turn_rate","转身速度",.4,2,.05,"倍");
+                    Number("follow_speed","跟随速度",.4,2,.05,"倍");
+                    Number("follow_gap","跟随距离",0,160,1,"点");
+                    Segments("follow_position","停靠方位",new[]{"自动","→","↘","↓","↙","←","↖","↑","↗"},new object[]{0,1,2,3,4,5,6,7,8});
+                    Number("turn_rate","移动转身速度",.4,2,.01,"倍");
+                    Number("home_speed","回正速度",60,300,5,"°/秒");
                     Number("dash_min","远距离追赶门槛",240,1200,10,"单位","dash");
                     Number("dash_speed","追赶速度",.75,1.5,.05,"倍");
                     Hint("停稳后，鼠标一次跳过这段距离，猫咪会追到再拍爪。默认门槛在中号下约为 384 像素。继续移动或开始拖动会结束追赶。");
@@ -822,7 +827,7 @@ sealed class ControlPanel {
                     Number("fps","总帧率上限",30,144,1,"帧/秒");
                     Number("transition_fps","待机动作帧率",30,144,1,"帧/秒");
                     Number("idle_fps","静止帧率",20,144,1,"帧/秒");
-                    Number("sleep_fps","熟睡帧率",20,144,1,"帧/秒");
+                    Number("sleep_fps","熟睡帧率",12,144,1,"帧/秒");
                     Hint("静止 3 秒后，挪位、坐下、洗脸等动作使用待机动作帧率。各项均受总帧率上限和显示器刷新率限制。");
                     Group("使用提示");
                     Hint("窗口试玩不会替换系统指针。启动桌面后，右击托盘图标可以调整设置或退出。");
@@ -1104,7 +1109,7 @@ sealed class ControlPanel {
                 Snapshot(output,i==2?"drag-controls":"detail-"+i,882,608);
             }
         }
-        if(rendered.Count!=168 || !rendered.SetEquals(defaults.Keys))throw new Exception("Settings fields differ from panel controls.");
+        if(rendered.Count!=172 || !rendered.SetEquals(defaults.Keys))throw new Exception("Settings fields differ from panel controls.");
         // Exercise the real controls on an isolated profile, even if the
         // installed settings differ from the defaults. Never save that profile.
         changed.Clear();
@@ -1242,7 +1247,7 @@ sealed class ControlPanel {
         var rateKeys=new[]{"transition_fps","idle_fps","sleep_fps"};
         foreach (var key in rateKeys) {
             var box=rates[key];
-            if (box.Maximum!=144 || box.Minimum!=(key=="transition_fps"?30:20) || box.TickFrequency!=1 || box.Value!=Convert.ToDouble(defaults[key],Inv))
+            if (box.Maximum!=144 || box.Minimum!=(key=="transition_fps"?30:key=="sleep_fps"?12:20) || box.TickFrequency!=1 || box.Value!=Convert.ToDouble(defaults[key],Inv))
                 throw new Exception("Cadence control differs "+key);
             box.Value=53;
             if (!EqualValue(values[key],53))throw new Exception("Cadence was not saved "+key);

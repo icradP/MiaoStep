@@ -150,9 +150,9 @@ pub(super) fn strike(
     let zoom = scene.cats[scene.index].cursor_scale;
     let delta = (cursor - vec2(95., 126.) * scale) / (scale * zoom);
     // Logical desktop distances projected onto the same axis as the rig.
-    let units = input.scale as f32 / (scale * zoom);
+    let units = input.scale / (scale * zoom);
     let edges = (delta.x - input.left * units, delta.x + input.right * units);
-    let density = input.scale as f32;
+    let density = input.scale;
     let clip = (
         cursor.x - input.left * density,
         cursor.y - input.top * density,
@@ -305,7 +305,7 @@ pub(super) fn strike(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::macos::Pet;
+    use crate::desktop::Pet;
 
     fn sample(x: f32, y: f32) -> Input {
         Input {
@@ -315,8 +315,8 @@ mod tests {
             top: y,
             right: 1920. - x,
             bottom: 1080. - y,
-            scale: 2,
-            points: 224,
+            scale: 2.,
+            points: 224.,
             paint: 1,
             dt: 1. / 60.,
             ..Input::default()
@@ -370,8 +370,8 @@ mod tests {
                 let mut pet = Pet::new();
                 let input = Input {
                     skin,
-                    points,
-                    scale,
+                    points: points as f32,
+                    scale: scale as f32,
                     dt: 1. / hz as f32,
                     ..sample(800., 410.)
                 };
@@ -435,8 +435,8 @@ mod tests {
         for (first, held) in [(1, 1), (2, 2), (4, 4), (3, 3), (1, 3), (2, 3)] {
             let mut pet = Pet::new();
             let input = Input {
-                points: 152,
-                scale: 1,
+                points: 152.,
+                scale: 1.,
                 ..sample(816., 416.)
             };
             for _ in 0..35 {
@@ -505,8 +505,8 @@ mod tests {
     fn unreachable_clicks_emit_the_pulse_at_the_pad_not_the_cursor() {
         let mut pet = Pet::new();
         let input = Input {
-            points: 152,
-            scale: 2,
+            points: 152.,
+            scale: 2.,
             ..sample(648., 1.)
         };
         for _ in 0..48 {
@@ -548,14 +548,14 @@ mod tests {
             let mut pet = Pet::new();
             let start = Input {
                 skin,
-                points: 152,
-                scale: 1,
+                points: 152.,
+                scale: 1.,
                 ..sample(148., 440.)
             };
             let end = Input {
                 skin,
-                points: 152,
-                scale: 1,
+                points: 152.,
+                scale: 1.,
                 ..sample(950., 440.)
             };
             for _ in 0..35 {
@@ -578,8 +578,8 @@ mod tests {
     fn rapid_alternating_clicks_each_get_a_full_swing() {
         let mut pet = Pet::new();
         let input = Input {
-            points: 152,
-            scale: 1,
+            points: 152.,
+            scale: 1.,
             ..sample(540., 380.)
         };
         for _ in 0..36 {
@@ -615,8 +615,8 @@ mod tests {
         for (x, button) in [(0., 2), (1919., 1)] {
             let mut pet = Pet::new();
             let input = Input {
-                points: 152,
-                scale: 1,
+                points: 152.,
+                scale: 1.,
                 ..sample(x, 410.)
             };
             for _ in 0..45 {
@@ -654,8 +654,8 @@ mod tests {
                 let mut pet = Pet::new();
                 let input = Input {
                     skin,
-                    scale,
-                    points,
+                    scale: scale as f32,
+                    points: points as f32,
                     ..sample(x, y)
                 };
                 for i in 0..45 {
@@ -715,8 +715,8 @@ mod tests {
                 }
                 let idle = Input {
                     skin,
-                    scale: 1,
-                    points: 190,
+                    scale: 1.,
+                    points: 190.,
                     ..sample(650., 1.)
                 };
                 for _ in 0..55 {
@@ -765,8 +765,8 @@ mod tests {
             pet.tracking.fixed = Some(position);
             pet.tracking.gap = 160.;
             let input = Input {
-                points: 152,
-                scale: 1,
+                points: 152.,
+                scale: 1.,
                 ..sample(810., 1.)
             };
             for _ in 0..50 {
@@ -810,8 +810,8 @@ mod tests {
             let mut pet = Pet::new();
             let idle = Input {
                 skin,
-                points: 152,
-                scale: 1,
+                points: 152.,
+                scale: 1.,
                 ..sample(760., 1.)
             };
             for _ in 0..32 {
@@ -864,8 +864,8 @@ mod tests {
         for skin in 0..3 {
             let mut pet = Pet::new();
             let top = Input {
-                scale: 1,
-                points: 152,
+                scale: 1.,
+                points: 152.,
                 ..sample(1500., 1.)
             };
             for _ in 0..36 {
@@ -886,8 +886,8 @@ mod tests {
                 pet.sample(Input {
                     buttons: u8::from(i == 0),
                     skin,
-                    scale: 1,
-                    points: 152,
+                    scale: 1.,
+                    points: 152.,
                     ..sample(160., 1.)
                 });
                 assert_eq!(pet.scene.render.lift, 0.);
@@ -900,8 +900,8 @@ mod tests {
         for x in [0., 1919.] {
             let mut pet = Pet::new();
             let input = Input {
-                scale: 1,
-                points: 190,
+                scale: 1.,
+                points: 190.,
                 ..sample(x, 1.)
             };
             for _ in 0..36 {
@@ -922,7 +922,7 @@ mod tests {
                 );
                 peak = peak.max(pet.scene.render.lift);
                 if tick > 55 {
-                    let dx = frame.x + input.points as f32 * 0.5;
+                    let dx = frame.x + input.points * 0.5;
                     assert!(if x < 10. { dx > 0. } else { dx < 0. });
                 }
             }
@@ -934,8 +934,8 @@ mod tests {
     fn dragging_after_a_held_high_pat_uses_the_normal_drag_threshold() {
         let mut pet = Pet::new();
         let input = Input {
-            points: 152,
-            scale: 1,
+            points: 152.,
+            scale: 1.,
             ..sample(810., 1.)
         };
         for tick in 0..90 {

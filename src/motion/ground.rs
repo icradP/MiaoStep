@@ -629,7 +629,7 @@ impl Motion {
         let gain = q.rim
             * self.settings.corner_arc
             * self.top_reach()
-            * curve(0., 64., self.settings.follow_ms as f32);
+            * curve(0., 64., self.settings.follow_delay() as f32);
         let t = q.elapsed;
         let flick = gain * envelope(t, 0., 0.075, 0.385, 0.58);
         let spring = gain * envelope(t, 0.025, 0.105, 0.155, 0.245);
@@ -676,7 +676,7 @@ impl Motion {
         if distance > 3.5 {
             self.ground.rush = if self.settings.dash
                 && distance > self.settings.dash_min
-                && self.settings.follow_ms > 0
+                && self.settings.follow_delay() > 0
                 && self.since_travel > 0.18
                 && self.speed < 120.
                 && self.tap >= 1.
@@ -805,7 +805,7 @@ impl Motion {
         // A delayed press can arrive a few frames after the warp. Reserve
         // some of the initial travel for the paw instead of paying for both
         // a full cursor-length lag and the reach of the stroke.
-        let delay = self.settings.follow_ms;
+        let delay = self.settings.follow_delay();
         let mut reserve = g.leap.abs() / LEAP;
         if !strike {
             reserve *= curve(0., 64., delay as f32) * curve(140., 64., delay as f32);
@@ -868,12 +868,8 @@ impl Motion {
             self.wake > 0. || self.fall > 0. || self.purr > 0. || self.roll.active || planted;
         let stay = frozen && !strike && !self.dragging;
         let old = g.gap;
-        // The center cannot orbit the hotspot instantly. Use a bounded
-        // foot shuffle for a change of flank. A click can close the last
-        // part of the gap within the paw's windup.
-        // Rotate about the midpoint of the two front pads. Account for
-        // the character's painted bearing and scale. Keep the resulting
-        // offset through the last step so the spring cannot undo the pivot.
+        // Rotate the actual pointer-to-body vector in the desk plane.
+        // The torso and all four feet orbit the same stationary mouse.
         if strike
             || contact
             || self.since_travel == 0.
@@ -885,12 +881,10 @@ impl Motion {
         {
             g.pivoted = false;
         }
-        let pivot = |angle| {
-            forward(recovery::bearing(angle, self.directional_sit))
-                * (self.forepaw_radius * self.cursor_zoom)
-        };
         if self.recovery.pivoting && !contact && !stay {
-            g.gap = old + travel + pivot(self.yaw) - pivot(self.yaw - self.recovery.yaw_step);
+            let (sin, cos) = self.recovery.yaw_step.sin_cos();
+            let v = old + travel;
+            g.gap = vec2(cos * v.x + sin * v.y, cos * v.y - sin * v.x);
             g.pivoted = true;
         } else if g.pivoted && !stay {
             g.gap = old + travel;
@@ -939,13 +933,6 @@ impl Motion {
             // normal paw reach. Rotating must not move the body around it.
             if !strike && !contact && !self.dragging {
                 desired *= 1. - self.center_weight;
-                if let Some(goal) = self.destination
-                    && self.at_destination
-                {
-                    // Place the front pivot during the approach, so swinging
-                    // the hips ends at the user's selected ground position.
-                    desired += (pivot(self.yaw) - pivot(goal)) * self.center_weight;
-                }
             }
             let residual = desired - old;
             let rate = if strike {
@@ -1011,6 +998,13 @@ impl Motion {
         let gaze = (local / REACH).clamp(-0.75, 0.75);
         follow(&mut g.gaze, gaze, 19., dt);
         follow(&mut g.sweep, self.turn, 3.5, dt);
+    }
+
+    pub(super) fn turn_center(&self) -> Vec2 {
+        let f = forward(self.yaw);
+        let l = left(self.yaw);
+        let v = self.ground.gap / self.cursor_zoom;
+        vec2(v.dot(l), v.dot(f))
     }
 
     pub(super) fn paw_target(&self) -> pose::Vec3 {

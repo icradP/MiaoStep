@@ -154,7 +154,6 @@ impl Motion {
 
     // Called by both Windows surfaces after the initial full-rate window.
     // Look ahead by one possible slow frame to catch the start of a gesture.
-    #[cfg(any(windows, test, all(target_os = "macos", feature = "macos-app")))]
     pub(crate) fn rest_fps(&self) -> u32 {
         let cfg = &self.settings;
         let due = |start: f32, span: f32| (-0.05..span + 0.12).contains(&(self.rest - start));
@@ -579,7 +578,7 @@ mod tests {
         );
         let params:Settings=serde_json::from_str(r#"{"transition_fps":200,"idle_fps":59.5,"sleep_fps":-1,"wake_s":0,"stretch_s":7,"sleep_blend_s":0,"groom_s":10,"doze_s":0}"#).unwrap();
         let p = params.validated();
-        assert_eq!((p.transition_fps, p.idle_fps, p.sleep_fps), (144, 60, 20));
+        assert_eq!((p.transition_fps, p.idle_fps, p.sleep_fps), (144, 60, 12));
         assert_eq!(
             (p.wake_s, p.stretch_s, p.sleep_blend_s, p.groom_s, p.doze_s),
             (1.4, 5.6, 0.5, 4., 1.)

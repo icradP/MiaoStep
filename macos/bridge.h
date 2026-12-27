@@ -4,7 +4,8 @@ typedef struct {
     // x and y in logical desktop points, with y increasing downwards.
     float dt, x, y, left, top, right, bottom, peak;
     int32_t wheel, volume;
-    uint32_t skin, points, scale;
+    uint32_t skin;
+    float points, scale;
     uint8_t buttons, role, loading, paint;
 } MiaoInput;
 typedef struct {

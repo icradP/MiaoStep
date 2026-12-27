@@ -3,17 +3,24 @@
 //! cursor. OLE drag icons, custom app cursors and large frames use a
 //! click-through window instead. Both paths use the same placement math.
 //! --smoke never installs any cursor.
+// The old cursor-bitmap placement fixtures remain available to the
+// historical Win32 validation suite only. Live animation uses desktop::Pet.
 mod badge;
+#[cfg(test)]
 mod caption;
 mod composite;
+pub(crate) mod desktop;
 mod glyph;
 mod output;
 mod recovery;
 mod replay;
+#[cfg(test)]
 mod rim;
 mod screens;
+#[cfg(test)]
 mod sleep;
 pub(crate) use glyph::{BusyClock, marker_side};
+#[cfg(test)]
 pub(crate) use rim::Pointer;
 pub(crate) fn replay(dir: &std::path::Path) -> Result<(), String> {
     replay::write(dir)
@@ -21,7 +28,7 @@ pub(crate) fn replay(dir: &std::path::Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod validation;
-use crate::Scene;
+use crate::{Scene, desktop::Pet as Engine};
 use std::{
     io,
     process::Command,
@@ -492,6 +499,7 @@ pub(crate) fn next_frame(due: Instant, finished: Instant, interval: Duration) ->
     // discarding any further backlog, instead of adding a full extra sleep.
     (due + interval).max(finished)
 }
+#[cfg(test)]
 impl Scene {
     // Pointer traffic always gets the display-limited active period.
     // Pose changes, captions and sleep have independent idle budgets.
@@ -554,13 +562,18 @@ impl Screen {
         )
     }
 }
-pub(crate) fn preview_marker(n: usize, text: bool) -> Vec<u32> {
-    glyph::pixels(n, if text { OCR_IBEAM } else { OCR_NORMAL }, "ring")
+#[derive(Clone, Copy)]
+struct Grip {
+    x: f32,
+    y: f32,
+    weight: f32,
 }
 
 #[derive(Default)]
 pub(crate) struct Placement {
+    #[cfg(test)]
     caption: caption::Layer,
+    #[cfg(test)]
     sleep: sleep::Layer,
     badge: badge::Badge,
     // Corrections relative to the real pointer, so the cat follows the pointer
@@ -583,12 +596,15 @@ pub(crate) struct Placement {
     previous: Option<(POINT, POINT)>,
     rim_clearance: Option<f32>,
     rim_right: bool,
-    grip: Option<rim::Grip>,
+    grip: Option<Grip>,
+    #[cfg(test)]
     rim_entry: Option<rim::Entry>,
+    #[cfg(test)]
     dangling: rim::Release,
     inset_release: f32,
     wall_landing: f32,
     crossing: f32,
+    #[cfg(test)]
     edge_blend: f32,
     // Side and progress along the same route, from above (0) to below (1).
     // Reversals can retrace it without starting over on the opposite side.
@@ -1200,6 +1216,7 @@ impl Screen {
     }
 }
 
+#[cfg(test)]
 impl Scene {
     /// Capture the pointer form alongside the button sample, before simulation.
     /// A private application cursor must not inherit the last stock role.
@@ -1809,7 +1826,7 @@ fn volume_key(previous: &mut i32) -> i32 {
 fn smoke_test() -> Result<(), String> {
     // Validate the recovery helper handshake without arming restoration.
     let _guard = Arrow::begin(&recovery::Session::current()?, false)?;
-    let mut scene = Scene::new();
+    let mut engine = Engine::from_scene(Scene::new());
     let mut pet = Pet::new(112)?;
     let mut place = Placement::default();
     let timer = Pacer::new();
@@ -1825,31 +1842,21 @@ fn smoke_test() -> Result<(), String> {
             n,
         };
         for step in 0..4 {
-            scene.select(step % scene.names().len().max(1));
+            engine
+                .scene
+                .select(step % engine.scene.names().len().max(1));
             let pt = POINT {
                 x: if step & 1 != 0 { -1920 } else { -1 },
                 y: if step & 2 != 0 { -1080 } else { -1 },
             };
-            let (ex, ey) = mon.edges(pt);
-            let text = step % 2 != 0;
-            scene.context(text, step == 1, 0, ex, ey);
-            let pixels = scene.frame(
-                0.016,
-                3.,
-                1.,
-                step as u8,
-                if step == 3 { 120 } else { 0 },
-                n,
-            );
-            let pos = place.at(
-                &mon,
-                pt,
-                scene.hot,
-                Bounds::measure(&pixels, n),
-                text,
-                0.016,
-            );
-            pet.draw(pos, &pixels, n, false)?;
+            let mut input = mon.input(pt, 96, engine.scene.current(), None, step % 2 != 0);
+            input.dt = 0.016;
+            input.loading = u8::from(step == 1);
+            input.buttons = step as u8;
+            input.wheel = if step == 3 { 120 } else { 0 };
+            let frame = engine.sample(input);
+            let pos = place.present(&engine, &mon, pt, &input, &frame);
+            pet.draw(pos, &engine.pixels, n, false)?;
             if unsafe { IsWindowVisible(pet.h) } != 0 {
                 return Err("测试窗口意外可见".into());
             }
@@ -1971,25 +1978,23 @@ pub fn run(smoke: bool) -> Result<(), String> {
             crate::alert(&warnings.join("\n\n"));
         }
         let result = (|| -> Result<(), String> {
-            let mut scene = Scene::live();
-            let mut scale = scene.motion.settings.size;
+            let mut engine = desktop::live();
+            let mut scale = engine.scene.motion.settings.size;
             let mut frames = CursorFrames::default();
             let mut monitor: HMONITOR = null_mut();
-            let mut cursor_mode = scene.motion.settings.cursor.clone();
+            let mut cursor_mode = engine.scene.motion.settings.cursor.clone();
             let mut pet = Pet::new(152)?;
             let mut place = Placement::default();
             let mut arrow = Arrow::begin(&session, true)?;
             let clock = Pacer::new();
             let mut last = Instant::now();
             let mut next = last;
-            let mut active_period = frame_period(scene.motion.settings.fps);
-            let mut moved = last;
+            let mut active_period = frame_period(engine.scene.motion.settings.fps);
             let mut prev = None::<POINT>;
             let mut last_text = false;
-            let mut last_role = None;
             let mut displays = Displays::default();
             let mut paused = false;
-            let mut auto = scene.motion.settings.auto_pause;
+            let mut auto = engine.scene.motion.settings.auto_pause;
             let mut fullscreen = false;
             let mut next_scan = last;
             let mut pending = Raw::default();
@@ -2020,7 +2025,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
                                 pet.hide();
                                 arrow.restore()?;
                                 frames = CursorFrames::default();
-                                menu(h, paused, scale, &scene, auto)
+                                menu(h, paused, scale, &engine.scene, auto)
                             } else {
                                 msg.wParam
                             };
@@ -2030,10 +2035,10 @@ pub fn run(smoke: bool) -> Result<(), String> {
                                 5 => {
                                     pet.hide();
                                     arrow.restore()?;
-                                    scene.reload();
+                                    engine.scene.reload();
                                 }
                                 6 | 11 | 12 => {
-                                    scene.motion.settings.cursor = match action {
+                                    engine.scene.motion.settings.cursor = match action {
                                         6 => "ring",
                                         11 => "native",
                                         _ => "dot",
@@ -2054,15 +2059,15 @@ pub fn run(smoke: bool) -> Result<(), String> {
                                 }
                                 8 => auto = !auto,
                                 9 => break 'frames,
-                                id if id >= CAT && id - CAT < scene.names().len() => {
-                                    scene.select(id - CAT)
+                                id if id >= CAT && id - CAT < engine.scene.names().len() => {
+                                    engine.scene.select(id - CAT)
                                 }
                                 _ => {}
                             }
                             if matches!(action, 2..=6 | 8 | 11 | 12) || action >= CAT {
-                                scene.motion.settings.size = scale;
-                                scene.motion.settings.auto_pause = auto;
-                                if let Err(e) = scene.motion.settings.save() {
+                                engine.scene.motion.settings.size = scale;
+                                engine.scene.motion.settings.auto_pause = auto;
+                                if let Err(e) = engine.scene.motion.settings.save() {
                                     crate::alert(&e);
                                 }
                             }
@@ -2080,12 +2085,11 @@ pub fn run(smoke: bool) -> Result<(), String> {
                             // lose releases. Display changes alone cannot.
                             if interrupted || msg.wParam == 0 {
                                 pending = Raw::default();
-                                scene.motion.cancel_input();
+                                engine.reset();
                             }
                             last = Instant::now();
                             next = last;
                             next_scan = last;
-                            moved = last;
                         }
                         WM_INPUT => {
                             if !paused && !fullscreen && GetWindowLongPtrW(h, GWLP_USERDATA) == 0 {
@@ -2116,16 +2120,15 @@ pub fn run(smoke: bool) -> Result<(), String> {
                     clock.wait(next)?;
                     continue;
                 }
-                if scene.poll_settings() {
-                    scale = scene.motion.settings.size;
-                    auto = scene.motion.settings.auto_pause;
+                if engine.poll_settings() {
+                    scale = engine.scene.motion.settings.size;
+                    auto = engine.scene.motion.settings.auto_pause;
                     next_scan = now;
-                    moved = now;
                 }
-                if cursor_mode != scene.motion.settings.cursor {
+                if cursor_mode != engine.scene.motion.settings.cursor {
                     arrow.restore()?;
                     frames = CursorFrames::default();
-                    cursor_mode.clone_from(&scene.motion.settings.cursor);
+                    cursor_mode.clone_from(&engine.scene.motion.settings.cursor);
                 }
                 if now >= next_scan {
                     let mut s = 0;
@@ -2155,7 +2158,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
                     // cannot prove that a physical press remained continuous.
                     let held = sample.is_some_and(|s| s.flags & CURSOR_SUPPRESSED == 0)
                         && key_down(if swapped { VK_RBUTTON } else { VK_LBUTTON });
-                    pending.cursor_gap(&mut scene.motion, held);
+                    pending.cursor_gap(&mut engine.scene.motion, held);
                     sound.clear();
                     next = cursor_retry(&mut last, now, suspended);
                     continue;
@@ -2165,12 +2168,11 @@ pub fn run(smoke: bool) -> Result<(), String> {
                 let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
                 let (display, screen) = displays.desktop(mon, now, pt, scale)?;
                 if prev.is_none_or(|old| monitor != mon && !screen.contains(old)) {
-                    scene.motion.reset_chase();
+                    engine.reset_tracking();
                     place = Placement::default();
                     prev = None;
                 }
                 monitor = mon;
-                let (ex, ey) = screen.edges_in(pt, scene.motion.settings.edge_range);
                 let text = info.hCursor == LoadCursorW(null_mut(), IDC_IBEAM);
                 last_text = text;
                 let loading = info.hCursor == LoadCursorW(null_mut(), IDC_WAIT)
@@ -2185,34 +2187,33 @@ pub fn run(smoke: bool) -> Result<(), String> {
                     .into_iter()
                     .enumerate()
                     .fold(0u8, |a, (i, k)| a | ((key_down(k) as u8) << i));
-                scene.motion.set_dpi(display.dpi);
+                engine.scene.motion.set_dpi(display.dpi);
                 let (buttons, repressed, wheel, press_text) =
-                    pending.sample_at(&mut scene.motion, pt, held, text);
+                    pending.sample_at(&mut engine.scene.motion, pt, held, text);
                 let dt = if prev.is_none() {
                     1. / 60.
                 } else {
                     now.duration_since(last).as_secs_f32().clamp(0.001, 0.08)
                 };
-                let old = prev.replace(pt).unwrap_or(pt);
-                let (dx, dy) = ((pt.x - old.x) as f32, (pt.y - old.y) as f32);
-                if dx != 0.
-                    || dy != 0.
-                    || wheel != 0
-                    || vol != 0
-                    || buttons != 0
-                    || loading
-                    || active_role != last_role
-                {
-                    moved = now;
-                }
-                last_role = active_role;
+                prev = Some(pt);
                 last = now;
-                scene.context(press_text, loading, vol, ex, ey);
-                scene.pointer_role(active_role);
                 if repressed != 0 {
-                    scene.motion.repress(repressed);
+                    engine.scene.motion.repress(repressed);
                 }
-                let mut pixels = scene.body_frame(dt, dx, dy, buttons, wheel, screen.n);
+                let mut input = screen.input(
+                    pt,
+                    display.dpi,
+                    engine.scene.current(),
+                    active_role,
+                    press_text,
+                );
+                input.dt = dt;
+                input.loading = u8::from(loading);
+                input.volume = vol;
+                input.buttons = buttons;
+                input.wheel = wheel;
+                let frame = engine.sample(input);
+                let pixels = &engine.pixels;
                 // Input deltas remain based on the simulation sample. Use
                 // the latest role for the image even during a fast crossing.
                 let current = cursor_sample().unwrap_or_default();
@@ -2225,26 +2226,16 @@ pub fn run(smoke: bool) -> Result<(), String> {
                     continue;
                 };
                 place.desktop_feedback(
-                    &scene.motion,
+                    &engine.scene.motion,
                     present_role.is_none().then_some(current.hCursor),
                 );
-                let position = scene.place(
-                    &mut place,
-                    &screen,
-                    &mut pixels,
-                    Pointer {
-                        pt: fresh,
-                        role: present_role,
-                        avoid: scene.motion.needs_clearance(),
-                    },
-                    dt,
-                );
+                let position = place.present(&engine, &screen, fresh, &input, &frame);
                 let native = frames.present(
                     &mut arrow,
                     CursorImage {
                         role: present_role,
                         side: marker_side(display.dpi),
-                        pixels: &pixels,
+                        pixels,
                         n: screen.n,
                         offset: (position.x - fresh.x, position.y - fresh.y),
                         mode: &cursor_mode,
@@ -2253,12 +2244,12 @@ pub fn run(smoke: bool) -> Result<(), String> {
                 if native {
                     pet.hide();
                 } else {
-                    pet.draw(position, &pixels, screen.n, true)?;
+                    pet.draw(position, pixels, screen.n, true)?;
                 }
                 active_period = display
                     .interval
-                    .max(frame_period(scene.motion.settings.fps));
-                let interval = scene.frame_interval(active_period, now.duration_since(moved));
+                    .max(frame_period(engine.scene.motion.settings.fps));
+                let interval = active_period.max(frame.interval());
                 next = next_frame(next, Instant::now(), interval);
             }
             pet.hide();

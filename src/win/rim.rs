@@ -123,12 +123,7 @@ impl Release {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Grip {
-    pub(super) x: f32,
-    pub(super) y: f32,
-    pub(super) weight: f32,
-}
+use super::Grip;
 
 #[derive(Clone, Copy)]
 pub(super) struct Entry {

@@ -208,7 +208,7 @@ struct TurningView: View {
                     set: { settings.tracking.homeWait = $0 }
                 ), 0.3...2, 0.01, "秒")
             } header: { Text("转身与回正") } footer: {
-                Text("停下后以前爪为轴，后脚沿较短的一侧交替迈步。站稳后再坐下。")
+                Text("停下后绕鼠标沿短弧转身，前爪迈小碎步，后脚交叉换步，站稳后再坐下。")
             }
             Section {
                 Toggle("滚动时翻滚", isOn: $settings.roll)

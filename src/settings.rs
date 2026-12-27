@@ -37,6 +37,11 @@ pub struct Settings {
     pub sleep_fps: u32,
     #[serde(deserialize_with = "whole_number")]
     pub follow_ms: u32,
+    pub follow_speed: f32,
+    pub follow_gap: f32,
+    #[serde(deserialize_with = "whole_number")]
+    pub follow_position: u8,
+    pub home_speed: f32,
     pub auto_pause: bool,
     pub walk: bool,
     pub run: bool,
@@ -210,6 +215,10 @@ impl Default for Settings {
             idle_fps: 30,
             sleep_fps: 21,
             follow_ms: 64,
+            follow_speed: 1.,
+            follow_gap: 0.,
+            follow_position: 0,
+            home_speed: 90.,
             auto_pause: true,
             walk: true,
             run: true,
@@ -378,14 +387,39 @@ pub fn beside(file: &str) -> PathBuf {
         .with_file_name(file)
 }
 impl Settings {
+    // The standalone pose sampler keeps its original timing. Both desktop
+    // hosts and the gallery start from this one interactive profile.
+    pub(crate) fn desktop() -> Self {
+        Self {
+            spin_px: 96.,
+            spin_speed: 1850.,
+            follow_ms: 42,
+            turn_rate: 1.24,
+            idle_fps: 24,
+            sleep_fps: 12,
+            nap_after: 3.25,
+            nap_cancel: 2.6,
+            ..Self::default()
+        }
+    }
+    pub(crate) fn follow_delay(&self) -> u32 {
+        (self.follow_ms as f32 / self.follow_speed)
+            .round()
+            .clamp(0., 140.) as u32
+    }
+
     pub fn validated(mut self) -> Self {
         self.size = self.size.min(2);
         self.shadow_strength = self.shadow_strength.clamp(0., 1.5);
         self.follow_ms = self.follow_ms.min(140);
+        self.follow_speed = self.follow_speed.clamp(0.4, 2.);
+        self.follow_gap = self.follow_gap.clamp(0., 160.);
+        self.follow_position = self.follow_position.min(8);
+        self.home_speed = self.home_speed.clamp(60., 300.);
         self.fps = self.fps.clamp(30, 144);
         self.transition_fps = self.transition_fps.clamp(30, 144);
         self.idle_fps = self.idle_fps.clamp(20, 144);
-        self.sleep_fps = self.sleep_fps.clamp(20, 144);
+        self.sleep_fps = self.sleep_fps.clamp(12, 144);
         self.say_seconds = self.say_seconds.clamp(0.4, 3.);
         for line in [
             &mut self.bubble_text,
@@ -642,13 +676,33 @@ mod tests {
     }
 
     #[test]
+    fn desktop_tracking_settings_round_trip_and_bound_old_profiles() {
+        let profile=serde_json::from_str::<Settings>(r#"{"follow_ms":84,"follow_speed":2,"follow_gap":300,"follow_position":5,"home_speed":20}"#).unwrap().validated();
+        assert_eq!(profile.follow_delay(), 42);
+        assert_eq!(
+            (
+                profile.follow_gap,
+                profile.follow_position,
+                profile.home_speed
+            ),
+            (160., 5, 60.)
+        );
+        let saved = serde_json::to_string(&profile).unwrap();
+        let loaded = serde_json::from_str::<Settings>(&saved)
+            .unwrap()
+            .validated();
+        assert_eq!(loaded, profile);
+        assert_eq!(loaded.follow_ms, 84);
+    }
+
+    #[test]
     fn panel_and_motion_defaults_match() {
         let defaults: Settings = serde_json::from_str(include_str!("../defaults.json")).unwrap();
         // Deserializing a partial file can silently fill in missing controls.
         // Check the panel's real key set before comparing validated values.
         let panel: serde_json::Value =
             serde_json::from_str(include_str!("../defaults.json")).unwrap();
-        let engine = serde_json::to_value(Settings::default()).unwrap();
+        let engine = serde_json::to_value(Settings::desktop()).unwrap();
         let fields = |v: &serde_json::Value| {
             v.as_object()
                 .unwrap()
@@ -657,7 +711,7 @@ mod tests {
                 .collect::<std::collections::BTreeSet<_>>()
         };
         assert_eq!(fields(&panel), fields(&engine));
-        assert_eq!(defaults.validated(), Settings::default());
+        assert_eq!(defaults.validated(), Settings::desktop());
         assert_eq!(
             serde_json::from_str::<Settings>("{}").unwrap(),
             Settings::default()

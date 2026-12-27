@@ -80,7 +80,6 @@ impl Push {
         self.effort * envelope(self.still, 0.105, 0.23, 0.242, 0.40)
     }
 
-    #[cfg(any(test, all(target_os = "macos", feature = "macos-app")))]
     fn distance(&self) -> f32 {
         43. + 12. * self.extension()
     }
@@ -147,7 +146,6 @@ impl Push {
 }
 
 impl Motion {
-    #[cfg(any(test, all(target_os = "macos", feature = "macos-app")))]
     pub(crate) fn drag_focus(&self) -> f32 {
         if !self.dragging || !self.settings.hold {
             return 0.;
@@ -156,7 +154,6 @@ impl Motion {
         curve(0.52 * delay, delay.max(0.01), self.press_time)
     }
 
-    #[cfg(any(test, all(target_os = "macos", feature = "macos-app")))]
     pub(crate) fn push_grip(&self) -> Option<(f32, f32)> {
         let amount = self.push.grip * self.settings.drag_reach;
         (self.tap >= 1. && self.fall == 0. && !self.roll.active && amount > 0.)

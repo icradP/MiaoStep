@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Weight transfer, paw placement and the short turn back to a rest pose.
 use super::{Motion, PI, Pose, curve, follow, wrap};
-use crate::pose;
+use crate::pose::{self, Vec2, vec2};
 
 // The side-view correction also rotates the feet. Resolve both the
 // anchor and the hind contacts using the same bearing as the renderer.
@@ -47,49 +47,80 @@ impl Recovery {
         self.arc = 0.;
     }
 
-    // Each hind paw stays at its last angle on the desk while its partner
-    // swings around the planted forepaws. The final two steps both land
-    // on the destination bearing. A short turn needs fewer steps.
-    pub(super) fn pivot_feet(&self, p: &mut Pose, radius: f32, yaw: f32, columbia: bool) {
+    // Each pair has its own sequence of touchdown bearings. Forepaws
+    // shuffle on the short inner arc. On the longer outside arc one
+    // hind foot passes the other, clearing it with a higher swing.
+    pub(super) fn pivot_feet(&self, p: &mut Pose, center: Vec2, yaw: f32, columbia: bool) {
         if !self.pivoting || self.span < 0.001 {
             return;
         }
-        let count = 2. * (self.span / 0.72).ceil();
-        let unit = self.span / count;
-        let phase = (self.arc / unit).min(count);
-        let step = phase.floor().min(count - 1.);
-        let t = phase - step;
         let sign = self.yaw_step.signum();
-        let swing = (step as usize + usize::from(sign > 0.)) % 2;
-        let contact = |step: f32| {
-            if step < 0. {
-                0.
-            } else if step >= count - 2. {
-                count
-            } else {
-                step + 1.45
-            }
-        };
         let weight = curve(0.015, 0.135, self.span);
-        for i in 0..2 {
-            let (angle, lift) = if i == swing {
-                let from = contact(step - 2.);
-                let to = contact(step);
-                (
-                    from + (to - from) * curve(0., 1., t),
-                    (PI * t).sin().max(0.) * weight,
-                )
-            } else {
-                (contact(step - 1.), 0.)
+        for front in [true, false] {
+            // Start and finish with half a step. This keeps the first
+            // supporting leg under the hip instead of stretching it out
+            // through a full stride while the other leg starts moving.
+            let stride = if front { 0.43 } else { 0.76 };
+            let count = 2. * (self.span / stride + 0.5).ceil();
+            let unit = self.span / (count - 1.);
+            let phase = (0.5 + self.arc / unit).min(count - 0.5);
+            let step = phase.floor();
+            let start = step.max(0.5);
+            let end = (step + 1.).min(count - 0.5);
+            let t = (((phase - start) / (end - start) - 0.025) / 0.95).clamp(0., 1.);
+            let swing = (step as usize + usize::from((sign > 0.) != front)) % 2;
+            let contact = |i: f32| {
+                if i < 0. {
+                    0.5
+                } else if i >= count - 2. {
+                    count - 0.5
+                } else {
+                    i + 1.5
+                }
             };
-            let planted_yaw = yaw + (angle - phase) * unit * sign;
-            let (s, c) = (bearing(planted_yaw, columbia) - bearing(yaw, columbia)).sin_cos();
-            let foot = &mut p.paws[i + 2];
-            let (x, z) = (foot.x, foot.z - radius);
-            foot.x = c * x + s * z;
-            foot.z = radius - s * x + c * z;
-            foot.y = 8.7 * lift;
-            p.paw_curl[i + 2] = 0.46 * lift;
+            for i in 0..2 {
+                let j = if front { i } else { i + 2 };
+                let (angle, lift) = if i == swing {
+                    let from = contact(step - 2.);
+                    let to = contact(step);
+                    (
+                        from + (to - from) * curve(0., 1., t),
+                        (PI * t).sin().max(0.) * weight,
+                    )
+                } else {
+                    (contact(step - 1.), 0.)
+                };
+                // Convert the foot from its touchdown frame to the current
+                // body frame. Columbia's painted yaw includes the cheek turn.
+                let planted = yaw + (angle - phase) * unit * sign;
+                let rotate = |v: Vec2, a: f32| {
+                    let (s, c) = a.sin_cos();
+                    vec2(c * v.x + s * v.y, c * v.y - s * v.x)
+                };
+                let foot = &mut p.paws[j];
+                let point = vec2(foot.x, foot.z);
+                let relative = rotate(point, bearing(planted, columbia) - planted) - center;
+                let local = rotate(
+                    center + rotate(relative, planted - yaw),
+                    yaw - bearing(yaw, columbia),
+                );
+                foot.x = local.x;
+                foot.z = local.y;
+                if front {
+                    foot.y = 3.9 * lift;
+                    p.paw_curl[j] = 0.20 * lift;
+                } else {
+                    let crossing = if i == 0 { sign > 0. } else { sign < 0. };
+                    if crossing {
+                        // Carry the inside foot across the midline and a
+                        // little forward so the ankles pass at different depths.
+                        foot.x -= sign * 5.8 * lift;
+                        foot.z += 5. * lift;
+                    }
+                    foot.y = (if crossing { 10. } else { 7.2 }) * lift;
+                    p.paw_curl[j] = 0.48 * lift;
+                }
+            }
         }
     }
 
@@ -211,7 +242,7 @@ impl Motion {
     // angular cruise speed. Short arcs never inherit a full turn's time.
     pub(super) fn turn_home(&mut self, goal: f32, dt: f32) {
         let error = wrap(goal - self.yaw);
-        let limit = self.home_rate;
+        let limit = self.settings.home_speed.to_radians();
         let accel = limit / 0.145;
         let stop = (2. * accel * error.abs()).sqrt();
         let mut speed = (self.turn * error.signum()).clamp(0., limit);
@@ -301,8 +332,11 @@ mod tests {
                     let old = m.yaw;
                     m.turn_home(target, dt);
                     let d = wrap(m.yaw - old);
-                    assert!(d * sign >= -0.00001 && d.abs() <= m.home_rate * dt + 0.00001);
-                    if (d.abs() / dt - m.home_rate).abs() < 0.001 {
+                    assert!(
+                        d * sign >= -0.00001
+                            && d.abs() <= m.settings.home_speed.to_radians() * dt + 0.00001
+                    );
+                    if (d.abs() / dt - m.settings.home_speed.to_radians()).abs() < 0.001 {
                         cruise += 1;
                     }
                     total += d.abs();
@@ -321,30 +355,35 @@ mod tests {
     }
 
     #[test]
-    fn rear_steps_alternate_and_support_the_entire_turn_in_both_directions() {
+    fn front_paws_take_short_steps_while_rear_paws_cross_in_both_directions() {
         for sign in [-1., 1.] {
             let mut m = Motion::new();
             m.desktop_overlay = true;
-            let mut last = None;
-            let mut steps = 0;
+            let mut last = [None; 2];
+            let mut steps = [0; 2];
+            let mut crossed = false;
             for _ in 0..180 {
                 m.turn_home(sign * 2.35, 1. / 60.);
                 if m.recovery.collecting() {
                     break;
                 }
                 let mut p = pose::stand();
-                m.recovery
-                    .pivot_feet(&mut p, m.forepaw_radius, m.yaw, false);
-                assert_eq!(p.paws[..2], pose::stand().paws[..2]);
+                m.recovery.pivot_feet(&mut p, vec2(0., 44.), m.yaw, false);
+                assert!(p.paws[0].y == 0. || p.paws[1].y == 0.);
                 assert!(p.paws[2].y == 0. || p.paws[3].y == 0.);
-                for i in 2..4 {
-                    if p.paws[i].y > 4. && last != Some(i) {
-                        steps += 1;
-                        last = Some(i);
+                assert!(p.paws[0].x > p.paws[1].x);
+                crossed |= p.paws[2].x < p.paws[3].x;
+                for i in 0..4 {
+                    let pair = i / 2;
+                    if p.paws[i].y > 2. && last[pair] != Some(i) {
+                        steps[pair] += 1;
+                        last[pair] = Some(i);
                     }
+                    assert!(p.paws[i].x.abs() < 26.);
                 }
             }
-            assert!(m.recovery.collecting() && steps >= 6, "{steps} steps");
+            assert!(m.recovery.collecting() && crossed);
+            assert!(steps[0] > steps[1] && steps[1] >= 6, "{steps:?} steps");
         }
     }
 
@@ -423,7 +462,7 @@ mod tests {
                 assert!(placed && !m.resting_on_ground());
                 pivot = true;
                 for (j, v) in lifts.iter_mut().enumerate() {
-                    assert_eq!(p.paws[j], pose::stand().paws[j]);
+                    assert!(p.paws[j].y <= 4.);
                     *v = v.max(p.paws[j + 2].y);
                 }
             }

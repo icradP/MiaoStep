@@ -401,8 +401,6 @@ pub struct Motion {
     pub(crate) wait_for_reach: bool,
     pub(crate) center_weight: f32,
     pub(crate) desktop_overlay: bool,
-    pub(crate) home_rate: f32,
-    pub(crate) forepaw_radius: f32,
     pub(crate) cursor_zoom: f32,
     pub(crate) pouncing: bool,
     recovery: recovery::Recovery,
@@ -516,8 +514,6 @@ impl Motion {
             wait_for_reach: false,
             center_weight: 0.,
             desktop_overlay: false,
-            home_rate: 90_f32.to_radians(),
-            forepaw_radius: 20.6,
             cursor_zoom: 1.,
             pouncing: false,
             recovery: Default::default(),
@@ -622,7 +618,6 @@ impl Motion {
         self.pixels_per_unit = (pixels_per_unit / self.density).max(0.1);
     }
 
-    #[cfg(any(windows, test, all(target_os = "macos", feature = "macos-app")))]
     pub fn set_dpi(&mut self, dpi: usize) {
         self.density = (dpi as f32 / 96.).max(1.);
     }
@@ -763,11 +758,9 @@ impl Motion {
     pub fn is_dragging(&self) -> bool {
         self.dragging
     }
-    #[cfg(any(test, all(target_os = "macos", feature = "macos-app")))]
     pub(crate) fn pending_strike(&self) -> bool {
         !self.pending.is_empty()
     }
-    #[cfg(any(test, all(target_os = "macos", feature = "macos-app")))]
     pub(crate) fn strike(&self) -> Option<(u8, f32)> {
         (self.tap < 1. && !self.dragging && !self.roll.active && self.fall <= 0.)
             .then_some((self.paw, self.tap))
@@ -847,7 +840,6 @@ impl Motion {
 
     /// The input stream was interrupted, so the corresponding releases
     /// may never arrive. A change of monitor alone does not interrupt it.
-    #[cfg(any(windows, test, all(target_os = "macos", feature = "macos-app")))]
     pub fn cancel_input(&mut self) {
         self.pointer = Default::default();
         self.buttons = 0;
@@ -892,7 +884,13 @@ impl Motion {
         self.speech.cancel_input();
     }
 
-    #[cfg(any(windows, test, all(target_os = "macos", feature = "macos-app")))]
+    pub(crate) fn has_primary_sample(&self) -> bool {
+        self.from_press.is_some()
+            || self.from_release.is_some()
+            || self.press_peak > 0.
+            || self.replaced_peak > 0.
+    }
+
     pub fn primary_offsets(&mut self, press: Option<Vec2>, release: Option<Vec2>) {
         self.from_press = press.map(|v| v / self.density);
         self.from_release = release.map(|v| v / self.density);
@@ -902,7 +900,6 @@ impl Motion {
 
     // Keep this scalar independent of the net vector. Using the maximum
     // as a direction would turn the cat towards a point already passed.
-    #[cfg(any(windows, test, all(target_os = "macos", feature = "macos-app")))]
     pub(crate) fn primary_peaks(&mut self, pixels: f32, replaced: f32) {
         self.press_peak = pixels / self.density;
         self.replaced_peak = replaced / self.density;
@@ -1082,7 +1079,7 @@ impl Motion {
             || self.purr > 0.
             || self.fall > 0.
             || !self.settings.dash
-            || self.settings.follow_ms == 0
+            || self.settings.follow_delay() == 0
         {
             self.ground.rush = ground::Rush::default();
         }
@@ -1674,28 +1671,24 @@ impl Motion {
         self.settings.edge_glide
             * self.ground.parallel
             * (self.wall_landing() * 1.30).min(1.)
-            * curve(0., 64., self.settings.follow_ms as f32)
+            * curve(0., 64., self.settings.follow_delay() as f32)
             * curve(0.4, 0.95, self.edge.x.abs())
     }
 
-    #[cfg(any(test, all(target_os = "macos", feature = "macos-app")))]
     pub(crate) fn heading(&self) -> f32 {
         self.yaw
     }
 
-    #[cfg(any(test, all(target_os = "macos", feature = "macos-app")))]
     pub(crate) fn pivoting_after_travel(&self) -> bool {
         self.travelled && self.recovery.pivoting
     }
 
     // The spiral eyes fade in after the spin begins and fade out during
     // recovery. Use the whole clip, including the last step back to standing.
-    #[cfg(any(test, all(target_os = "macos", feature = "macos-app")))]
     pub(crate) fn fallen(&self) -> bool {
         self.fall > 0.
     }
 
-    #[cfg(any(test, all(target_os = "macos", feature = "macos-app")))]
     pub(crate) fn rolling(&self) -> bool {
         self.roll.active
     }
@@ -2061,7 +2054,7 @@ impl Motion {
         if self.recovery.collecting() || self.recovery.pivoting {
             self.shuffle(dt, 0., p);
             self.recovery
-                .pivot_feet(p, self.forepaw_radius, self.yaw, self.directional_sit);
+                .pivot_feet(p, self.turn_center(), self.yaw, self.directional_sit);
             return 0.;
         }
         let moving = self.walk_weight * curve(0.165, 0.045, self.since_travel);

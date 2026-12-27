@@ -3,10 +3,7 @@
 //! No tray, guard, global hotkeys, raw input registration or system cursor changes.
 mod filedrop;
 mod input;
-use crate::{
-    Scene,
-    win::{Displays, Pacer, Placement, Pointer, Raw, Screen, next_frame},
-};
+use crate::win::{Displays, Pacer, Placement, Raw, Screen, desktop, next_frame};
 use filedrop::{FileDrop, Notice};
 use input::{Keys, Route, Transfer};
 use std::{
@@ -845,7 +842,7 @@ fn draw_deadline(due: Instant, tick: Instant, notice: bool, resumed: bool) -> Op
 fn play(h: HWND) -> Result<(), String> {
     let files = FileDrop::new(h);
     let mut last_notice = Notice::Idle;
-    let mut scene = Scene::live();
+    let mut engine = desktop::live();
     let mut cursor = CanvasCursor::new(h);
     let mut field = Field::new(h)?;
     let popup = create_sprite(h)?;
@@ -915,11 +912,11 @@ fn play(h: HWND) -> Result<(), String> {
                     }
                     WM_KEYDOWN if route == Route::Canvas => match msg.wParam as u16 {
                         0x1b => return Ok(()),
-                        0x31..=0x33 => scene.select(msg.wParam - 0x31),
+                        0x31..=0x33 => engine.scene.select(msg.wParam - 0x31),
                         key @ (VK_LEFT | VK_RIGHT) => {
-                            scene.select(neighbor(
-                                scene.current(),
-                                scene.cats.len(),
+                            engine.scene.select(neighbor(
+                                engine.scene.current(),
+                                engine.scene.cats.len(),
                                 key == VK_RIGHT,
                             ));
                             continue;
@@ -932,10 +929,12 @@ fn play(h: HWND) -> Result<(), String> {
                         0x4c => demo.toggle_wait(),
                         0x56 => vol = 1,
                         0x52 => {
-                            let old = scene.cats[scene.current()].name.clone();
-                            scene = Scene::live();
-                            if let Some(i) = scene.cats.iter().position(|cat| cat.name == old) {
-                                scene.select(i);
+                            let old = engine.scene.cats[engine.scene.current()].name.clone();
+                            engine = desktop::live();
+                            if let Some(i) =
+                                engine.scene.cats.iter().position(|cat| cat.name == old)
+                            {
+                                engine.scene.select(i);
                             }
                             chrome = None;
                             demo = Demo::default();
@@ -945,7 +944,7 @@ fn play(h: HWND) -> Result<(), String> {
                             held = 0;
                             pending = Raw::default();
                             place = Placement::default();
-                            scene.motion.reset_chase();
+                            engine.reset_tracking();
                             pt = None;
                             prev = None;
                             if GetCapture() == h {
@@ -1007,11 +1006,12 @@ fn play(h: HWND) -> Result<(), String> {
                             && p.x >= 0
                             && p.x < area.right
                         {
-                            if let Some(tab) = tabs(area, scene.current(), scene.cats.len())
-                                .into_iter()
-                                .find(|tab| inside(tab.bounds, p))
+                            if let Some(tab) =
+                                tabs(area, engine.scene.current(), engine.scene.cats.len())
+                                    .into_iter()
+                                    .find(|tab| inside(tab.bounds, p))
                             {
-                                scene.select(tab.target);
+                                engine.scene.select(tab.target);
                             }
                             continue;
                         }
@@ -1061,7 +1061,7 @@ fn play(h: HWND) -> Result<(), String> {
             if input::lost_capture(captured, held, owns_capture) {
                 held = 0;
                 pending = Raw::default();
-                scene.motion.cancel_input();
+                engine.reset();
                 prev = None;
             }
             captured = if capture == h {
@@ -1103,12 +1103,12 @@ fn play(h: HWND) -> Result<(), String> {
                 captured = 0;
                 local_input = false;
                 pending = Raw::default();
-                scene.motion.cancel_input();
+                engine.reset();
                 vol = 0;
                 prev = None;
                 chrome = None;
                 place = Placement::default();
-                scene.motion.reset_chase();
+                engine.reset_tracking();
                 now = Instant::now();
                 background = true;
                 due = now + Duration::from_millis(40);
@@ -1125,13 +1125,13 @@ fn play(h: HWND) -> Result<(), String> {
             if notice_changed || resumed {
                 moved = now;
                 if hovering {
-                    scene.motion.cancel_input();
-                    scene.motion.reset_chase();
+                    engine.reset();
+                    engine.reset_tracking();
                     prev = None;
                 }
                 last_notice = feedback.notice;
             }
-            if scene.poll_settings() {
+            if engine.poll_settings() {
                 place = Placement::default();
                 chrome = None;
                 moved = now;
@@ -1140,17 +1140,17 @@ fn play(h: HWND) -> Result<(), String> {
             if area.right < 32 || area.bottom - area.top < 32 {
                 hide_sprite(h);
                 prev = None;
-                scene.motion.reset_chase();
+                engine.reset_tracking();
                 place = Placement::default();
                 due = now + Duration::from_millis(40);
                 continue;
             }
             field.fit(line, d)?;
             if !hovering && foreground {
-                cursor.update(&scene.motion.settings.cursor, d, demo.role(false))?;
+                cursor.update(&engine.scene.motion.settings.cursor, d, demo.role(false))?;
             }
             let (w, b) = (r.right, r.bottom);
-            let n = ([196, 266, 336][scene.motion.settings.size.min(2)] * d / 96)
+            let n = ([196, 266, 336][engine.scene.motion.settings.size.min(2)] * d / 96)
                 .min(384)
                 .min(area.bottom - area.top - 16)
                 .min(w - 16);
@@ -1180,41 +1180,25 @@ fn play(h: HWND) -> Result<(), String> {
                 y: raw.y.clamp(area.top, area.bottom - 1),
             };
             let old = prev.replace(p).unwrap_or(p);
-            let (ex, ey) = screen.edges_in(p, scene.motion.settings.edge_range);
-            scene.motion.set_dpi(d as usize);
+            engine.scene.motion.set_dpi(d as usize);
             let (buttons, repressed, wheel, press_text) =
-                transfer.sample(&mut scene.motion, &mut pending, held, text, raw, d);
+                transfer.sample(&mut engine.scene.motion, &mut pending, held, text, raw, d);
             if p.x != old.x || p.y != old.y || wheel != 0 || buttons != 0 || loading || vol != 0 {
                 moved = now;
             }
-            let avoid_text = scene.motion.settings.text;
-            scene.context(press_text, loading, vol, ex, ey);
-            scene.pointer_role(role);
             if repressed != 0 {
-                scene.motion.repress(repressed);
+                engine.scene.motion.repress(repressed);
             }
-            let mut pixels = scene.body_frame(
-                dt,
-                (p.x - old.x) as f32,
-                (p.y - old.y) as f32,
-                buttons,
-                wheel,
-                screen.n,
-            );
-            vol = 0;
-            let clear = scene.motion.needs_clearance() || (selecting && avoid_text);
+            let mut input = screen.input(p, d as usize, engine.scene.current(), role, press_text);
+            input.dt = dt;
+            input.buttons = buttons;
+            input.wheel = wheel;
+            input.volume = std::mem::take(&mut vol);
+            input.loading = u8::from(loading);
+            let frame = engine.sample(input);
             place.ole_preview(hovering, d as usize);
-            let at = scene.place(
-                &mut place,
-                &screen,
-                &mut pixels,
-                Pointer {
-                    pt: p,
-                    role,
-                    avoid: clear,
-                },
-                dt,
-            );
+            let at = place.present(&engine, &screen, p, &input, &frame);
+            let pixels = &engine.pixels;
             sprite.fit(n, n)?;
             // Only the sprite animates. Avoid a full-window copy, font
             // creation and text shaping on every mouse tick.
@@ -1223,7 +1207,7 @@ fn play(h: HWND) -> Result<(), String> {
                 w,
                 b,
                 d,
-                scene.current(),
+                engine.scene.current(),
                 editing,
                 demo,
                 feedback.notice,
@@ -1234,7 +1218,7 @@ fn play(h: HWND) -> Result<(), String> {
                 image.fit(w, b)?;
                 image.fill(r, 0xffffff);
                 image.fill(area, 0xf4f1ed);
-                for item in tabs(area, scene.current(), scene.cats.len()) {
+                for item in tabs(area, engine.scene.current(), engine.scene.cats.len()) {
                     let tab = item.bounds;
                     if let Some(arrow) = item.arrow {
                         image.fill(tab, 0xf5f7f7);
@@ -1242,8 +1226,8 @@ fn play(h: HWND) -> Result<(), String> {
                         continue;
                     }
                     let i = item.target;
-                    let name = &scene.cats[i].name;
-                    let on = scene.current() == i;
+                    let name = &engine.scene.cats[i].name;
+                    let on = engine.scene.current() == i;
                     if on {
                         image.fill(tab, 0xd7f1ff);
                         image.fill(rect(tab.left, area.top - 3, tab.right, area.top), 0x24a0dc);
@@ -1260,10 +1244,10 @@ fn play(h: HWND) -> Result<(), String> {
                 let (guide, tip) = feedback.notice.help().unwrap_or_else(|| {
                     let (mut guide, tip) = demo.help(
                         editing,
-                        scene.current(),
-                        scene.cats.len(),
+                        engine.scene.current(),
+                        engine.scene.cats.len(),
                         w < 640 * d / 96,
-                        &scene.motion.settings,
+                        &engine.scene.motion.settings,
                     );
                     if files.is_none() {
                         guide = guide.replace("拖入文件只计数", "拖入不可用");
@@ -1294,7 +1278,7 @@ fn play(h: HWND) -> Result<(), String> {
                     return Err(err());
                 }
                 IntersectClipRect(image.dc, area.left, area.top, area.right, area.bottom);
-                let result = sprite.blend_into(&image, at, &pixels);
+                let result = sprite.blend_into(&image, at, pixels);
                 RestoreDC(image.dc, saved);
                 result?;
             }
@@ -1321,16 +1305,16 @@ fn play(h: HWND) -> Result<(), String> {
                 }
             }
             if !hovering && foreground {
-                sprite.present(popup, h, at, &pixels)?;
+                sprite.present(popup, h, at, pixels)?;
             }
             let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
             active_period = displays
                 .get(monitor, now)?
                 .interval
                 .max(Duration::from_secs_f64(
-                    1. / f64::from(scene.motion.settings.fps.clamp(30, 144)),
+                    1. / f64::from(engine.scene.motion.settings.fps.clamp(30, 144)),
                 ));
-            let interval = scene.frame_interval(active_period, now.duration_since(moved));
+            let interval = active_period.max(frame.interval());
             due = next_frame(anchor, Instant::now(), interval);
         }
     }

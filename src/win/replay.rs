@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Deterministic desktop-motion preview. No HWND, input hooks or system cursors.
-use super::{Placement, Pointer, Screen, glyph};
-use crate::{Scene, cat, preview::composite, raster::smooth};
+use super::{Placement, Screen, glyph};
+use crate::{cat, desktop::Pet, preview::composite, raster::smooth};
 use std::{
     fs::{self, File},
     io::{BufWriter, Write},
@@ -1014,8 +1014,8 @@ pub(super) fn write(dir: &Path) -> Result<(), String> {
         include_str!("../../cats/03-Sesame.json"),
     ];
     for (clip, (skin, count, title)) in CLIPS.into_iter().enumerate() {
-        let mut scene = Scene::new();
-        scene.cats = vec![cat::parse(skins[skin])?];
+        let mut engine = Pet::from_cats(vec![cat::parse(skins[skin])?]);
+        let scene = &mut engine.scene;
         if clip == 14 {
             scene.motion.settings.say_click = "收到啦！".into();
             scene.motion.settings.say_wait = "等一下喵".into();
@@ -1112,11 +1112,14 @@ pub(super) fn write(dir: &Path) -> Result<(), String> {
             cfg.say_volume_up = "大声点".into();
             cfg.say_volume_down = "小声点".into();
         }
-        if matches!(clip, 58 | 64) {
-            scene.motion.set_dpi(168);
+        let dpi = if matches!(clip, 58 | 64) {
+            168
         } else if clip >= 15 {
-            scene.motion.set_dpi(192);
-        }
+            192
+        } else {
+            96
+        };
+        scene.motion.set_dpi(dpi);
         let canvas = if clip == 66 {
             224
         } else if matches!(clip, 58 | 64) {
@@ -1166,16 +1169,17 @@ pub(super) fn write(dir: &Path) -> Result<(), String> {
         let mut place = Placement::default();
         let mut busy_since = None;
         let mut last = sample(clip, 0).pt;
+        // Some clips pan the camera independently of the physical pointer.
+        let mut world = crate::pose::vec2(last.x as f32, last.y as f32);
         if matches!(
             clip,
             11 | 12 | 16 | 17 | 24 | 25 | 32 | 33 | 35 | 38 | 50 | 52 | 53 | 54 | 55 | 60 | 61 | 63
         ) {
-            if matches!(clip, 25 | 61) {
-                let (ex, ey) = screen.edges(last);
-                scene.context(false, false, 0, ex, ey);
-            }
+            let mut warm = screen.input(last, dpi, 0, None, false);
+            warm.dt = DT;
+            warm.paint = 0;
             for _ in 0..45 * FPS {
-                scene.simulate(DT, 0., 0., 0, 0);
+                engine.sample(warm);
             }
         }
         let mut raw = super::Raw::default();
@@ -1192,7 +1196,7 @@ pub(super) fn write(dir: &Path) -> Result<(), String> {
                     raw.edge(0, 1);
                     raw.primary_point(false, i.pt);
                 }
-                let sample = raw.sample_at(&mut scene.motion, i.pt, i.buttons, false);
+                let sample = raw.sample_at(&mut engine.scene.motion, i.pt, i.buttons, false);
                 i.buttons = sample.0;
                 i.wheel = sample.2;
             }
@@ -1213,22 +1217,23 @@ pub(super) fn write(dir: &Path) -> Result<(), String> {
                 if i.buttons != 0 {
                     raw.primary_move(i.pt);
                 }
-                let event =
-                    raw.sample_at(&mut scene.motion, i.pt, i.buttons, tick != 42 && over_text);
+                let event = raw.sample_at(
+                    &mut engine.scene.motion,
+                    i.pt,
+                    i.buttons,
+                    tick != 42 && over_text,
+                );
                 i.buttons = event.0;
                 over_text = event.3;
-                scene.motion.repress(event.1);
+                engine.scene.motion.repress(event.1);
             }
             let p = i.pt;
-            let (ex, ey) = screen.edges_in(p, scene.motion.settings.edge_range);
-            scene.context(
-                over_text,
-                matches!(i.role, OCR_WAIT | OCR_APPSTARTING),
-                i.volume,
-                ex,
-                ey,
-            );
-            scene.pointer_role(Some(i.role));
+            let mut input = screen.input(p, dpi, 0, Some(i.role), over_text);
+            input.dt = DT;
+            input.buttons = i.buttons;
+            input.wheel = i.wheel;
+            input.loading = u8::from(matches!(i.role, OCR_WAIT | OCR_APPSTARTING));
+            input.volume = i.volume;
             // A pointer-centered camera keeps the entire measured jump
             // visible on the small stage even though it exceeds its height.
             let (dx, dy) = if clip == 16 && tick == 42 {
@@ -1262,7 +1267,7 @@ pub(super) fn write(dir: &Path) -> Result<(), String> {
                 ((p.x - last.x) as f32, (p.y - last.y) as f32)
             };
             if clip == 37 {
-                scene.motion.primary_offsets(
+                engine.scene.motion.primary_offsets(
                     (48..=224)
                         .contains(&tick)
                         .then(|| crate::pose::vec2((p.x - 116) as f32, 0.)),
@@ -1274,11 +1279,12 @@ pub(super) fn write(dir: &Path) -> Result<(), String> {
                     40..=42 => Some(crate::pose::vec2(363., 5.)),
                     _ => None,
                 };
-                scene
+                engine
+                    .scene
                     .motion
                     .primary_offsets(held, (tick == 42).then_some(crate::pose::Vec2::ZERO));
             }
-            let mut pet = if matches!(clip, 58 | 64) {
+            if matches!(clip, 58 | 64) {
                 let hz = if clip == 58 { 144 } else { 75 };
                 let path = if clip == 58 {
                     retreat_sample
@@ -1286,36 +1292,23 @@ pub(super) fn write(dir: &Path) -> Result<(), String> {
                     slow_retreat
                 };
                 let end = (tick + 1) * hz / FPS;
-                let step = 1. / hz as f32;
+                input.dt = 1. / hz as f32;
                 for k in tick * hz / FPS + 1..end {
-                    let from = path(k - 1);
-                    let to = path(k);
-                    scene.simulate(step, (to.x - from.x) as f32, (to.y - from.y) as f32, 0, 0);
+                    let q = path(k);
+                    let mut packet = screen.input(q, dpi, 0, None, false);
+                    packet.dt = input.dt;
+                    packet.paint = 0;
+                    engine.sample(packet);
                 }
-                let from = path(end - 1);
-                scene.body_frame(
-                    step,
-                    (p.x - from.x) as f32,
-                    (p.y - from.y) as f32,
-                    0,
-                    0,
-                    canvas,
-                )
             } else {
-                scene.body_frame(DT, dx, dy, i.buttons, i.wheel, canvas)
-            };
+                world += crate::pose::vec2(dx, dy);
+                input.x = world.x / input.scale;
+                input.y = world.y / input.scale;
+            }
             last = p;
-            let at = scene.place(
-                &mut place,
-                &screen,
-                &mut pet,
-                Pointer {
-                    pt: p,
-                    role: Some(i.role),
-                    avoid: scene.motion.needs_clearance(),
-                },
-                DT,
-            );
+            let frame = engine.sample(input);
+            let at = place.present(&engine, &screen, p, &input, &frame);
+            let pet = &engine.pixels;
             frames.fill([[237, 242, 240], [234, 240, 247], [245, 240, 232]][skin]);
             if clip == 63 && tick >= 30 {
                 frames[..18 * W].fill([221, 229, 227]);
@@ -1435,7 +1428,7 @@ pub(super) fn write(dir: &Path) -> Result<(), String> {
             } else {
                 (0, 0)
             };
-            blit(&mut frames, &pet, canvas, at.x - ox, at.y - oy);
+            blit(&mut frames, pet, canvas, at.x - ox, at.y - oy);
             let spinning;
             let marker = if matches!(i.role, OCR_WAIT | OCR_APPSTARTING) {
                 let elapsed = tick - *busy_since.get_or_insert(tick);

@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Settings for the AppKit host. Always edit a copy of the original rig.
-use super::{Frame, PET, Pet};
+//! Desktop settings and character customization, independent of the native UI.
+use super::Pet;
 use crate::{
     cat::{Cat, Ink, Style},
     model::Renderer,
     pose, skins,
 };
-use std::cell::RefCell;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -121,7 +120,14 @@ fn fixed_direction(position: u8) -> Option<pose::Vec2> {
 }
 
 impl Pet {
-    fn configure(&mut self, index: usize, b: Behavior, d: Details) {
+    pub(crate) fn set_options(&mut self, roll: bool, sit: bool, volume: bool) {
+        let s = &mut self.scene.motion.settings;
+        s.scroll = roll;
+        s.sit = sit;
+        s.volume = volume;
+    }
+
+    pub(crate) fn configure(&mut self, index: usize, b: Behavior, d: Details) {
         let Some(original) = self.originals.get(index) else {
             return;
         };
@@ -129,15 +135,13 @@ impl Pet {
         // Select before applying the schedule so skin defaults cannot
         // overwrite the user's times on the first rendered frame.
         self.select_skin(index);
-        self.tracking.speed = b.speed.clamp(0.4, 2.);
-        self.tracking.gap = b.gap.clamp(0., 160.);
-        self.tracking.fixed = fixed_direction(b.position);
-        self.scene.motion.home_rate = b.home_speed.clamp(60., 300.).to_radians();
         let s = &mut self.scene.motion.settings;
+        s.follow_speed = b.speed.clamp(0.4, 2.);
+        s.follow_gap = b.gap.clamp(0., 160.);
+        s.follow_position = b.position.min(8);
+        s.home_speed = b.home_speed.clamp(60., 300.);
         s.return_delay = b.home_wait.clamp(0.30, 2.);
-        s.follow_ms = (b.delay.clamp(0., 140.) / self.tracking.speed)
-            .round()
-            .min(140.) as u32;
+        s.follow_ms = b.delay.clamp(0., 140.).round() as u32;
         s.turn_rate = b.turn.clamp(0.4, 2.);
         s.dash_min = b.dash_min.clamp(240., 1200.);
         s.dash_speed = b.dash_speed.clamp(0.75, 1.5);
@@ -172,31 +176,19 @@ impl Pet {
         s.ear_fx = d.ear_motion != 0;
         s.tail_sway = d.tail_sway.clamp(0., 2.);
         s.idle_sway = d.sway.clamp(0., 2.);
+        self.sync_tracking();
+    }
+
+    pub(super) fn sync_tracking(&mut self) {
+        let s = &self.scene.motion.settings;
+        self.tracking.speed = s.follow_speed;
+        self.tracking.gap = s.follow_gap;
+        self.tracking.fixed = fixed_direction(s.follow_position);
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn miaostep_configure(skin: u32, b: Behavior, d: Details) {
-    PET.with_borrow_mut(|p| p.configure(skin as usize, b, d));
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn miaostep_default_color(skin: u32, slot: u32) -> u32 {
-    PET.with_borrow(|p| {
-        p.originals
-            .get(skin as usize)
-            .map_or(0, |c| if slot == 0 { c.fur.0 } else { c.eye.0 })
-    })
-}
-
-// Keep the preview independent of the pointer animation, including the
-// secondary springs. Swift copies its pixels before the next preview call.
-thread_local! {static PREVIEW:RefCell<Vec<u32>>=const {RefCell::new(Vec::new())};}
-#[unsafe(no_mangle)]
-pub extern "C" fn miaostep_preview(skin: u32, d: Details, pose_id: u32, yaw: f32) -> Frame {
-    let Some(c) = PET.with_borrow(|p| p.originals.get(skin as usize).map(|c| d.adjusted(c))) else {
-        return Frame::default();
-    };
+pub(crate) fn preview(base: &Cat, d: Details, pose_id: u32, yaw: f32) -> Vec<u32> {
+    let c = d.adjusted(base);
     let mut renderer = Renderer::new();
     let pose = match pose_id {
         1 => {
@@ -216,20 +208,13 @@ pub extern "C" fn miaostep_preview(skin: u32, d: Details, pose_id: u32, yaw: f32
             p
         }
     };
-    PREVIEW.with_borrow_mut(|pixels| {
-        *pixels = renderer.draw(&c, &pose, yaw, 0., 1., 256, false, false);
-        Frame {
-            data: pixels.as_ptr(),
-            pixels: 256,
-            ..Frame::default()
-        }
-    })
+    renderer.draw(&c, &pose, yaw, 0., 1., 256, false, false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::macos::Input;
+    use crate::desktop::Input;
 
     fn detail(c: &Cat) -> Details {
         Details {
@@ -266,11 +251,10 @@ mod tests {
             let changed = d.adjusted(c);
             assert_ne!(draw(c), draw(&changed));
             for a in 0..=4 {
-                let preview = miaostep_preview(i as u32, d, a, -1.4);
-                assert_eq!(preview.pixels, 256);
-                assert!(!preview.data.is_null());
+                let preview = preview(c, d, a, -1.4);
+                assert_eq!(preview.len(), 256 * 256);
             }
-            PET.with_borrow(|pet| assert_eq!(pet.scene.cats[i].head, c.head));
+            assert_eq!(p.scene.cats[i].head, c.head);
         }
     }
 
@@ -313,8 +297,8 @@ mod tests {
         let point = Input {
             skin: 1,
             dt: 1. / 60.,
-            points: 224,
-            scale: 1,
+            points: 224.,
+            scale: 1.,
             x: 600.,
             y: 360.,
             ..Input::default()
@@ -323,10 +307,10 @@ mod tests {
             pet.sample(point);
         }
         assert!(pet.scene.signature > 0.99);
-        assert_eq!(pet.scene.motion.settings.follow_ms, 40);
+        assert_eq!(pet.scene.motion.settings.follow_delay(), 40);
         assert_eq!(pet.scene.motion.settings.sit_after, 1.4);
         assert_eq!(pet.tracking.gap, 48.);
-        assert_eq!(pet.scene.motion.home_rate, 120_f32.to_radians());
+        assert_eq!(pet.scene.motion.settings.home_speed, 120.);
         assert_eq!(pet.scene.motion.settings.return_delay, 0.62);
         assert!(pet.scene.motion.sleep_age() < 0.);
         for _ in 0..360 {

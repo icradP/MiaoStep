@@ -171,7 +171,7 @@ final class Input {
         input.wheel = Int32(wheel)
         wheel -= CGFloat(input.wheel)
         input.skin = skin
-        input.points = points
+        input.points = Float(points)
         input.peak = Float(peak)
         input.loading = loading ? 1 : 0
         // A chord is one drag, from the first press to the last release.
@@ -181,7 +181,7 @@ final class Input {
         buttons = next
         if let screen {
             input.paint = 1
-            input.scale = UInt32(screen.backingScaleFactor.rounded())
+            input.scale = Float(screen.backingScaleFactor.rounded())
             let frame = screen.frame
             input.left = Float(point.x - frame.minX)
             input.right = Float(frame.maxX - point.x)
@@ -204,7 +204,7 @@ final class Input {
             }
             activity = false
         } else {
-            input.scale = UInt32(
+            input.scale = Float(
                 (NSScreen.screens.first { $0.frame.contains(point) }?.backingScaleFactor ?? 1).rounded())
         }
         return miaostep_frame(input)

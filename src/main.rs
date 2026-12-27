@@ -5,9 +5,10 @@ mod cat;
 #[cfg(test)]
 mod checks;
 mod columbia;
+mod desktop;
 mod follow;
 mod fx;
-#[cfg(any(test, all(target_os = "macos", feature = "macos-app")))]
+#[cfg(all(target_os = "macos", feature = "macos-app"))]
 mod macos;
 mod model;
 mod motion;
@@ -42,7 +43,9 @@ struct Scene {
 }
 impl Scene {
     fn new() -> Self {
-        let (cats, _) = cat::load(&cat::dir());
+        Self::with_cats(cat::load(&cat::dir()).0)
+    }
+    fn with_cats(cats: Vec<Cat>) -> Self {
         Self {
             motion: motion::Motion::new(),
             profile: settings::Watch::new(),
@@ -56,13 +59,6 @@ impl Scene {
             letter_phase: 0.,
             hot: (0, 0),
         }
-    }
-    fn live() -> Self {
-        let mut scene = Self::new();
-        if !scene.poll_settings() {
-            scene.select_configured();
-        }
-        scene
     }
     fn select_configured(&mut self) {
         let requested = &self.motion.settings.skin;
@@ -148,7 +144,6 @@ impl Scene {
         self.time += f64::from(dt);
         self.motion.directional_sit = self.cats[self.index].style == cat::Style::Columbia;
         let skin = &self.cats[self.index];
-        self.motion.forepaw_radius = 17. + 3.6 * skin.paw;
         self.motion.cursor_zoom = skin.cursor_scale;
         let (mut p, yaw, spin) = self.motion.advance(dt, dx, dy, buttons, wheel);
         let fx = self.motion.effects;
@@ -233,6 +228,7 @@ impl Scene {
         self.render.dizzy = fx.dizzy;
         (p, yaw, spin)
     }
+    #[cfg(test)]
     fn frame(&mut self, dt: f32, dx: f32, dy: f32, buttons: u8, wheel: i32, n: usize) -> Vec<u32> {
         let state = self.advance_frame(dt, dx, dy, buttons, wheel, n);
         self.paint_frame(state, n)
@@ -240,11 +236,6 @@ impl Scene {
     fn paint_frame(&mut self, state: (pose::Pose, f32, f32), n: usize) -> Vec<u32> {
         let mut pix = self.paint_body(state, n);
         let (amount, time) = self.dream();
-        #[cfg(windows)]
-        if amount > 0.01 {
-            self.stationary_letters(&mut pix, n, amount, time);
-        }
-        #[cfg(not(windows))]
         if amount > 0.01 {
             let (x, y) = self.render.head_pos;
             let s = n as f32 / 190.;
@@ -309,7 +300,7 @@ impl Scene {
     }
     // Only body and pose effects participate in the tracking spring.
     // Place the message after the actual screen and hotspot are known.
-    #[cfg(windows)]
+    #[cfg(all(windows, test))]
     fn body_frame(
         &mut self,
         dt: f32,
