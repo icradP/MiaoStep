@@ -1235,7 +1235,8 @@ sealed class ControlPanel {
         if(!EqualValue(values["sleep_return_s"],.23))throw new Exception("Lost sleep return precision.");
         var nap=controls.OfType<Slider>().Single(s=>AutomationProperties.GetAutomationId(s)=="nap_after");
         var quick=controls.OfType<ToggleButton>().Single(b=>AutomationProperties.GetAutomationId(b)=="quick_nap");
-        if(nap.Minimum!=3||nap.Maximum!=20||nap.TickFrequency!=.1||nap.Value!=4||quick.IsChecked!=true||!napHint.Text.Contains("4 秒"))throw new Exception("Quick nap defaults or slider limits differ.");
+        double napDefault=Convert.ToDouble(defaults["nap_after"],Inv);
+        if(nap.Minimum!=3||nap.Maximum!=20||nap.TickFrequency!=.1||nap.Value!=napDefault||quick.IsChecked!=true||!napHint.Text.Contains(napDefault.ToString("0.##",Inv)+" 秒"))throw new Exception("Quick nap defaults or slider limits differ.");
         nap.Value=7.8;
         if(!EqualValue(values["nap_after"],7.8)||!napHint.Text.Contains("7.8 秒"))throw new Exception("Quick nap timing failed.");
         var sleep=controls.OfType<Slider>().Single(s=>AutomationProperties.GetAutomationId(s)=="sleep_after");

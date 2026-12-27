@@ -464,10 +464,18 @@ impl Pet {
             self.press = Some(point);
         }
         let holding_fall = self.fallen_at.is_some() || self.scene.motion.fallen();
+        // Focus can change the I-beam without a mouse packet. Start the
+        // clearance transition at normal cadence even after a long rest.
+        let caret_changed = input.paint != 0
+            && !down
+            && !released
+            && self.scene.motion.over_text()
+                != (input.role == 1 && self.scene.motion.settings.text);
         let mut dt = input.dt.clamp(0.0001, 0.1);
         if self.quiet > 1.3
             && dt > 0.024
             && (buttons != 0
+                || caret_changed
                 || input.wheel != 0
                 || input.volume != 0
                 || self.pursuit.previous != Some(point))
@@ -583,6 +591,7 @@ impl Pet {
         // Do not measure a shake on the delayed trajectory.
         motion.sample_stroke(raw);
         self.quiet = if holding_fall
+            || caret_changed
             || raw != Vec2::ZERO
             || step != Vec2::ZERO
             || buttons != 0
@@ -646,6 +655,9 @@ impl Pet {
             self.quiet > 0.25
                 && !pressing
                 && !fallen
+                // A temporary text pose must not become the anchor for
+                // the next pivot when the pointer returns to an arrow.
+                && !scene.motion.over_text()
                 && !scene.motion.rolling()
                 && !scene.motion.is_dragging(),
         );

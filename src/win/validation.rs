@@ -272,165 +272,83 @@ impl CursorSink for PrivateSink {
 }
 
 #[test]
-fn busy_role_dpi_and_fallback_switches_keep_the_same_phase_and_click_point() {
+fn busy_role_and_dpi_switches_keep_the_same_phase_and_click_point() {
     let mut cursors = CursorFrames::default();
     let mut sink = PrivateSink::default();
     let start = Instant::now();
-    let pet = [0xff33_2255];
-    for (ms, id, side, phase, combined) in [
-        (0, OCR_WAIT, 64, 0, true),
-        (70, OCR_WAIT, 64, 0, true),
-        (190, OCR_WAIT, 64, 6, true),
-        (290, OCR_APPSTARTING, 64, 12, true),
-        (390, OCR_WAIT, 32, 18, true),
-        (490, OCR_APPSTARTING, 64, 24, false),
-        (590, OCR_APPSTARTING, 64, 30, false),
-        (690, OCR_APPSTARTING, 64, 36, true),
-        (790, OCR_WAIT, 80, 42, true),
-        (890, OCR_WAIT, 64, 0, true),
-        (990, OCR_NORMAL, 64, 0, true),
-        (1090, OCR_APPSTARTING, 64, 0, true),
+    for (ms, id, side, phase) in [
+        (0, OCR_WAIT, 64, 0),
+        (70, OCR_WAIT, 64, 0),
+        (190, OCR_WAIT, 64, 6),
+        (290, OCR_APPSTARTING, 64, 12),
+        (390, OCR_WAIT, 32, 18),
+        (490, OCR_APPSTARTING, 64, 24),
+        (590, OCR_APPSTARTING, 64, 30),
+        (690, OCR_APPSTARTING, 64, 36),
+        (790, OCR_WAIT, 80, 42),
+        (890, OCR_WAIT, 64, 0),
+        (990, OCR_NORMAL, 64, 0),
+        (1090, OCR_APPSTARTING, 64, 0),
     ] {
-        let offset = if combined { (38, 45) } else { (500, 600) };
-        let frame = || CursorImage {
-            role: Some(id),
-            side,
-            pixels: &pet,
-            n: 1,
-            offset,
-            mode: "ring",
-        };
         let now = start + Duration::from_millis(ms);
-        let before = sink.0.len();
+        cursors
+            .present_at(&mut sink, Some(id), side, "ring", now)
+            .unwrap();
+        let (_, cursor) = sink
+            .0
+            .iter()
+            .rev()
+            .find(|(target, _)| *target == id)
+            .unwrap();
+        let half = (side / 2) as u32;
         assert_eq!(
-            cursors.present_at(&mut sink, frame(), now).unwrap(),
-            combined
+            cursor.read(),
+            ((half, half), glyph::pixels_at(side, id, "ring", phase))
         );
-        let (target, cursor) = &sink.0[before];
-        assert_eq!(*target, id);
-        let (hot, bitmap) = cursor.read();
-        let marker = glyph::pixels_at(side, id, "ring", phase);
-        if combined {
-            let (expected, _, point) = composite::compose(&pet, 1, offset, &marker, side).unwrap();
-            assert_eq!(hot, point);
-            assert!(bitmap == expected);
-        } else {
-            let half = (side / 2) as u32;
-            assert_eq!(hot, (half, half));
-            assert!(bitmap == marker);
-            let calls = sink.0.len();
-            cursors
-                .present_at(&mut sink, frame(), now + Duration::from_millis(2))
-                .unwrap();
-            assert_eq!(sink.0.len(), calls);
-        }
-        if ms == 690 {
-            // A transient monitor-boundary retirement is not an idle event.
-            cursors.retire(&mut sink, "ring").unwrap();
-            let (target, private) = sink.0.last().unwrap();
-            assert_eq!(*target, id);
-            let (point, retired) = private.read();
-            let half = (side / 2) as u32;
-            assert_eq!(point, (half, half));
-            assert!(retired == marker);
-        }
+        let calls = sink.0.len();
+        cursors
+            .present_at(&mut sink, Some(id), side, "ring", now)
+            .unwrap();
+        assert_eq!(sink.0.len(), calls);
     }
 }
 
 #[test]
-fn late_switches_follow_the_current_cursor_or_retire_once() {
-    let private = PrivateCursor::drag(true);
-    let normal = unsafe { LoadCursorW(null_mut(), IDC_ARROW) };
-    let text = unsafe { LoadCursorW(null_mut(), IDC_IBEAM) };
-    let pt = POINT { x: -1000, y: 480 };
-    let mut r = Replay::new(0, 1, 96, (-1920, 0));
-    let mut sink = PrivateSink::default();
-    let (pet, _, offset) = r.advance(pt, Some(OCR_NORMAL), 0, 0);
-    assert!(
-        r.cursors
-            .present(
-                &mut sink,
-                CursorImage {
-                    role: Some(OCR_NORMAL),
-                    side: r.side,
-                    pixels: &pet,
-                    n: r.screen.n,
-                    offset,
-                    mode: "ring"
-                }
-            )
-            .unwrap()
-    );
+fn hidden_and_suppressed_pointers_are_not_visible_samples() {
     let mut sample = CURSORINFO {
         flags: CURSOR_SHOWING,
-        hCursor: normal,
-        ptScreenPos: pt,
+        hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
         ..Default::default()
     };
-    let latest = |s| r.screen.presentation(s, normal, Some(OCR_NORMAL));
-    assert_eq!(latest(sample).unwrap().1, Some(OCR_NORMAL));
-    sample.hCursor = text;
-    sample.ptScreenPos.x += 16;
-    let (point, id) = latest(sample).unwrap();
-    assert_eq!((point.x, id), (-984, Some(OCR_IBEAM)));
-    sample.hCursor = private.0;
-    assert_eq!(latest(sample).unwrap().1, None);
-    sample.ptScreenPos.x = 0;
-    assert!(latest(sample).is_none());
-    sample.ptScreenPos = pt;
+    assert!(visible_cursor(&sample));
     for flags in [0, CURSOR_SHOWING | CURSOR_SUPPRESSED, CURSOR_SUPPRESSED] {
         sample.flags = flags;
-        assert!(latest(sample).is_none());
-        r.cursors.retire(&mut sink, "ring").unwrap();
+        assert!(!visible_cursor(&sample));
     }
     sample.flags = CURSOR_SHOWING;
     sample.hCursor = null_mut();
-    assert!(latest(sample).is_none());
-    assert_eq!(sink.0.len(), 2);
-    assert_eq!(
-        sink.0[1].1.read(),
-        ((16, 16), glyph::pixels(32, OCR_NORMAL, "ring"))
-    );
-    assert_eq!(r.cursors.animated, None);
+    assert!(!visible_cursor(&sample));
 }
 
 #[test]
-fn active_role_is_published_before_cleaning_up_the_previous_cursor() {
-    let mut r = Replay::new(0, 1, 96, (0, 0));
+fn switching_roles_leaves_only_centered_markers_and_never_rewrites_the_cat() {
+    let mut cursors = CursorFrames::default();
     let mut sink = PrivateSink::default();
-    for (index, id) in [OCR_NORMAL, OCR_IBEAM, OCR_HAND, OCR_NORMAL, OCR_IBEAM]
-        .into_iter()
-        .enumerate()
-    {
-        let (pet, _, mut offset) = r.advance(POINT { x: 800, y: 490 }, Some(id), 0, 0);
-        let fits = index != 3;
-        if !fits {
-            offset.0 = 10000;
+    let now = Instant::now();
+    for _ in 0..3 {
+        for id in ROLES {
+            cursors
+                .present_at(&mut sink, Some(id), 64, "ring", now)
+                .unwrap();
         }
-        let before = sink.0.len();
-        let previous = r.cursors.animated;
-        let native = r
-            .cursors
-            .present(
-                &mut sink,
-                CursorImage {
-                    role: Some(id),
-                    side: r.side,
-                    pixels: &pet,
-                    n: r.screen.n,
-                    offset,
-                    mode: "ring",
-                },
-            )
-            .unwrap();
-        assert_eq!(native, fits);
-        assert_eq!(r.cursors.animated, fits.then_some(id));
-        assert_eq!(sink.0[before].0, id);
-        if let Some(old) = previous {
-            let (retired, marker) = &sink.0[before + 1];
-            assert_eq!(*retired, old);
-            assert_eq!(marker.read(), ((16, 16), glyph::pixels(32, old, "ring")));
-        }
+    }
+    assert_eq!(sink.0.len(), ROLES.len());
+    for ((target, marker), id) in sink.0.iter().zip(ROLES) {
+        assert_eq!(*target, id);
+        assert_eq!(
+            marker.read(),
+            ((32, 32), glyph::pixels_at(64, id, "ring", 0))
+        );
     }
 }
 
@@ -517,43 +435,21 @@ fn private_ole_drag_badges_survive_text_transitions_and_release() {
             };
             assert_eq!(id.is_none(), matches!(tick, 1 | 2 | 5 | 6));
             let held = u8::from(tick < 7);
-            let (pet, bounds, offset) = run.advance(pt, id, held, 0);
+            let (_, bounds, _) = run.advance(pt, id, held, 0);
             assert_eq!(run.scene.motion.is_dragging(), (1..7).contains(&tick));
             assert_eq!(
                 run.scene.motion.over_text(),
                 first == OCR_IBEAM && held != 0
             );
             let before = sink.0.len();
-            let previous = run.cursors.animated;
-            let native = run
-                .cursors
-                .present(
-                    &mut sink,
-                    CursorImage {
-                        role: id,
-                        side: run.side,
-                        pixels: &pet,
-                        n: run.screen.n,
-                        offset,
-                        mode: "ring",
-                    },
-                )
+            run.cursors
+                .present_at(&mut sink, id, run.side, "ring", Instant::now())
                 .unwrap();
-            assert_eq!(native, id.is_some());
-            assert_eq!(run.cursors.animated, id);
             if let Some(id) = id {
-                let (target, cursor) = sink.0.last().unwrap();
-                assert_eq!(*target, id);
-                assert!(cursor.read().1.len() > 32 * 32);
+                let (_, cursor) = sink.0.iter().find(|(role, _)| *role == id).unwrap();
+                assert_eq!(cursor.read(), ((16, 16), glyph::pixels(32, id, "ring")));
             } else {
-                // On entry only the previously animated stock role may
-                // receive a static marker. Switching badges writes nothing.
-                assert_eq!(sink.0.len() - before, usize::from(previous.is_some()));
-                if let Some(old) = previous {
-                    let (target, cursor) = sink.0.last().unwrap();
-                    assert_eq!(*target, old);
-                    assert_eq!(cursor.read(), ((16, 16), glyph::pixels(32, old, "ring")));
-                }
+                assert_eq!(sink.0.len(), before);
                 // Badge rectangle relative to its actual hotspot [7,18) × [15,26).
                 assert!(
                     bounds.bottom <= pt.y + 15
@@ -1375,19 +1271,17 @@ mod captions;
 mod drag;
 mod idle;
 
-// Exercise all skins through the same composition and private HCURSOR
-// creation as the desktop. Exclude pointer installation, message delivery,
-// display sync and the window manager. Timings are diagnostic only.
+// Exercise live placement and private cursor updates. Exclude system
+// installation, message delivery, display sync and the window manager.
 #[test]
 fn time_private_cursor_updates() {
     for dpi in [96, 192] {
         for skin in 0..3 {
             let mut r = Replay::new(skin, 1, dpi, (0, 0));
+            let mut pet = Engine::new();
             let mut sink = PrivateSink::default();
             let k = dpi as i32 / 96;
             let mut elapsed = Vec::with_capacity(120);
-            let mut count = 0;
-            let mut combined = 0;
             let start = Instant::now();
             for i in 0..132 {
                 let (x, y, id, down, wheel) = match i {
@@ -1409,19 +1303,19 @@ fn time_private_cursor_updates() {
                     y: 540 + k * y,
                 };
                 let tick = Instant::now();
-                let (pet, _, offset) = r.advance(pt, Some(id), down, wheel);
-                let painted = r
-                    .cursors
+                let mut input = r.screen.input(pt, dpi, skin, Some(id), id == OCR_IBEAM);
+                input.dt = DT;
+                input.buttons = down;
+                input.loading = u8::from(id == OCR_WAIT);
+                input.wheel = wheel;
+                let frame = pet.sample(input);
+                r.placement.present(&pet, &r.screen, pt, &input, &frame);
+                r.cursors
                     .present_at(
                         &mut sink,
-                        CursorImage {
-                            role: Some(id),
-                            side: r.side,
-                            pixels: &pet,
-                            n: r.screen.n,
-                            offset,
-                            mode: "ring",
-                        },
+                        Some(id),
+                        r.side,
+                        "ring",
                         start + Duration::from_secs_f64(f64::from(i) / 60.),
                     )
                     .unwrap();
@@ -1429,21 +1323,17 @@ fn time_private_cursor_updates() {
                 if i >= 12 {
                     elapsed.push(span.as_secs_f64() * 1000.);
                 }
-                for (role, cursor) in sink.0.drain(..) {
-                    assert!(!cursor.0.is_null());
-                    if role == id {
-                        count += 1;
-                    }
-                }
-                combined += usize::from(painted);
+                assert_eq!(frame.pixels as usize, r.screen.n);
             }
-            assert!(
-                combined >= 120 && count >= combined,
-                "skin {skin}, {dpi} DPI: {combined}/{count}"
-            );
+            // 132 animation frames only change the cursor for new roles and
+            // busy phases. No size or motion of the cat can invalidate it.
+            assert!((3..=14).contains(&sink.0.len()));
+            for (_, cursor) in &sink.0 {
+                assert_eq!(cursor.read().1.len(), r.side * r.side);
+            }
             elapsed.sort_unstable_by(f64::total_cmp);
             println!(
-                "private frames: skin {skin}, {dpi} DPI, count {combined}, ms p50 {:.3} p95 {:.3} max {:.3}",
+                "private frames: skin {skin}, {dpi} DPI, ms p50 {:.3} p95 {:.3} max {:.3}",
                 elapsed[60], elapsed[113], elapsed[119]
             );
         }

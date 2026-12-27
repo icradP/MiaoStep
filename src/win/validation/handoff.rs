@@ -164,57 +164,42 @@ fn custom_cursor_does_not_install_an_unrelated_dot() {
     let mut frames = CursorFrames::default();
     let mut sink = PrivateSink::default();
     for role in [None, None, Some(OCR_IBEAM), None] {
-        let image = CursorImage {
-            role,
-            side: 32,
-            pixels: &[],
-            n: 0,
-            offset: (0, 0),
-            mode: "dot",
-        };
-        assert!(!frames.present(&mut sink, image).unwrap());
+        frames
+            .present_at(&mut sink, role, 32, "dot", Instant::now())
+            .unwrap();
     }
     assert!(sink.0.is_empty());
     for _ in 0..3 {
-        let image = CursorImage {
-            role: Some(OCR_NORMAL),
-            side: 32,
-            pixels: &[],
-            n: 0,
-            offset: (0, 0),
-            mode: "dot",
-        };
-        assert!(!frames.present(&mut sink, image).unwrap());
+        frames
+            .present_at(&mut sink, Some(OCR_NORMAL), 32, "dot", Instant::now())
+            .unwrap();
     }
     assert_eq!(sink.0.len(), 1);
+    assert_eq!(
+        sink.0[0].1.read(),
+        ((16, 16), glyph::pixels(32, OCR_NORMAL, "dot"))
+    );
 }
 
 #[test]
-fn retiring_an_old_role_keeps_the_current_large_frame_marker() {
+fn role_changes_and_private_cursors_do_not_reinstall_the_ring() {
     let mut frames = CursorFrames::default();
     let mut sink = PrivateSink::default();
-    let draw = |frames: &mut CursorFrames, sink: &mut PrivateSink, role, x| {
-        frames
-            .present(
-                sink,
-                CursorImage {
-                    role: Some(role),
-                    side: 32,
-                    pixels: &[0xffff_ffff; 16],
-                    n: 4,
-                    offset: (x, 12),
-                    mode: "ring",
-                },
-            )
-            .unwrap()
-    };
-    assert!(draw(&mut frames, &mut sink, OCR_NORMAL, 12));
-    // Publishing the I-beam precedes removing the cat from the old arrow.
-    for _ in 0..12 {
-        assert!(!draw(&mut frames, &mut sink, OCR_IBEAM, 300));
-    }
+    frames
+        .present_at(&mut sink, Some(OCR_NORMAL), 32, "ring", Instant::now())
+        .unwrap();
+    // Even the first link or caret should display the correct marker
+    // before the next animation tick can observe the role change.
     let written: Vec<_> = sink.0.iter().map(|(role, _)| *role).collect();
-    assert_eq!(written, [OCR_NORMAL, OCR_IBEAM, OCR_NORMAL]);
+    assert_eq!(written, [OCR_NORMAL, OCR_IBEAM, OCR_HAND]);
+    for _ in 0..12 {
+        for role in [Some(OCR_HAND), Some(OCR_IBEAM), None, Some(OCR_NORMAL)] {
+            frames
+                .present_at(&mut sink, role, 32, "ring", Instant::now())
+                .unwrap();
+        }
+    }
+    assert_eq!(sink.0.len(), written.len());
 }
 
 #[test]

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Normal operation paints the animal and its marker into the hardware
-//! cursor. OLE drag icons, custom app cursors and large frames use a
-//! click-through window instead. Both paths use the same placement math.
+//! The cat always lives in one click-through layered window. Only the
+//! pointer glyph belongs to the OS, even while the cat catches up.
 //! --smoke never installs any cursor.
 // The old cursor-bitmap placement fixtures remain available to the
 // historical Win32 validation suite only. Live animation uses desktop::Pet.
 mod badge;
 #[cfg(test)]
 mod caption;
+#[cfg(test)]
 mod composite;
 pub(crate) mod desktop;
 mod glyph;
@@ -1195,27 +1195,6 @@ fn visible_cursor(info: &CURSORINFO) -> bool {
         && info.flags & CURSOR_SUPPRESSED == 0
         && !info.hCursor.is_null()
 }
-impl Screen {
-    // Presentation must use one coherent Windows sample. Combining an old
-    // role with a new point can briefly put a ring above an OLE badge.
-    fn presentation(
-        &self,
-        info: CURSORINFO,
-        previous: HCURSOR,
-        previous_role: Option<u32>,
-    ) -> Option<(POINT, Option<u32>)> {
-        if !visible_cursor(&info) || !self.contains(info.ptScreenPos) {
-            return None;
-        }
-        let id = if info.hCursor == previous {
-            previous_role
-        } else {
-            role(info.hCursor)
-        };
-        Some((info.ptScreenPos, id))
-    }
-}
-
 #[cfg(test)]
 impl Scene {
     /// Capture the pointer form alongside the button sample, before simulation.
@@ -1234,31 +1213,17 @@ impl Scene {
         });
     }
 }
-// An OLE cursor or app-specific canvas must retain its own image and hotspot.
+// Keep the cat out of the cursor cache. The three common static glyphs
+// are installed together so the first hover can't flash a native hand.
 #[derive(Default)]
 struct CursorFrames {
     bitmap: Option<Surface>,
-    glyph: Vec<u32>,
     clock: BusyClock,
-    last: Option<(u32, usize, u8)>,
-    animated: Option<u32>,
-    last_static: Option<(u32, usize, u8)>,
+    installed: [Option<(usize, u8)>; ROLES.len()],
 }
 impl CursorFrames {
-    // A new Windows scheme can replace a stationary marker even if its
-    // role, position, DPI and our settings are unchanged. Keep animated
-    // ownership for the next retirement, and never write to a custom role.
     fn refresh(&mut self) {
-        self.last_static = None;
-    }
-    fn retire(&mut self, arrow: &mut impl CursorSink, mode: &str) -> Result<(), String> {
-        // A hidden overlay alone cannot remove an already installed cat.
-        if let Some((id, side, phase)) = self.last
-            && self.animated == Some(id)
-        {
-            self.static_mark(arrow, id, side, mode, phase)?;
-        }
-        Ok(())
+        self.installed.fill(None);
     }
     fn make(&mut self, pixels: &[u32], n: usize, hot: (u32, u32)) -> Result<HCURSOR, String> {
         if self.bitmap.as_ref().is_none_or(|b| b.n != n) {
@@ -1266,103 +1231,46 @@ impl CursorFrames {
         }
         self.bitmap.as_ref().unwrap().cursor(pixels, hot)
     }
-    fn static_mark(
-        &mut self,
-        arrow: &mut impl CursorSink,
-        id: u32,
-        side: usize,
-        mode: &str,
-        phase: u8,
-    ) -> Result<(), String> {
-        let pixels = glyph::pixels_at(side, id, mode, phase);
-        let half = side as u32 / 2;
-        let h = self.make(&pixels, side, (half, half))?;
-        arrow.set(h, id)?;
-        if self.animated == Some(id) {
-            self.animated = None;
-        }
-        self.last_static = Some((id, side, phase));
-        Ok(())
-    }
-    fn present(
-        &mut self,
-        arrow: &mut impl CursorSink,
-        frame: CursorImage<'_>,
-    ) -> Result<bool, String> {
-        self.present_at(arrow, frame, Instant::now())
-    }
     fn present_at(
         &mut self,
         arrow: &mut impl CursorSink,
-        frame: CursorImage<'_>,
+        role: Option<u32>,
+        side: usize,
+        mode: &str,
         now: Instant,
-    ) -> Result<bool, String> {
-        let CursorImage {
-            role,
-            side,
-            pixels,
-            n,
-            offset,
-            mode,
-        } = frame;
-        if mode == "native" {
-            return Ok(false);
-        }
-        if mode == "dot" {
-            if role == Some(OCR_NORMAL)
-                && (!arrow.changed() || self.last_static != Some((OCR_NORMAL, side, 0)))
-            {
-                self.static_mark(arrow, OCR_NORMAL, side, mode, 0)?;
-            }
-            return Ok(false);
-        }
-        let Some(id) = role else {
+    ) -> Result<(), String> {
+        let Some(index) = ROLES.iter().position(|&id| Some(id) == role) else {
+            // Custom application and OLE cursors keep their original hotspot.
             self.clock = BusyClock::default();
-            self.retire(arrow, mode)?;
-            return Ok(false);
+            return Ok(());
         };
-        let previous = self.animated.filter(|&old| old != id);
+        let id = ROLES[index];
+        if mode == "native" || (mode == "dot" && id != OCR_NORMAL) {
+            return Ok(());
+        }
+        // The tray can restore the whole scheme when reloading a skin.
+        // Mode changes recreate CursorFrames in the desktop loop.
+        if !arrow.changed() {
+            self.refresh();
+        }
         let phase = self.clock.sample(id, now);
-        if self.last != Some((id, side, phase)) {
-            self.glyph = glyph::pixels_at(side, id, mode, phase);
-            self.last = Some((id, side, phase));
+        if self.installed[index] == Some((side, phase)) {
+            return Ok(());
         }
-        let native = if let Some((image, b, hot)) =
-            composite::compose(pixels, n, offset, &self.glyph, side)
-        {
-            let cursor = self.make(&image, b, hot)?;
-            arrow.set(cursor, id)?;
-            self.animated = Some(id);
-            true
-        } else {
-            if self.animated.is_some()
-                || !arrow.changed()
-                || self.last_static != Some((id, side, phase))
-            {
-                self.static_mark(arrow, id, side, mode, phase)?;
+        let common = [OCR_NORMAL, OCR_IBEAM, OCR_HAND];
+        let prepare_hover = mode == "ring" && common.contains(&id);
+        for (slot, target) in ROLES.into_iter().enumerate() {
+            if target != id && !(prepare_hover && common.contains(&target)) {
+                continue;
             }
-            false
-        };
-        // The new role is visible first. Cleaning up the previous role can
-        // allocate another cursor but no longer delays the current glyph.
-        if let Some(old) = previous {
-            self.static_mark(arrow, old, side, mode, phase)?;
-            // Retiring the old role also writes a static image. Remember
-            // the visible fallback so the next frame need not install it again.
-            if !native {
-                self.last_static = Some((id, side, phase));
-            }
+            let pixels = glyph::pixels_at(side, target, mode, phase);
+            let half = (side / 2) as u32;
+            let mark = self.make(&pixels, side, (half, half))?;
+            arrow.set(mark, target)?;
+            self.installed[slot] = Some((side, phase));
         }
-        Ok(native)
+        Ok(())
     }
-}
-struct CursorImage<'a> {
-    role: Option<u32>,
-    side: usize,
-    pixels: &'a [u32],
-    n: usize,
-    offset: (i32, i32),
-    mode: &'a str,
 }
 fn other_cursor_active() -> bool {
     use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
@@ -2150,7 +2058,6 @@ pub fn run(smoke: bool) -> Result<(), String> {
                         frames = CursorFrames::default();
                     } else {
                         frames.clock = BusyClock::default();
-                        frames.retire(&mut arrow, &cursor_mode)?;
                     }
                     prev = None;
                     place = Placement::default();
@@ -2173,10 +2080,16 @@ pub fn run(smoke: bool) -> Result<(), String> {
                     prev = None;
                 }
                 monitor = mon;
-                let text = info.hCursor == LoadCursorW(null_mut(), IDC_IBEAM);
+                frames.present_at(
+                    &mut arrow,
+                    active_role,
+                    marker_side(display.dpi),
+                    &cursor_mode,
+                    now,
+                )?;
+                let text = active_role == Some(OCR_IBEAM);
                 last_text = text;
-                let loading = info.hCursor == LoadCursorW(null_mut(), IDC_WAIT)
-                    || info.hCursor == LoadCursorW(null_mut(), IDC_APPSTARTING);
+                let loading = matches!(active_role, Some(OCR_WAIT | OCR_APPSTARTING));
                 let vol = sound.poll(volume_key(&mut volume));
                 let keys = if swapped {
                     [VK_RBUTTON, VK_LBUTTON, VK_MBUTTON]
@@ -2213,39 +2126,14 @@ pub fn run(smoke: bool) -> Result<(), String> {
                 input.buttons = buttons;
                 input.wheel = wheel;
                 let frame = engine.sample(input);
-                let pixels = &engine.pixels;
-                // Input deltas remain based on the simulation sample. Use
-                // the latest role for the image even during a fast crossing.
-                let current = cursor_sample().unwrap_or_default();
-                let Some((fresh, present_role)) =
-                    screen.presentation(current, info.hCursor, active_role)
-                else {
-                    pet.hide();
-                    frames.retire(&mut arrow, &cursor_mode)?;
-                    next = Instant::now() + Duration::from_millis(1);
-                    continue;
-                };
+                // The frame origin is relative to the exact sample that drove
+                // pursuit. Re-sampling here would add a second pointer delta.
                 place.desktop_feedback(
                     &engine.scene.motion,
-                    present_role.is_none().then_some(current.hCursor),
+                    active_role.is_none().then_some(info.hCursor),
                 );
-                let position = place.present(&engine, &screen, fresh, &input, &frame);
-                let native = frames.present(
-                    &mut arrow,
-                    CursorImage {
-                        role: present_role,
-                        side: marker_side(display.dpi),
-                        pixels,
-                        n: screen.n,
-                        offset: (position.x - fresh.x, position.y - fresh.y),
-                        mode: &cursor_mode,
-                    },
-                )?;
-                if native {
-                    pet.hide();
-                } else {
-                    pet.draw(position, pixels, screen.n, true)?;
-                }
+                let position = place.present(&engine, &screen, pt, &input, &frame);
+                pet.draw(position, &engine.pixels, screen.n, true)?;
                 active_period = display
                     .interval
                     .max(frame_period(engine.scene.motion.settings.fps));

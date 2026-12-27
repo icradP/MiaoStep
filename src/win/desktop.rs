@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Win32 coordinates, stock cursor roles and native caret / OLE clearance.
+//! Win32 coordinates, stock cursor roles and OLE drag feedback.
 //! The pet, including its edge poses and pursuit, is rendered by desktop::Pet.
 use super::{Bounds, Placement, Screen};
 use crate::{
@@ -71,19 +71,20 @@ impl Placement {
             x: pt.x + (frame.x * input.scale).round() as i32,
             y: pt.y + (frame.y * input.scale).round() as i32,
         };
-        // Only OS-owned caret and drag images require a protected lane.
-        // An ordinary drag must keep both paws in contact with the pointer.
-        let motion = &engine.scene.motion;
-        let feedback = self.badge.space != super::badge::Insets::default();
-        if !feedback && !(motion.over_text() && !motion.is_dragging()) {
-            self.previous = None;
-            self.initialized = false;
+        // Hover and selection already have their full position in the
+        // shared frame. Only a separate OLE image needs a Windows detour.
+        if self.badge.space == super::badge::Insets::default() {
+            if self.initialized {
+                self.initialized = false;
+                self.previous = None;
+                self.silhouette = None;
+                self.was_text = false;
+                self.detour = None;
+            }
             return origin;
         }
         self.protect(pt);
-        self.hovering = motion.hovering_text();
-        self.resting_caret = motion.resting_caret();
-        self.pressed_caret = motion.pressed_caret();
+        self.pressed_caret = engine.scene.motion.pressed_caret();
         self.at(
             screen,
             origin,
@@ -99,6 +100,170 @@ impl Placement {
 mod tests {
     use super::*;
     use windows_sys::Win32::Foundation::RECT;
+
+    #[test]
+    fn text_transitions_near_the_top_never_swap_sides_in_one_frame() {
+        // Includes the 200% desktop at physical y=180 where the previous
+        // full drag lane displaced a stationary pet by 203 px on exit.
+        for (dpi, hz) in [(96, 30), (144, 120), (192, 60)] {
+            let screen = Screen {
+                rect: RECT {
+                    left: -3840,
+                    top: 0,
+                    right: 0,
+                    bottom: 2160,
+                },
+                n: 152 * dpi / 96,
+            };
+            for y in [6, 48, 90, 120, 150, 210, 540] {
+                let mut pet = Pet::new();
+                let mut place = Placement::default();
+                let pt = POINT {
+                    x: -1400,
+                    y: y * dpi as i32 / 96,
+                };
+                let mut last = None::<POINT>;
+                let mut peak = 0.;
+                for tick in 0..2 * hz {
+                    let text = (hz / 2..hz).contains(&tick) || (hz + 2..hz + 4).contains(&tick);
+                    let role = if text { OCR_IBEAM } else { OCR_NORMAL };
+                    let mut input = screen.input(pt, dpi, 0, Some(role), text);
+                    input.dt = 1. / hz as f32;
+                    let frame = pet.sample(input);
+                    let at = place.present(&pet, &screen, pt, &input, &frame);
+                    if tick >= hz / 2
+                        && let Some(old) = last
+                    {
+                        let step = ((at.x - old.x) as f32).hypot((at.y - old.y) as f32);
+                        peak = f32::max(peak, step);
+                        assert!(
+                            step <= 0.065 * screen.n as f32 + 2.,
+                            "{dpi} dpi y={} tick={tick} step={step}",
+                            pt.y
+                        );
+                    }
+                    assert_eq!(at.x - pt.x, (frame.x * input.scale).round() as i32);
+                    assert_eq!(at.y - pt.y, (frame.y * input.scale).round() as i32);
+                    last = Some(at);
+                }
+                println!("caret {dpi} DPI y={} at {hz} Hz peak {peak:.1}px", pt.y);
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_caret_visits_after_travel_do_not_move_the_edge_anchor() {
+        let screen = Screen {
+            rect: RECT {
+                left: 0,
+                top: 0,
+                right: 3840,
+                bottom: 2160,
+            },
+            n: 304,
+        };
+        let mut pet = Pet::new();
+        let mut place = Placement::default();
+        for tick in -60..360 {
+            let pt = POINT {
+                x: 1000,
+                y: if tick < 0 { 17 } else { 180 },
+            };
+            let text = tick >= 90 && (tick - 90) % 90 < 42;
+            let role = if text { OCR_IBEAM } else { OCR_NORMAL };
+            let mut input = screen.input(pt, 192, 0, Some(role), text);
+            input.dt = 1. / 60.;
+            let frame = pet.sample(input);
+            let at = place.present(&pet, &screen, pt, &input, &frame);
+            if tick >= 89 && (tick - 89) % 90 == 0 {
+                let dx = at.x + screen.n as i32 / 2 - pt.x;
+                assert!(dx.abs() < 80, "tick {tick} drifted {dx}px from the pointer");
+            }
+        }
+    }
+
+    #[test]
+    fn a_caret_change_during_sleep_resumes_animation_without_jumping_or_waking() {
+        let screen = Screen {
+            rect: RECT {
+                left: 0,
+                top: 0,
+                right: 3840,
+                bottom: 2160,
+            },
+            n: 304,
+        };
+        let pt = POINT { x: 1000, y: 180 };
+        let mut pet = Pet::new();
+        let mut place = Placement::default();
+        let mut last = None::<POINT>;
+        for tick in -600..120 {
+            let text = (0..60).contains(&tick);
+            let role = if text { OCR_IBEAM } else { OCR_NORMAL };
+            let mut input = screen.input(pt, 192, 0, Some(role), text);
+            input.dt = if tick <= 0 || tick == 60 {
+                0.08
+            } else {
+                1. / 60.
+            };
+            input.paint = u8::from(tick >= -12 || tick % 8 == 0);
+            let frame = pet.sample(input);
+            if input.paint == 0 {
+                continue;
+            }
+            let at = place.present(&pet, &screen, pt, &input, &frame);
+            if tick >= 0 {
+                assert!(pet.scene.motion.effects.sleep > 0.99);
+                if tick == 0 || tick == 60 {
+                    assert_eq!(frame.fps, pet.scene.motion.settings.fps);
+                }
+                let old = last.unwrap();
+                let step = ((at.x - old.x) as f32).hypot((at.y - old.y) as f32);
+                assert!(step <= 20., "sleeping cat moved {step}px at tick {tick}");
+            }
+            last = Some(at);
+        }
+    }
+
+    #[test]
+    fn rapid_caret_switches_and_text_selection_use_the_unmodified_desktop_position() {
+        let screen = Screen {
+            rect: RECT {
+                left: 0,
+                top: 0,
+                right: 3840,
+                bottom: 2160,
+            },
+            n: 224, // Small pet at 200% display scaling.
+        };
+        for skin in 0..3 {
+            let mut pet = Pet::new();
+            let mut place = Placement::default();
+            for tick in 0..120 {
+                let text = (10..55).contains(&tick) || (60..80).contains(&tick) && tick % 2 == 0;
+                let pt = POINT {
+                    x: 900 + (tick - 30_i32).clamp(0, 16) * 4,
+                    y: 180,
+                };
+                let mut input = screen.input(
+                    pt,
+                    192,
+                    skin,
+                    Some(if text { OCR_IBEAM } else { OCR_NORMAL }),
+                    text,
+                );
+                input.buttons = u8::from((28..49).contains(&tick));
+                input.dt = 1. / 60.;
+                let frame = pet.sample(input);
+                let at = place.present(&pet, &screen, pt, &input, &frame);
+                if tick == 43 {
+                    assert!(pet.scene.motion.over_text() && pet.scene.motion.is_dragging());
+                }
+                assert_eq!(at.x - pt.x, (frame.x * input.scale).round() as i32);
+                assert_eq!(at.y - pt.y, (frame.y * input.scale).round() as i32);
+            }
+        }
+    }
 
     #[test]
     fn win32_samples_match_logical_pointer_frames_on_negative_monitors() {
