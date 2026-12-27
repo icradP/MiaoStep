@@ -5,19 +5,28 @@
 | 版本 0.4.26 | 当前可用范围 |
 | --- | --- |
 | Windows x64 | 桌面指针、试玩窗口、托盘、控制面板和离线预览 |
-| macOS | Rust 核心测试、角色八视图与离线动作帧。原生窗口、指针和设置面板仍待开发 |
+| macOS 14+ | 原生透明桌面跟随、菜单栏、角色八视图和离线动作帧 |
 
 ## 从 Mac 开始
 
-使用支持 Rust 2024 edition 的 stable 工具链。在仓库根目录运行以下命令，先验证动作和渲染核心，再查看黑猫的八个姿态。
+使用支持 Rust 2024 edition 的 stable 工具链和 Xcode。在仓库根目录执行以下命令。
+
+```sh
+./macos/build.sh
+open dist/MiaoStep.app
+```
+
+右键点按菜单栏的猫图标可打开喵步设置。左键点按可快速换肤、选择大小、暂停或退出。系统指针保持可见，透明窗口允许点击穿透。详见 [macOS 运行与验证](docs/macos.md)。
+
+鼠标靠近屏幕上沿时，小猫会抬头看向指针。点击时，小猫会站在原地朝指针挥爪。快速远移鼠标仍可触发追赶飞扑。小猫晕倒后会留在原地，站稳后再追向鼠标的最新位置。
+
+仅验证动作和渲染核心时，可用以下命令查看黑猫的八个姿态。
 
 ```sh
 cargo test --locked
 cargo run --release --locked -- --sheet cats/01-Black.json target/black.bmp
 open target/black.bmp
 ```
-
-查看 [Mac 开发交接](docs/macos.md)，了解可复用模块、平台边界和验证顺序。
 
 ## Windows 使用与构建
 
@@ -35,6 +44,7 @@ open target/black.bmp
 | --- | --- |
 | `src/motion.rs`、`src/motion/` | 输入状态、步态、转向、拖动、休息、动作切换和气泡 |
 | `src/pose.rs`、`src/model.rs`、`src/raster.rs` | 姿态、角色几何、光栅化和阴影 |
+| `macos/`、`src/macos.rs` | AppKit 输入、透明绘制、追赶、屏幕边界与打包 |
 | `src/win.rs`、`src/win/`、`src/playground/` | Windows 原生输入、光标合成、屏幕边缘和交互验证 |
 | `panel/`、`defaults.json` | WPF 面板及 168 个配置字段 |
 | `cats/`、`thumbnails/`、`examples/` | 内置皮肤、缩略图和自定义示例 |

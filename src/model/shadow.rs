@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Soft contact shadows on the desk plane. The final overlay is separate
 //! from the silhouette used for screen placement, the paw and the handle.
-use super::{C, S, V};
+use super::V;
 use crate::raster::smooth;
 
 #[derive(Default)]
@@ -11,6 +11,7 @@ pub(super) struct Shadow {
     scale: f32,
     ground: f32,
     shift: f32,
+    pitch: (f32, f32),
     radius: f32,
     opacity: f32,
     rows: (usize, usize),
@@ -23,6 +24,7 @@ impl Shadow {
         scale: f32,
         ground: f32,
         shift: f32,
+        pitch: (f32, f32),
         size: f32,
         opacity: f32,
     ) {
@@ -30,6 +32,7 @@ impl Shadow {
         self.scale = scale;
         self.ground = ground;
         self.shift = shift;
+        self.pitch = pitch;
         self.radius = size;
         self.opacity = opacity;
         self.mask.resize(n * n, 0);
@@ -43,14 +46,15 @@ impl Shadow {
         }
         // Undo the camera pitch to recover depth, then bring this point
         // down to y=0 in world coordinates and project it a second time.
-        let depth = C * position.z - S * (position.y - self.shift);
-        let height = S * position.z + C * (position.y - self.shift);
+        let (sin, cos) = self.pitch;
+        let depth = cos * position.z - sin * (position.y - self.shift);
+        let height = sin * position.z + cos * (position.y - self.shift);
         let s = self.scale;
         let x = self.n as f32 * 0.5 + (position.x + height * 0.15) * s - 0.5;
-        let y = self.ground + (depth * S - self.shift) * s - 0.5;
+        let y = self.ground + (depth * sin - self.shift) * s - 0.5;
         let blur = (height - radius).clamp(0., 54.) * 0.075;
         let rx = ((radius + blur) * s * self.radius).max(1.);
-        let ry = (rx * S * 0.93 + 0.5 * s).max(0.7);
+        let ry = (rx * sin * 0.93 + 0.5 * s).max(0.7);
         let alpha = self.opacity * weight * (1. - 0.10 * blur);
         let soft = 1.35;
         let left = (x - rx).max(0.) as usize;

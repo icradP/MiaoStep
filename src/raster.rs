@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Orthographic CPU renderer. Sweep short tapered segments and solve per-ray
 //! depths for ellipsoids. Keep the smooth outline separate from visibility.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+#[cfg_attr(target_arch = "aarch64", path = "raster/neon.rs")]
 mod wide;
 use crate::pose::{Vec3 as V, vec3 as v};
 #[derive(Clone, Copy)]
@@ -116,6 +120,7 @@ impl Box2 {
 }
 pub struct Raster {
     pub line: Option<(u32, f32)>,
+    pub seam_width: f32,
     pub n: usize,
     pub scale: f32,
     ox: f32,
@@ -130,6 +135,7 @@ impl Raster {
         Self {
             n,
             line: None,
+            seam_width: 0.90,
             scale: n as f32 / span,
             ox: n as f32 * 0.5 - 0.5,
             oy: n as f32 * ground / span - 0.5,
@@ -167,6 +173,11 @@ impl Raster {
         s.d = union(s.d, d, k);
     }
     pub fn ellipsoid(&mut self, f: Frame, r: V) {
+        self.trimmed_ellipsoid(f, r, |_| f32::NEG_INFINITY);
+    }
+    // Intersect an analytic ellipsoid with a trim line on its surface.
+    // The closure returns a signed distance (negative inside), in rig units.
+    pub fn trimmed_ellipsoid(&mut self, f: Frame, r: V, cut: impl Fn(V) -> f32) {
         let (a, b, c) = (f.x / r.x, f.y / r.y, f.z / r.z);
         let xx = a.x * a.x + b.x * b.x + c.x * c.x;
         let yy = a.y * a.y + b.y * b.y + c.y * c.y;
@@ -191,8 +202,38 @@ impl Raster {
                 } else {
                     (q - q.sqrt()) / (gx * gx + gy * gy).sqrt()
                 };
-                let z = f.o.z - (xz * x + yz * y) * iz + ((1. - q) * iz).max(0.).sqrt();
-                Self::plot(&mut self.scratch[j * self.n + i], d, z, 0.25);
+                let idx = j * self.n + i;
+                let mid = f.o.z - (xz * x + yz * y) * iz;
+                let half = ((1. - q) * iz).max(0.).sqrt();
+                let mut z = mid + half;
+                let trim = |depth| cut(v(x + f.o.x, y + f.o.y, depth));
+                let mut edge = trim(z);
+                // At grazing angles the cut can expose a side wall. Trace
+                // only the missing portion up to the previous solid surface.
+                if edge > 0. && half > 0. {
+                    let prev = self.pixels[idx];
+                    let stop = if prev.d < 0. {
+                        prev.z.max(mid - half)
+                    } else {
+                        mid - half
+                    };
+                    let mut last = z;
+                    for _ in 0..16 {
+                        if last <= stop {
+                            break;
+                        }
+                        let next = (last - (edge * 0.72).clamp(0.38, 2.6)).max(stop);
+                        let value = trim(next);
+                        if value <= 0. {
+                            z = last - (last - next) * edge / (edge - value);
+                            edge = stop - z;
+                            break;
+                        }
+                        edge = value;
+                        last = next;
+                    }
+                }
+                Self::plot(&mut self.scratch[idx], d.max(edge), z, 0.25);
             }
         }
     }
@@ -221,11 +262,14 @@ impl Raster {
         for j in rect.t..rect.b {
             let y = (self.oy - j as f32) * inv - a.y;
             let start = rect.l;
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(
+                target_arch = "x86_64",
+                all(target_arch = "aarch64", target_feature = "neon")
+            ))]
             let start = if PACKED && c > 0.00001 {
                 let row = &mut self.scratch[j * self.n + start..j * self.n + rect.r];
                 let groups = row.as_chunks_mut::<4>().0;
-                // SAFETY: SSE2 is part of the x86-64 baseline.
+                // SAFETY: SSE2 is baseline on x86-64. ARM requires NEON above.
                 unsafe {
                     wide::sweep(
                         groups, start, self.ox, inv, a, ra, delta, dr, y, l2, c, il, tilt, slope, k,
@@ -276,6 +320,12 @@ impl Raster {
     }
     // "seam" controls the subtle interior line where two volumes at different depths overlap.
     pub fn layer(&mut self, k: f32, seam: f32, paint: impl Fn(V) -> u32) {
+        self.layer_with_distance(k, seam, |p, _| paint(p));
+    }
+
+    // Signed distance to this layer's visible contour, before merging it
+    // with the body. This allows short creases where two limbs touch.
+    pub fn layer_with_distance(&mut self, k: f32, seam: f32, paint: impl Fn(V, f32) -> u32) {
         let rect = std::mem::replace(&mut self.touched, Box2::empty(self.n));
         self.painted.include(rect);
         let inv = 1. / self.scale;
@@ -299,14 +349,13 @@ impl Raster {
                 };
                 if near {
                     p.z = s.z;
-                    p.color = paint(v(
-                        (i as f32 - self.ox) * inv,
-                        (self.oy - j as f32) * inv,
-                        s.z,
-                    ));
+                    p.color = paint(
+                        v((i as f32 - self.ox) * inv, (self.oy - j as f32) * inv, s.z),
+                        s.d,
+                    );
                 }
                 if fd.abs() < 1.4 && bd < -0.5 && dz > 2.5 && seam > 0. {
-                    let t = clamp(0.5 + (0.90 - fd.abs()) * self.scale)
+                    let t = clamp(0.5 + (self.seam_width - fd.abs()) * self.scale)
                         * smooth((-bd - 0.5) * 0.35)
                         * smooth((dz - 2.5) * 0.12);
                     let line = if let Some((color, _)) = self.line {
@@ -429,8 +478,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn trimmed_ellipsoid_has_a_solid_cut_surface() {
+        let mut raster = Raster::new(97, 48.5, 24.25);
+        let f = Frame::new(V::ZERO, |p| p);
+        raster.trimmed_ellipsoid(f, v(12., 10., 9.), |p| p.z - 2.);
+        raster.layer(0.2, 0., |_| 0x391224);
+        for i in (48 - 16)..=(48 + 16) {
+            let p = raster.pixels[48 * 97 + i];
+            assert!(p.d < 0. && (p.z - 2.).abs() < 0.001);
+        }
+    }
+
+    #[test]
     fn packed_rays_match_individual_rays_in_depth_and_distance() {
-        for n in [64, 96, 152, 227, 304, 320] {
+        for n in [64, 96, 152, 227, 304, 320, 448] {
             let mut packed = Raster::new(n, 120., 83.);
             let mut individual = Raster::new(n, 120., 83.);
             for i in 0..30 {

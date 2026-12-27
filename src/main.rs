@@ -4,8 +4,11 @@ mod atlas;
 mod cat;
 #[cfg(test)]
 mod checks;
+mod columbia;
 mod follow;
 mod fx;
+#[cfg(any(test, all(target_os = "macos", feature = "macos-app")))]
+mod macos;
 mod model;
 mod motion;
 mod ornaments;
@@ -32,6 +35,7 @@ struct Scene {
     index: usize,
     time: f64,
     signature: f32,
+    seat_age: f32,
     sleep_letters: f32,
     letter_phase: f64,
     hot: (u32, u32),
@@ -47,6 +51,7 @@ impl Scene {
             index: 0,
             time: 0.,
             signature: 0.,
+            seat_age: 0.,
             sleep_letters: 0.,
             letter_phase: 0.,
             hot: (0, 0),
@@ -100,6 +105,13 @@ impl Scene {
     }
     fn select(&mut self, i: usize) {
         if i < self.cats.len() {
+            if self.index != i {
+                self.signature = 0.;
+                self.seat_age = 0.;
+                self.render.flow = Default::default();
+                self.render.gaze = Default::default();
+                self.render.tail = Default::default();
+            }
             self.index = i;
             self.motion.settings.skin.clone_from(&self.cats[i].name);
         }
@@ -134,6 +146,10 @@ impl Scene {
         wheel: i32,
     ) -> (pose::Pose, f32, f32) {
         self.time += f64::from(dt);
+        self.motion.directional_sit = self.cats[self.index].style == cat::Style::Columbia;
+        let skin = &self.cats[self.index];
+        self.motion.forepaw_radius = 17. + 3.6 * skin.paw;
+        self.motion.cursor_zoom = skin.cursor_scale;
         let (mut p, yaw, spin) = self.motion.advance(dt, dx, dy, buttons, wheel);
         let fx = self.motion.effects;
         let cat = &self.cats[self.index];
@@ -157,33 +173,72 @@ impl Scene {
         };
         self.sleep_letters += (letters - self.sleep_letters) * (1. - (-dt * 17.).exp());
         let sit_at = self.motion.sit_at();
-        let signature_end = (sit_at + 2.05).min(self.motion.seated_until());
-        let target = if cfg.signature
-            && cfg.sit
-            && self.motion.rest_visible()
-            && fx.loading < 0.01
-            && !self.motion.over_text()
-            && (sit_at + 0.45..signature_end).contains(&rest)
-            && cat.style != cat::Style::Classic
-        {
-            1.
+        let can_sit = cfg.sit && self.motion.rest_visible() && fx.loading < 0.01;
+        let until = self.motion.seated_until();
+        if cat.style == cat::Style::Columbia {
+            // Change only her joints. Steering and the planted paws keep the
+            // same heading through the approach, sit and next movement.
+            let age = rest - sit_at;
+            if can_sit
+                && fx.dizzy < 0.01
+                && fx.meow < 0.01
+                && until - sit_at >= 1.35
+                && age >= -columbia::SIT_LEAD
+                && rest < until
+            {
+                self.seat_age = age.max(0.);
+                let ease_in = raster::smooth((age + columbia::SIT_LEAD) / 0.52);
+                let ease_out = raster::smooth((until - rest) / 0.36);
+                self.signature = (self.signature + dt * 3.5).min(ease_in * ease_out);
+            } else {
+                self.signature *= (-dt * 22.).exp();
+            }
+            if self.signature > 0.001 {
+                let pose = columbia::sit(self.seat_age, self.time as f32);
+                p = p.lerp(&pose, self.signature);
+            }
+            self.render.signature = self.signature * raster::smooth(self.seat_age / 0.46);
         } else {
-            0.
-        };
-        self.signature +=
-            (target - self.signature) * (1. - (-dt * if target > 0. { 6.5 } else { 18. }).exp());
-        if self.signature > 0.005 {
-            let mut pose = skins::signature(cat.style, self.time as f32);
-            pose.eye_open = p.eye_open;
-            pose.look = p.look;
-            p = p.lerp(&pose, self.signature);
+            let signature_end = (sit_at + 2.05).min(until);
+            let target = if cfg.signature
+                && can_sit
+                && !self.motion.over_text()
+                && (sit_at + 0.45..signature_end).contains(&rest)
+                && cat.style != cat::Style::Classic
+            {
+                1.
+            } else {
+                0.
+            };
+            self.signature += (target - self.signature)
+                * (1. - (-dt * if target > 0. { 6.5 } else { 18. }).exp());
+            if self.signature > 0.005 {
+                let mut pose = skins::signature(cat.style, self.time as f32);
+                pose.eye_open = p.eye_open;
+                pose.look = p.look;
+                p = p.lerp(&pose, self.signature);
+            }
+            self.render.signature = self.signature;
         }
-        self.render.signature = self.signature;
+        if cat.style == cat::Style::Columbia {
+            self.render
+                .flow
+                .advance(&p, yaw, self.motion.travel_speed(), dt);
+        }
+        self.render
+            .tail
+            .advance(dt, self.motion.travel_velocity(), cfg.tail_sway);
+        self.render.ball = self.motion.ball_rotation();
         self.render.meow = fx.meow;
+        self.render.dizzy = fx.dizzy;
         (p, yaw, spin)
     }
     fn frame(&mut self, dt: f32, dx: f32, dy: f32, buttons: u8, wheel: i32, n: usize) -> Vec<u32> {
-        let mut pix = self.body_frame(dt, dx, dy, buttons, wheel, n);
+        let state = self.advance_frame(dt, dx, dy, buttons, wheel, n);
+        self.paint_frame(state, n)
+    }
+    fn paint_frame(&mut self, state: (pose::Pose, f32, f32), n: usize) -> Vec<u32> {
+        let mut pix = self.paint_body(state, n);
         let (amount, time) = self.dream();
         #[cfg(windows)]
         if amount > 0.01 {
@@ -205,13 +260,17 @@ impl Scene {
             );
         }
         if let Some(impact) = self.motion.contact() {
-            fx::contact(
-                &mut pix,
-                n,
-                (self.hot.0 as i32, self.hot.1 as i32),
-                impact,
-                (0, 0, n as i32, n as i32),
-            );
+            if let Some(hit) = self.render.strike {
+                fx::paw_contact(&mut pix, n, hit, self.render.forepaws, impact);
+            } else {
+                fx::contact(
+                    &mut pix,
+                    n,
+                    (self.hot.0 as i32, self.hot.1 as i32),
+                    impact,
+                    (0, 0, n as i32, n as i32),
+                );
+            }
         }
         if let Some(voice) = self.message() {
             voice.paint(&mut pix, n, false);
@@ -250,6 +309,7 @@ impl Scene {
     }
     // Only body and pose effects participate in the tracking spring.
     // Place the message after the actual screen and hotspot are known.
+    #[cfg(windows)]
     fn body_frame(
         &mut self,
         dt: f32,
@@ -259,14 +319,31 @@ impl Scene {
         wheel: i32,
         n: usize,
     ) -> Vec<u32> {
+        let state = self.advance_frame(dt, dx, dy, buttons, wheel, n);
+        self.paint_body(state, n)
+    }
+    // Compute the current hotspot and spring before resolving the cursor
+    // relative to the visible head. No simulation step is repeated to paint.
+    fn advance_frame(
+        &mut self,
+        dt: f32,
+        dx: f32,
+        dy: f32,
+        buttons: u8,
+        wheel: i32,
+        n: usize,
+    ) -> (pose::Pose, f32, f32) {
         self.motion.set_scale(n as f32 / 190.);
-        let (p, yaw, spin) = self.simulate(dt, dx, dy, buttons, wheel);
-        let fx = self.motion.effects;
+        let state = self.simulate(dt, dx, dy, buttons, wheel);
         self.render.shadow_amount = self.motion.settings.shadow_strength;
         // A new stroke may interrupt a jump at its apex. Settle the
         // projected shadow over the remaining few frames on that path.
         self.render.flight = self.motion.flight().max(self.render.flight - dt * 14.);
         self.hot = self.motion.hotspot(n);
+        state
+    }
+    fn paint_body(&mut self, (p, yaw, spin): (pose::Pose, f32, f32), n: usize) -> Vec<u32> {
+        let fx = self.motion.effects;
         let mut pix = self.render.draw(
             &self.cats[self.index],
             &p,
@@ -354,10 +431,16 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         }
+        #[cfg(all(target_os = "macos", feature = "macos-app"))]
+        // Let AppKit preview a skin through its argument domain without
+        // overwriting the selection saved from the menu.
+        Some("-selectedSkin") if args.len() == 2 => macos::run(),
+        #[cfg(all(target_os = "macos", feature = "macos-app"))]
+        None | Some("--settings") => macos::run(),
         #[cfg(windows)]
         None => win::run(false),
         #[cfg(not(windows))]
-        _ => Err("桌面模式目前仅支持 Windows。可运行 cargo run --locked -- --sheet cats/01-Black.json target/black.bmp 预览角色。".into()),
+        _ => Err("macOS 桌面模式请在项目目录运行 ./macos/build.sh。使用 --sheet <角色.json> <输出.bmp> 可预览角色。".into()),
         #[cfg(windows)]
         _ => Err("把角色 JSON 文件拖到 MiaoStep.exe 上生成预览图。".into()),
     }

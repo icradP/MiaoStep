@@ -193,7 +193,7 @@ pub(super) struct Speech {
 }
 
 impl Speech {
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, test, all(target_os = "macos", feature = "macos-app")))]
     pub(super) fn cancel_input(&mut self) {
         // Focus loss clears queued input and visible bubbles. It does not
         // reset the cat's rest clock or start a second nap, nudge or shake.

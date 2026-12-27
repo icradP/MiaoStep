@@ -154,13 +154,15 @@ impl Motion {
 
     // Called by both Windows surfaces after the initial full-rate window.
     // Look ahead by one possible slow frame to catch the start of a gesture.
-    #[cfg(windows)]
+    #[cfg(any(windows, test, all(target_os = "macos", feature = "macos-app")))]
     pub(crate) fn rest_fps(&self) -> u32 {
         let cfg = &self.settings;
         let due = |start: f32, span: f32| (-0.05..span + 0.12).contains(&(self.rest - start));
         let settled = self.effects.sleep >= 0.999 && !self.loading;
         let approach = self.rest_approach();
-        let changing = self.roll.active
+        let changing = self.recovery.collecting()
+            || self.recovery.pivoting
+            || self.roll.active
             || self.wake > 0.
             || self.fall > 0.
             || self.purr > 0.
@@ -185,10 +187,9 @@ impl Motion {
                 && self.rest < self.tucked_after()
                 && due(cfg.stretch_after, cfg.stretch_s)
             || self.grooming().is_some()
-            || !settled
-                && (cfg.blink_fx && self.blink.remaining <= f64::from(cfg.blink_s + 0.05)
-                    || cfg.ear_fx
-                        && (self.twitch.remaining <= 0.05 || self.ear.iter().any(|x| *x > 0.02)));
+            || (!settled && cfg.blink_fx && self.blink.remaining <= f64::from(cfg.blink_s + 0.05))
+            || (cfg.ear_fx
+                && (self.twitch.remaining <= 0.10 || self.ear.iter().any(|x| *x > 0.032)));
         if changing {
             cfg.transition_fps
         } else if settled {
@@ -205,6 +206,9 @@ impl Motion {
         if self.twitch.advance(dt, cfg.ear_min_s, cfg.ear_max_s, 0.) {
             let i = usize::from(self.twitch.random() >= 0.5);
             self.ear[i] = 0.50;
+            if self.effects.sleep > 0.6 {
+                self.ear[1 - i] = 0.34;
+            }
         }
         for x in &mut self.ear {
             *x *= (-6. * dt).exp();
@@ -220,9 +224,21 @@ impl Motion {
         }
         if self.settings.ear_fx {
             for (i, amount) in self.ear.iter().enumerate() {
-                let twitch = amount * (1. - 0.72 * self.effects.sleep);
-                p.ear_pitch[i] += twitch * 0.55;
-                p.ear_splay[i] += twitch * 0.30;
+                let sleep = self.effects.sleep;
+                // The second ear trails the first by about 55 ms. A
+                // gentle spring back keeps the sleeping head still.
+                let peak = self.ear[0].max(self.ear[1]);
+                let flick = if sleep > 0. && peak > 0.035 && *amount > 0. {
+                    let age = -(peak * 2.).ln() / 6.0 - if *amount < peak { 0.055 } else { 0. };
+                    let pulse = envelope(age, 0., 0.047, 0.070, 0.167)
+                        - 0.32 * envelope(age, 0.145, 0.202, 0.220, 0.307);
+                    pulse * sleep * (*amount / peak)
+                } else {
+                    0.
+                };
+                let twitch = amount * (1. - sleep);
+                p.ear_pitch[i] += 0.55 * twitch + 0.175 * flick;
+                p.ear_splay[i] += 0.30 * twitch + 0.145 * flick;
             }
         }
     }
@@ -296,6 +312,27 @@ mod tests {
         }
         assert_eq!(times.len(), 40);
         assert!(times.windows(2).all(|v| v[1] - v[0] == 60));
+    }
+
+    #[test]
+    fn both_ears_flick_gently_without_waking_the_sleeping_pose() {
+        let mut m = Motion::new();
+        m.effects.sleep = 1.;
+        m.twitch.remaining = 0.001;
+        let mut peaks = [0f32; 2];
+        for i in 0..72 {
+            m.idle_timers(1. / 120.);
+            let mut p = pose::sleep(1.);
+            m.face_details(&mut p);
+            assert_eq!(p.eye_open, 0.);
+            for (j, splay) in p.ear_splay.into_iter().enumerate() {
+                peaks[j] = peaks[j].max(splay.abs());
+                if i > 54 {
+                    assert!(splay.abs() < 0.001);
+                }
+            }
+        }
+        assert!(peaks.into_iter().all(|x| (0.08..0.18).contains(&x)));
     }
 
     #[test]

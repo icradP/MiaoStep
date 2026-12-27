@@ -57,6 +57,7 @@ impl Motion {
         if cancel_drag || (!self.dragging && !cfg.accepts_drag(self.released_text)) {
             self.drag_mix = 0.;
             self.drag_rebound = 0.;
+            self.push = Default::default();
         }
         if cancel_drag {
             self.dragging = false;
@@ -107,6 +108,7 @@ impl Motion {
         if cfg.soft_shake != self.settings.soft_shake || cfg.hard_shake != self.settings.hard_shake
         {
             self.strokes = Default::default();
+            self.hand_shake = Default::default();
         }
         self.speech.apply_settings(&cfg, cancel_drag);
         self.settings = cfg;

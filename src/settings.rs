@@ -478,11 +478,7 @@ impl Settings {
         self.spin_px = self.spin_px.clamp(25.0, 180.0);
         self.shake_window = self.shake_window.clamp(0.3, 2.0);
         self.spin_speed = self.spin_speed.clamp(300.0, 4000.0);
-        self.sit_after = self.sit_after.clamp(1.0, 60.0);
-        self.stretch_after = self.stretch_after.clamp(2.0, 120.0);
         self.stretch_s = self.stretch_s.clamp(1.4, 5.6);
-        self.lie_after = self.lie_after.clamp(3.0, 180.0);
-        self.sleep_after = self.sleep_after.clamp(4.0, 600.0);
         self.sleep_blend_s = self.sleep_blend_s.clamp(0.5, 3.0);
         self.wake_px = self.wake_px.clamp(1.0, 50.0);
         self.wake_s = self.wake_s.clamp(1.4, 5.6);
@@ -527,6 +523,14 @@ impl Settings {
         if self.soft_shake && self.hard_shake {
             self.spin_px = at_least(self.spin_px, self.shake_px + 1.);
         }
+        self.validate_rest_times();
+        self
+    }
+    pub(crate) fn validate_rest_times(&mut self) {
+        self.sit_after = self.sit_after.clamp(1., 60.);
+        self.stretch_after = self.stretch_after.clamp(2., 120.);
+        self.lie_after = self.lie_after.clamp(3., 180.);
+        self.sleep_after = self.sleep_after.clamp(4., 600.);
         let mut next = 0.;
         for (enabled, time) in [
             (self.sit, &mut self.sit_after),
@@ -535,11 +539,12 @@ impl Settings {
             (self.sleep, &mut self.sleep_after),
         ] {
             if enabled {
-                *time = at_least(*time, next);
+                if time.next_up() < next {
+                    *time = next;
+                }
                 next = *time + 0.5;
             }
         }
-        self
     }
     pub fn save(&self) -> Result<(), String> {
         let path = beside("settings.json");

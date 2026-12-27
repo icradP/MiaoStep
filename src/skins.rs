@@ -12,9 +12,6 @@ fn ellipse(x: f32, y: f32, w: f32, h: f32) -> f32 {
 fn cover(d: f32, s: f32) -> f32 {
     clamp(0.5 + d * s)
 }
-fn soft(x: f32, c: f32, r: f32) -> f32 {
-    smooth(1. - (x - c).abs() / r)
-}
 fn lid(x: f32, y: f32, r: f32, up: bool, s: f32) -> f32 {
     let u = (x / r).clamp(-0.86, 0.86);
     let bend = (0.27 - 0.64 * u * u) * r * if up { 1. } else { -1. };
@@ -28,11 +25,11 @@ pub fn line(style: Style) -> Option<(u32, f32)> {
         Style::Classic => None,
         Style::Sesame => Some((0x080d1b, 0.92)),
         Style::Black => Some((0x41282a, 1.08)),
-        Style::Columbia => Some((0x3a2427, 0.79)),
+        Style::Columbia => Some((0x241721, 0.71)),
     }
 }
-pub fn face(cat: &Cat, p: &Pose, q: V, base: u32, s: f32, meow: f32) -> u32 {
-    if q.z < 0.4 && cat.style != Style::Columbia {
+pub fn face(cat: &Cat, p: &Pose, q: V, base: u32, s: f32, meow: f32, squint: f32) -> u32 {
+    if q.z < 0.4 {
         return base;
     }
     let sx = q.x.signum();
@@ -41,9 +38,6 @@ pub fn face(cat: &Cat, p: &Pose, q: V, base: u32, s: f32, meow: f32) -> u32 {
     let y = q.y - dy;
     let open = clamp(p.eye_open + p.eye_delta[usize::from(q.x < 0.)]);
     let happy = p.eye_happy > 0.44;
-    if cat.style == Style::Columbia {
-        return portrait(cat, q, p, base, s, meow, open, happy);
-    }
     let dark = cat.pupil.map_or(0x070508, |x| x.0);
     let sesame = cat.style == Style::Sesame;
     let mut c = if sesame {
@@ -65,11 +59,15 @@ pub fn face(cat: &Cat, p: &Pose, q: V, base: u32, s: f32, meow: f32) -> u32 {
         return mix(c, cat.eye.0, lid(x, y, r, happy, s));
     }
     let a = if sesame { 1.30 } else { 1.46 };
+    // Lower the upper lid over the iris without flattening the eyeball.
+    // Leave the lower arc and the gaze controller active during the hold.
     let gap = ellipse(x, y, r, r * a * open);
+    let top = r * a * open * (1.1 - 1.02 * squint) + 0.17 * x * squint;
+    let gap = gap.min(top - y);
     let inside = ellipse(
         x - sx * p.look.x * r * 0.14,
-        y - p.look.y * r * 0.12,
-        (r - w).max(0.1),
+        y - p.look.y * r * 0.12 + 0.14 * r * squint,
+        (r - w).max(0.1) * (1. - 0.12 * squint),
         (r * a - w * 1.11).max(0.1) * open,
     );
     let rim = if sesame { 0x101324 } else { 0x3a2826 };
@@ -85,161 +83,72 @@ pub fn face(cat: &Cat, p: &Pose, q: V, base: u32, s: f32, meow: f32) -> u32 {
     }
     c
 }
-// The fringe is split into locks with a curved side part. Coordinates are
-// normalized by the skull so highlights and the lashes rotate out of sight.
-#[allow(clippy::too_many_arguments)]
-fn portrait(
-    cat: &Cat,
-    q: V,
-    p: &Pose,
-    base: u32,
-    s: f32,
-    meow: f32,
-    open: f32,
-    happy: bool,
-) -> u32 {
-    let sx = q.x.signum();
-    let x = q.x.abs() * 24. / cat.head[0];
-    let y = q.y * 21.3 / cat.head[1];
-    let z = q.z * 20.4 / cat.head[2];
-    let low = 0x37201f;
-    let mut c = mix(
-        base,
-        0xedae9b,
-        0.45 * soft(x, 12.2, 5.) * soft(y, -10.7, 2.9),
-    );
-    // Arched brows and a tiny nose.
-    c = mix(
-        c,
-        low,
-        cover(0.42 - (y - 3.7 + 0.049 * (x - 8.).powi(2)).abs(), s)
-            * smooth((5.8 - (x - 9.).abs()) * 1.2),
-    );
-    c = mix(
-        c,
-        0x784b4a,
-        cover(0.27 - (x * x + (y + 8.7).powi(2)).sqrt(), s),
-    );
-    let [dx, dy, r, _] = cat.eyes;
-    let u = x - dx;
-    let h = y - dy;
-    let radius = r * 1.07;
-    if happy || open < 0.17 {
-        c = mix(c, low, lid(u, h, r * 1.24, happy, s))
-    } else {
-        let pupil_x = u - p.look.x * sx * 0.86;
-        let pupil_y = h - p.look.y * 0.46;
-        let line = 3.35 * open - 0.075 * (u + 0.24).powi(2) - 0.08 * u;
-        let eye = ellipse(pupil_x, pupil_y, radius, r * 1.36 * open)
-            .min(line - h)
-            .min(h + 4.05 * open);
-        if eye > -1.5 {
-            let grad = clamp((-pupil_y + 0.8) / 4.8);
-            let mut iris = mix(0x422928, cat.eye.0, grad);
-            iris = mix(
-                iris,
-                0xefab8c,
-                cover(ellipse(pupil_x, pupil_y + 3.45, 2.42, 1.8), s) * 0.93,
-            );
-            iris = mix(
-                iris,
-                0x2c191c,
-                cover(ellipse(pupil_x, pupil_y + 0.12, 1.47, 2.28), s),
-            );
-            iris = mix(
-                iris,
-                0xfff9f1,
-                cover(ellipse(pupil_x + 0.36 * sx, pupil_y - 1.03, 1.44, 1.68), s),
-            );
-            c = mix(c, 0x432325, cover(eye + 0.31, s));
-            c = mix(c, iris, cover(eye, s));
-        }
-        let lash = (1.03 - (h - line - 0.31).abs()).min((6.12 - u).min(u + 5.34) * 0.75);
-        let flick = (0.62 - (u - 5.67 - 0.38 * (h - line)).abs()).min(1.1 - (h - line).abs());
-        c = mix(c, 0x321c1b, cover(lash.max(flick), s));
-    }
-    let ly = y + 12.8;
-    let mouth = ellipse(x, ly - 1.05, 2.85 + meow * 0.6, 3.85 + meow * 1.4)
-        .min(1.95 + 0.17 * x - ly + meow * 0.65);
-    c = mix(c, 0x502324, cover(mouth + 0.31, s));
-    c = mix(
-        c,
-        mix(
-            0x854338,
-            0xee997a,
-            cover(ellipse(x, ly + 1.84, 2.94, 2.48), s),
-        ),
-        cover(mouth - 0.2, s),
-    );
-    let part = 6.3 - 0.067 * y;
-    let crown = -1.65 + 0.032 * (x - 3.).powi(2) + 0.10 * sx;
-    let fringe = (part - x).min(y - crown);
-    let wing = (x - 6.1 - 0.49 * (7.3 - y).max(0.) - 0.028 * (7.3 - y).max(0.).powi(2)).min(y + 6.);
-    let side = (x - 17.0 + 0.038 * (y + 4.3).powi(2)).min(y + 10.6 - 0.087 * (x - 15.3).powi(2));
-    let cut = fringe.max(wing).max(side).max(5.2 - z).max(y - 8.9);
-    let strand = x + 0.028 * (y - 7.).powi(2) * if x > 7. { -1. } else { 0.55 };
-    let mut hair = mix(
-        cat.hair.0,
-        0x151521,
-        0.27 * clamp(0.5 + 0.5 * (strand * 1.48).cos()),
-    );
-    let grad = if x < 6.6 && z > 8.0 {
-        smooth((8.2 - y) / 10.)
-    } else {
-        smooth((-y - 2.4) / 14.)
-    };
-    hair = mix(hair, cat.accent.0, 0.77 * grad);
-    let rays = soft(strand, 1.45, 1.72)
-        + soft(strand, 4.95, 0.86)
-        + soft(strand, 9.55, 2.07)
-        + soft(strand, 16., 1.74);
-    let light = soft(y, 11.26 - 0.008 * x * x, 1.93) * clamp(rays * 1.58);
-    hair = mix(hair, 0xa2a9cb, 0.47 * light);
-    hair = mix(
-        hair,
-        0xf2c3ad,
-        smooth((y - 13. + x * 0.35) / 7.) * smooth((-q.x - 3.) / 15.) * 0.48,
-    );
-    if z > 9. {
-        let div = (x - 3.73 + 0.055 * y).abs().min((strand - 12.5).abs());
-        hair = mix(
-            hair,
-            0x19131c,
-            cover(0.21 - div, s) * smooth((12. - y) * 0.18),
-        );
-    }
-    c = mix(c, 0x362022, cover(cut + 0.51, s));
-    mix(c, hair, cover(cut, s))
+/// Sesame's gauze follows the tapered forearm from wrist to elbow.
+/// Paw curl and the position of the shoulder do not define its plane.
+pub struct ArmWrap {
+    wrist: V,
+    axis: V,
+    across: V,
+    radius: f32,
+    slope: f32,
+    cos: f32,
+    center: f32,
+    width: f32,
 }
-pub fn paw(cat: &Cat, local: V, base: u32, index: usize, s: f32) -> u32 {
-    match cat.style {
-        Style::Sesame if index == 0 => {
-            let line = local.y - 4.4;
-            let edge = (2.97 - line.abs()).min(2.9 - line.abs() + 0.045 * local.x);
-            let stripes = (line + 0.32 + local.x * 0.33)
-                .abs()
-                .min((line - 0.9 - local.x * 0.22).abs());
-            let color = mix(0xfffcf2, 0x262c3a, cover(0.29 - stripes, s));
-            let c = mix(base, 0x101520, cover(edge + 0.48, s));
-            mix(c, color, cover(edge, s))
+
+impl ArmWrap {
+    pub fn new(wrist: V, elbow: V, radius: f32, upper: f32, lateral: V) -> Option<Self> {
+        let delta = elbow - wrist;
+        let length = delta.length();
+        if length <= (upper - radius).abs() + 0.01 {
+            return None;
         }
-        Style::Columbia if local.z > 4.9 => {
-            let x = local.x / cat.paw;
-            let y = local.y / cat.paw;
-            let mut d = ellipse(x, y + 0.78, 2.2, 1.73);
-            for i in -1..=1 {
-                d = d.max(ellipse(
-                    x - i as f32 * 2.26,
-                    y - 2.13 + 0.56 * (i * i) as f32,
-                    0.9,
-                    1.06,
-                ))
-            }
-            mix(base, 0xdfaa9b, cover(d, s) * smooth((local.z - 4.9) * 0.91))
+        let axis = delta / length;
+        let across = (lateral - axis * lateral.dot(axis)).normalize_or_zero();
+        let slope = (upper - radius) / length;
+        let cos = (1. - slope * slope).sqrt();
+        // Measure along the actual surface between tangent circles.
+        let span = length * cos;
+        let width = (radius * 0.58).min(span * 0.32);
+        Some(Self {
+            wrist,
+            axis,
+            across,
+            radius,
+            slope,
+            cos,
+            center: (radius * 1.11).min(span * 0.48),
+            width,
+        })
+    }
+
+    pub fn paint(&self, q: V, fur: u32, scale: f32) -> u32 {
+        let offset = q - self.wrist;
+        let h = offset.dot(self.axis);
+        let along = (h + self.slope * self.radius) / self.cos;
+        let line = along - self.center;
+        let edge = self.width - line.abs();
+        if edge < -0.55 - 0.5 / scale {
+            return fur;
         }
-        _ => base,
+        // Only paint the cone that connects the two joints. Other sweeps in
+        // this layer can cross its plane when the paw folds under the chest.
+        let radial = (offset - self.axis * h).length();
+        let distance = radial * self.cos - h * self.slope - self.radius;
+        if distance.abs() > 0.04 {
+            return fur;
+        }
+        let x = offset.dot(self.across) / radial.max(0.01);
+        let stripes = (line / self.width + 0.16 + x * 0.62)
+            .abs()
+            .min((line / self.width - 0.32 - x * 0.52).abs())
+            * self.width;
+        let gauze = mix(0xfffcf2, 0x262c3a, cover(0.27 - stripes, scale));
+        let outline = mix(fur, 0x101520, cover(edge + 0.42, scale));
+        mix(outline, gauze, cover(edge, scale))
     }
 }
+
 pub fn tail(cat: &Cat, q: V, base: u32, s: f32) -> u32 {
     match cat.style {
         Style::Sesame => {
@@ -255,11 +164,6 @@ pub fn tail(cat: &Cat, q: V, base: u32, s: f32) -> u32 {
                 cover(edge, s),
             )
         }
-        Style::Columbia => mix(
-            cat.hair.0,
-            cat.accent.0,
-            smooth((q.y + 11. + 2. * (q.x * 0.62).sin()) * 0.34),
-        ),
         _ => base,
     }
 }
@@ -283,10 +187,14 @@ pub fn tweak(cat: &Cat, src: &Pose) -> Pose {
             p.root_yaw -= 0.32 * curled;
             p.head += v(0., 5.4, -3.) * curled;
             p.pelvis.y -= 3.1 * curled;
-            p.head_pitch -= 0.33 * upright;
-            p.head.y += 4.8 * upright;
+            p.head_pitch -= 0.37 * upright;
+            let on_all_fours = upright * smooth((p.pelvis.y - 16.) / 12.);
+            p.head.y += 1.7 * upright + 1.9 * on_all_fours;
+            p.chest.y += 2.8 * on_all_fours;
             p.head.z += 3.3 * upright;
-            p.tail_side += 0.55 * upright * smooth((p.tail_lift - 0.2) * 2.);
+            let lifted = upright * smooth((p.tail_lift - 0.2) * 2.);
+            p.tail_side += 0.68 * lifted;
+            p.tail_curl_side += 0.7 * lifted;
             p.tail_lift -= 0.31 * upright;
         }
         Style::Sesame => {
@@ -325,17 +233,7 @@ pub fn signature(style: Style, time: f32) -> Pose {
             p.paws[0].x = 6.;
             p.paws[1].x = -6.;
         }
-        Style::Columbia => {
-            p.head.y += 3.;
-            p.chest.y += 4.2;
-            p.head_roll = 0.03 * (time * 2.).sin();
-            for (i, sign) in [1., -1.].into_iter().enumerate() {
-                p.paws[i] = v(26. * sign, 25. + (time * 3.).sin() * sign * 1.4, 15.);
-                p.paws[i + 2] = v(14. * sign, 0., 7.);
-            }
-            p.tail_lift = 0.08;
-            p.tail_curl_up = 0.58;
-        }
+        Style::Columbia => return crate::columbia::sit(1.35, time),
         Style::Sesame => {
             p.head_roll = -0.118;
             p.head.y -= 6.;
@@ -348,4 +246,50 @@ pub fn signature(style: Style, time: f32) -> Pose {
         _ => (),
     }
     p
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+
+    #[test]
+    fn gauze_stays_on_the_forearm_as_it_rotates_and_extends() {
+        let fur = 0x384256;
+        let (base, top) = (4.65, 8.0);
+        for axis in [V::Y, -V::Z, v(0.7, 0.24, 0.4).normalize_or_zero()] {
+            for length in [9., 12., 19., 30.] {
+                let arm = ArmWrap::new(V::ZERO, axis * length, base, top, V::X).unwrap();
+                let mut coverage = 0;
+                for i in 0..320 {
+                    let t = i as f32 / 10.;
+                    let h = t * arm.cos - base * arm.slope;
+                    let r = (base + h * arm.slope) / arm.cos;
+                    let p = axis * h + arm.across * r;
+                    if arm.paint(p, fur, 4.) != fur {
+                        coverage += 1;
+                    }
+                    assert_eq!(arm.paint(p + arm.across, fur, 4.), fur);
+                }
+                assert!((59..=66).contains(&coverage), "{coverage} tenths");
+            }
+        }
+        assert!(ArmWrap::new(V::ZERO, V::ZERO, base, top, V::X).is_none());
+    }
+
+    #[test]
+    fn black_ears_have_matching_inner_patches() {
+        let cat = crate::cat::parse(include_str!("../cats/01-Black.json")).unwrap();
+        let mut renderer = crate::Renderer::new();
+        let pixels = renderer.draw(&cat, &pose::stand(), 0., 0., 0., 320, false, false);
+        let mut count = [0usize; 2];
+        for (i, px) in pixels.into_iter().enumerate() {
+            if px == 0xff000000 | cat.inner.unwrap().0 {
+                count[usize::from(i % 320 >= 160)] += 1;
+            }
+        }
+        assert!(
+            count[0] > 45 && count[0].abs_diff(count[1]) <= 2,
+            "{count:?}"
+        );
+    }
 }

@@ -134,6 +134,9 @@ pub struct Pose {
     pub eye_open: f32,
     pub eye_happy: f32,
 
+    /// Local ribcage compression. Positive on impact, negative on rebound.
+    pub chest_load: f32,
+
     /// Ground shadow scale & alpha modulation (shrinks when airborne).
     pub shadow_scale: f32,
     pub shadow_alpha: f32,
@@ -167,6 +170,7 @@ impl Default for Pose {
             eye_delta: [0.; 2],
             eye_open: 1.0,
             eye_happy: 0.0,
+            chest_load: 0.,
             shadow_scale: 1.0,
             shadow_alpha: 1.0,
         }
@@ -176,7 +180,7 @@ impl Default for Pose {
 // Binding a Pose by value produces f32 channels. Binding &mut Pose produces
 // independent &mut f32 channels in the same order, without relying on casts,
 // padding or alignment. Adding a field to Pose requires updating this pattern.
-const JOINTS: usize = 51;
+const JOINTS: usize = 52;
 macro_rules! channels {
     ($pose:expr) => {{
         let Pose {
@@ -242,6 +246,7 @@ macro_rules! channels {
             eye_delta: [e0, e1],
             eye_open,
             eye_happy,
+            chest_load,
             shadow_scale,
             shadow_alpha,
         } = $pose;
@@ -295,6 +300,7 @@ macro_rules! channels {
             e1,
             eye_open,
             eye_happy,
+            chest_load,
             shadow_scale,
             shadow_alpha,
         ]
@@ -377,6 +383,7 @@ fn springs() -> (Pose, Pose) {
         eye_delta: [34.; 2],
         eye_open: 34.0,
         eye_happy: 22.0,
+        chest_load: 60.,
         shadow_scale: 20.0,
         shadow_alpha: 20.0,
     };
@@ -406,6 +413,7 @@ fn springs() -> (Pose, Pose) {
         eye_delta: [0.85; 2],
         eye_open: 0.85,
         eye_happy: 0.80,
+        chest_load: 0.66,
         shadow_scale: 0.85,
         shadow_alpha: 0.85,
     };
@@ -465,6 +473,25 @@ impl Body {
             }
             *position[i] = x;
             *velocity[i] = v;
+        }
+    }
+
+    /// Follow a timed landing exactly. A second spring on a planted
+    /// joint would carry its last running velocity into the next step.
+    pub(crate) fn plant(&mut self, p: &Pose, support: [bool; 4]) {
+        self.pose.pelvis = p.pelvis;
+        self.going.pelvis = Vec3::ZERO;
+        self.pose.pelvis_roll = p.pelvis_roll;
+        self.going.pelvis_roll = 0.;
+        self.pose.squash = p.squash;
+        self.going.squash = 0.;
+        for (i, planted) in support.into_iter().enumerate() {
+            if planted {
+                self.pose.paws[i] = p.paws[i];
+                self.going.paws[i] = Vec3::ZERO;
+                self.pose.paw_curl[i] = p.paw_curl[i];
+                self.going.paw_curl[i] = 0.;
+            }
         }
     }
 

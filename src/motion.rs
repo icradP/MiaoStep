@@ -3,17 +3,22 @@
 //! 0ab3c7d (cat.rs, cat/motion.rs, cat/events.rs). Modified 2026-12-27:
 //! local pose controller, raw Windows wheel coasting, edge and text reactions,
 //! hold, idle variations and deterministic input replays.
+mod ball;
+pub(crate) use ball::Rotation;
 mod drag_turn;
 mod ground;
 mod idle;
 mod live;
+mod push;
+mod recovery;
+mod shake;
 mod speech;
 mod target;
 use crate::pose::{self, Body, Pose, Vec2, vec2, vec3};
 use std::collections::VecDeque;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 pub(crate) use target::Form;
-const GROUND_Y: f32 = 0.3746066;
+pub(crate) const GROUND_Y: f32 = 0.3746066;
 const SINGLE_S: f32 = 0.42;
 const DOUBLE_PAW_S: f32 = 0.52;
 const PURR_S: f32 = 2.6;
@@ -41,7 +46,19 @@ fn curve(a: f32, b: f32, x: f32) -> f32 {
 fn envelope(t: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
     curve(a, b, t) * curve(d, c, t)
 }
-fn wrap(a: f32) -> f32 {
+// Use one signed, bounded arc for the projected step and the body yaw.
+// At an exact half-turn either side has the same length.
+pub(crate) fn desktop_turn(from: f32, to: f32, rate: f32, dt: f32) -> f32 {
+    let limit = 12.0 * rate * dt;
+    let error = wrap(to - from);
+    error.clamp(-limit, limit)
+}
+
+pub(crate) fn gentle_rate(speed: f32, rate: f32) -> f32 {
+    (2.05 + 1.85 * curve(12., 120., speed)) * rate.sqrt().clamp(0.8, 1.15)
+}
+
+pub(crate) fn wrap(a: f32) -> f32 {
     (a + PI).rem_euclid(TAU) - PI
 }
 fn follow(x: &mut f32, target: f32, rate: f32, dt: f32) {
@@ -377,6 +394,18 @@ impl Strokes {
 pub struct Motion {
     pub settings: crate::settings::Settings,
     pub effects: Effects,
+    pub(crate) directional_sit: bool,
+    // Desktop overlays can walk to an independent point in screen space.
+    pub(crate) destination: Option<f32>,
+    pub(crate) at_destination: bool,
+    pub(crate) wait_for_reach: bool,
+    pub(crate) center_weight: f32,
+    pub(crate) desktop_overlay: bool,
+    pub(crate) home_rate: f32,
+    pub(crate) forepaw_radius: f32,
+    pub(crate) cursor_zoom: f32,
+    pub(crate) pouncing: bool,
+    recovery: recovery::Recovery,
     speech: speech::Speech,
     pointer: target::Target,
     body: Body,
@@ -434,6 +463,7 @@ pub struct Motion {
     replaced_peak: f32,
     press_time: f32,
     release: f32,
+    push: push::Push,
     drag_mix: f32,
     drag_rebound: f32,
     pending: VecDeque<u8>,
@@ -457,7 +487,10 @@ pub struct Motion {
     loud: f32,
     volume_event: i32,
     roll: Scroll,
+    ball: ball::Ball,
     strokes: [Strokes; 2],
+    hand_shake: shake::Shake,
+    raw_stroke: Option<Vec2>,
     purr: f32,
     fall: f32,
     spin_from: f32,
@@ -477,6 +510,17 @@ impl Motion {
             breath: 0.,
             rest: 0.,
             since_travel: 4.,
+            directional_sit: false,
+            destination: None,
+            at_destination: false,
+            wait_for_reach: false,
+            center_weight: 0.,
+            desktop_overlay: false,
+            home_rate: 90_f32.to_radians(),
+            forepaw_radius: 20.6,
+            cursor_zoom: 1.,
+            pouncing: false,
+            recovery: Default::default(),
             travelled: false,
             resume_from_stance: None,
             stance_age: 1.,
@@ -523,6 +567,7 @@ impl Motion {
             replaced_peak: 0.,
             press_time: 0.,
             release: 0.,
+            push: Default::default(),
             drag_mix: 0.,
             drag_rebound: 0.,
             pending: VecDeque::with_capacity(3),
@@ -544,7 +589,10 @@ impl Motion {
             loud: 0.,
             volume_event: 0,
             roll: Scroll::default(),
+            ball: ball::Ball::default(),
             strokes: Default::default(),
+            hand_shake: Default::default(),
+            raw_stroke: None,
             purr: 0.,
             fall: 0.,
             spin_from: 0.,
@@ -554,11 +602,27 @@ impl Motion {
         }
     }
 
+    pub(crate) fn ball_rotation(&self) -> Option<Rotation> {
+        self.ball.orientation
+    }
+
+    pub(crate) fn sample_stroke(&mut self, delta: Vec2) {
+        self.raw_stroke = Some(delta);
+    }
+
+    pub(crate) fn travel_velocity(&self) -> Vec2 {
+        self.velocity / self.pixels_per_unit
+    }
+
+    pub(crate) fn travel_speed(&self) -> f32 {
+        self.speed / self.pixels_per_unit
+    }
+
     pub fn set_scale(&mut self, pixels_per_unit: f32) {
         self.pixels_per_unit = (pixels_per_unit / self.density).max(0.1);
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, test, all(target_os = "macos", feature = "macos-app")))]
     pub fn set_dpi(&mut self, dpi: usize) {
         self.density = (dpi as f32 / 96.).max(1.);
     }
@@ -699,6 +763,16 @@ impl Motion {
     pub fn is_dragging(&self) -> bool {
         self.dragging
     }
+    #[cfg(any(test, all(target_os = "macos", feature = "macos-app")))]
+    pub(crate) fn pending_strike(&self) -> bool {
+        !self.pending.is_empty()
+    }
+    #[cfg(any(test, all(target_os = "macos", feature = "macos-app")))]
+    pub(crate) fn strike(&self) -> Option<(u8, f32)> {
+        (self.tap < 1. && !self.dragging && !self.roll.active && self.fall <= 0.)
+            .then_some((self.paw, self.tap))
+    }
+
     pub(crate) fn contact(&self) -> Option<(f32, f32)> {
         let strength = self.effects.impact;
         if !self.settings.impact_fx
@@ -758,7 +832,7 @@ impl Motion {
         self.dragging || custom && self.clearance_left > 0.
     }
     pub fn over_text(&self) -> bool {
-        if self.buttons & 1 != 0 {
+        if self.buttons & 1 != 0 || self.desktop_overlay && self.buttons != 0 {
             self.text_press && self.settings.text
         } else {
             self.text
@@ -773,7 +847,7 @@ impl Motion {
 
     /// The input stream was interrupted, so the corresponding releases
     /// may never arrive. A change of monitor alone does not interrupt it.
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, test, all(target_os = "macos", feature = "macos-app")))]
     pub fn cancel_input(&mut self) {
         self.pointer = Default::default();
         self.buttons = 0;
@@ -792,6 +866,9 @@ impl Motion {
         self.clearance_left = 0.;
         self.released_text = false;
         self.drag_turn = Default::default();
+        self.push = Default::default();
+        self.recovery = Default::default();
+        self.pouncing = false;
         self.release_delta = Vec2::ZERO;
         self.pending.clear();
         self.press_time = 0.;
@@ -808,11 +885,14 @@ impl Motion {
         self.effects.hold = 0.;
         self.effects.impact = 0.;
         self.roll = Scroll::default();
+        self.ball = ball::Ball::default();
+        self.raw_stroke = None;
         self.strokes = Default::default();
+        self.hand_shake = Default::default();
         self.speech.cancel_input();
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, test, all(target_os = "macos", feature = "macos-app")))]
     pub fn primary_offsets(&mut self, press: Option<Vec2>, release: Option<Vec2>) {
         self.from_press = press.map(|v| v / self.density);
         self.from_release = release.map(|v| v / self.density);
@@ -822,7 +902,7 @@ impl Motion {
 
     // Keep this scalar independent of the net vector. Using the maximum
     // as a direction would turn the cat towards a point already passed.
-    #[cfg(windows)]
+    #[cfg(any(windows, test, all(target_os = "macos", feature = "macos-app")))]
     pub(crate) fn primary_peaks(&mut self, pixels: f32, replaced: f32) {
         self.press_peak = pixels / self.density;
         self.replaced_peak = replaced / self.density;
@@ -907,8 +987,9 @@ impl Motion {
         // A release packet can include the final leg of a drag. Only
         // travel after the physical release can start a shake. Without an
         // exact up coordinate the first known free sample starts next tick.
+        let free = self.raw_stroke.take().unwrap_or(vec2(dx, dy));
         let free_step = match self.buttons {
-            0 => step,
+            0 => free / n as f32,
             1 => self.from_release.unwrap_or_default() / n as f32,
             _ => Vec2::ZERO,
         };
@@ -924,7 +1005,9 @@ impl Motion {
         if let Some(age) = &mut self.roll.wake_age {
             *age += dt;
         }
-        self.sample_drag_turn(vec2(dx, dy), dt, wheel);
+        if !self.desktop_overlay {
+            self.sample_drag_turn(vec2(dx, dy), dt, wheel);
+        }
         self.from_press = None;
         self.from_release = None;
         self.speech.delta = vec2(dx, dy);
@@ -962,6 +1045,7 @@ impl Motion {
             self.side = self.yaw.sin().signum();
         }
         let wake_age = self.roll.wake_age;
+        let previous_angle = self.roll.angle;
         self.roll.step(
             roll_input,
             dt,
@@ -1003,10 +1087,27 @@ impl Motion {
             self.ground.rush = ground::Rush::default();
         }
         self.actions(dt, delta, free_step, buttons, wheel);
+        self.push.advance(
+            dt,
+            delta / self.pixels_per_unit,
+            self.dragging && !self.roll.active && self.fall == 0.,
+            self.drag_mix,
+            self.drag_rebound,
+            self.recovery.gentle && self.turn.abs() > 0.30,
+        );
         self.ground.rush.step(dt * self.settings.dash_speed);
         self.pointer_step(dt);
+        self.recover_step(dt);
         self.steer(dt);
         self.footwork(delta, dt, roll_input);
+        self.ball.step(
+            &self.roll,
+            previous_angle,
+            self.yaw,
+            self.ground.step,
+            delta != Vec2::ZERO,
+            dt,
+        );
         self.idle_timers(dt);
         self.pose(dt);
     }
@@ -1153,8 +1254,32 @@ impl Motion {
                 self.drowsy = false;
             }
         }
-        self.rest = if travel || activity {
+        let animating = self.desktop_overlay
+            && (self.tap < 1. || self.pouncing || self.purr > 0. || self.fall > 0.);
+        let next_rest = if self.settings.sit {
+            self.sit_at()
+        } else {
+            self.tucked_after()
+        };
+        // Columbia begins folding the front paws before the nominal
+        // sit time. Hold that first visible frame until the turn and
+        // the final foot transfer have both finished, including short naps.
+        let onset = if self.directional_sit && self.settings.sit {
+            (next_rest - crate::columbia::SIT_LEAD).max(0.)
+        } else {
+            next_rest
+        };
+        let waiting = self.travelled
+            && self.settings.reposition
+            && self.since_travel <= self.settings.return_delay + self.sparse_extension() + dt;
+        let replant = self.desktop_overlay
+            && (self.recovery.collecting() || self.recovery.pivoting || waiting)
+            && self.rest <= onset
+            && self.rest + dt >= onset;
+        self.rest = if travel || activity || animating {
             0.
+        } else if replant {
+            self.rest
         } else {
             (self.rest + dt).min(3600.)
         };
@@ -1184,7 +1309,12 @@ impl Motion {
         // A fast drag may have no held sample beyond the threshold. Use
         // the two exact edges, never movement that happened after release.
         let replaced = std::mem::take(&mut self.replaced_peak);
-        let releasing = self.buttons == 1 && buttons & 1 == 0 && self.from_release.is_some();
+        // Native desktop input reports the span of a whole gesture. A
+        // second button may join or leave it without changing its origin.
+        let drag_mask = if self.desktop_overlay { 7 } else { 1 };
+        let held = buttons & drag_mask != 0;
+        let was_held = self.buttons & drag_mask != 0;
+        let releasing = was_held && !held && self.from_release.is_some();
         let final_span = if releasing {
             self.from_press
                 .map_or(0., |d| d.length().max(self.press_peak))
@@ -1204,7 +1334,7 @@ impl Motion {
             self.release = 0.;
         }
         self.clearance_left = (self.clearance_left - dt).max(0.);
-        if self.dragging && buttons & 1 == 0 {
+        if self.dragging && !held {
             self.drag_rebound = 1.;
             self.released_text = self.text_press;
             self.clearance_left = if self.released_text {
@@ -1233,19 +1363,19 @@ impl Motion {
         }
         // Ignore all travel before the button went down. A fast drag can
         // already be over the threshold before the very first paint.
-        if down & 1 != 0 {
-            self.text_press = self.on_caret;
+        if held && !was_held {
+            self.text_press = self.on_caret && buttons & 1 != 0;
             self.drag = self.from_press.unwrap_or(Vec2::ZERO);
             self.dragging = false;
-        } else if buttons & 1 == 0 {
+        } else if !held {
             self.text_press = false;
             self.dragging = false;
-        } else if !self.fresh_press && buttons == 1 {
+        } else if !self.fresh_press && (self.desktop_overlay || buttons == 1) {
             // A display handoff resets chase deltas, not the press origin.
             // Prefer its actual span, in the current monitor's logical pixels.
             self.drag = self.from_press.unwrap_or(self.drag + delta);
         }
-        if buttons == 1 {
+        if held && (self.desktop_overlay || buttons == 1) {
             self.dragging |= self.dragged(self.text_press, self.drag.length().max(self.press_peak));
         }
         let scrolling = wheel != 0 && cfg.accepts_scroll(wheel);
@@ -1325,8 +1455,17 @@ impl Motion {
         }
         // Only the pose waits for arrival. Input, combo history, captions
         // and drag activation consume the original button timestamps.
+        if down != 0
+            && self.recovery.pivoting
+            && !self.pending.is_empty()
+            && !self.recovery.collecting()
+        {
+            self.recovery.start(self.body.pose, true);
+        }
         if !self.ground.rush.active()
+            && !self.wait_for_reach
             && self.tap >= 0.48
+            && !self.recovery.collecting()
             && !self.roll.active
             && self.roll.tuck < 0.3
             && let Some(paw) = self.pending.pop_front()
@@ -1374,9 +1513,13 @@ impl Motion {
             }
         }
         if buttons == 0 && !self.roll.active && self.fall == 0. && self.purr == 0. {
-            let x = self.strokes[0].step(free_step.x, dt, cfg);
-            let y = self.strokes[1].step(free_step.y, dt, cfg);
-            let shake = x.max(y);
+            let shake = if self.desktop_overlay {
+                self.hand_shake.step(free_step, dt, cfg)
+            } else {
+                let x = self.strokes[0].step(free_step.x, dt, cfg);
+                let y = self.strokes[1].step(free_step.y, dt, cfg);
+                x.max(y)
+            };
             if shake != 0 {
                 self.spin_from = self.yaw;
                 self.turn = 0.;
@@ -1396,6 +1539,7 @@ impl Motion {
             }
         } else {
             self.strokes = Default::default();
+            self.hand_shake = Default::default();
         }
         let over_text = self.over_text();
         let fx = &mut self.effects;
@@ -1534,6 +1678,28 @@ impl Motion {
             * curve(0.4, 0.95, self.edge.x.abs())
     }
 
+    #[cfg(any(test, all(target_os = "macos", feature = "macos-app")))]
+    pub(crate) fn heading(&self) -> f32 {
+        self.yaw
+    }
+
+    #[cfg(any(test, all(target_os = "macos", feature = "macos-app")))]
+    pub(crate) fn pivoting_after_travel(&self) -> bool {
+        self.travelled && self.recovery.pivoting
+    }
+
+    // The spiral eyes fade in after the spin begins and fade out during
+    // recovery. Use the whole clip, including the last step back to standing.
+    #[cfg(any(test, all(target_os = "macos", feature = "macos-app")))]
+    pub(crate) fn fallen(&self) -> bool {
+        self.fall > 0.
+    }
+
+    #[cfg(any(test, all(target_os = "macos", feature = "macos-app")))]
+    pub(crate) fn rolling(&self) -> bool {
+        self.roll.active
+    }
+
     fn steer(&mut self, dt: f32) {
         // Integrate whole-body turns independently of the steering spring.
         // Keep the current yaw if the user interrupts a purr with a click.
@@ -1551,9 +1717,58 @@ impl Motion {
             );
             return;
         }
+        let seated = self.desktop_overlay
+            && self.resting_on_ground()
+            && self.buttons == 0
+            && self.tap >= 1.
+            && !self.roll.active
+            && self.purr <= 0.
+            && !self.loading;
+        if seated
+            || self.recovery.collecting()
+            || self.pouncing && self.since_travel > 0.04
+            || self.drag_rebound > 0.28 && self.push.weight() > 0. && self.since_travel > 0.
+        {
+            self.turn = 0.;
+            self.turn_side = 0.;
+            follow(&mut self.turn_lag, 0., 12., dt);
+            return;
+        }
         if self.purr > 0. {
             self.yaw =
                 wrap(self.spin_from + self.side * TAU * curve(0.35, 2.2, PURR_S - self.purr));
+            return;
+        }
+        // Start the pivot on the very first guided stride. Keep click,
+        // roll, shake and drag control in their respective state machines.
+        if let Some(heading) = self.destination
+            && !self.roll.active
+            && self.tap >= 1.
+            && self.buttons == 0
+            && !self.loading
+            && !self.pointer.resizing()
+        {
+            self.aim = heading;
+            if self.desktop_overlay && self.at_destination {
+                // The last packet may switch the target from the approach
+                // heading to the pointer. Finish the braking stride first.
+                if self.since_travel < 0.15 {
+                    self.turn = 0.;
+                    self.turn_side = 0.;
+                    follow(&mut self.turn_lag, 0., 12., dt);
+                    return;
+                }
+                self.turn_home(heading, dt);
+                return;
+            }
+            let step = desktop_turn(self.yaw, heading, self.settings.turn_rate, dt);
+            self.yaw = wrap(self.yaw + step);
+            self.turn = step / dt;
+            self.turn_side = 0.;
+            if heading.sin().abs() > 0.15 {
+                self.side = heading.sin().signum();
+            }
+            follow(&mut self.turn_lag, self.turn.clamp(-9., 9.), 12., dt);
             return;
         }
         let mut goal = self.aim;
@@ -1566,10 +1781,19 @@ impl Motion {
             goal = self.aim;
             rate = 24.;
         } else if self.roll.active {
-            // A three-quarter view makes forward and reverse rolls legible.
-            // Lock the chosen side until landing, including wheel reversals.
-            goal = self.side * 1.06;
-            rate = 14.;
+            // Stationary wheel gestures show a three-quarter view. During
+            // travel the ball controls rotation, and yaw sets the exit pose.
+            if self.ball.orientation.is_some() {
+                goal = if self.roll.landing.is_some() {
+                    self.aim
+                } else {
+                    self.yaw
+                };
+                rate = 9.;
+            } else {
+                goal = self.side * 1.06;
+                rate = 14.;
+            }
         } else if self.tap < 1. {
             // A moving press must finish turning towards the target before
             // contact. A stationary press keeps the already settled view.
@@ -1579,33 +1803,44 @@ impl Motion {
             // Let a new stroke interrupt the idle turn, without ending
             // the rest clock on a tiny adjustment.
             goal = self.yaw;
-        } else if self.returning_to_stance() || self.dragging && self.speed < 20. {
-            // Stand to the side even at the end of a vertical stroke.
+        } else if self.returning_to_stance()
+            || self.dragging && self.speed < 20. && !self.recovery.gentle
+        {
+            // Blend into the resting direction after the last stroke.
             // The rotation spring below already provides the deceleration.
             let settle = curve(
                 0.,
                 0.095,
                 self.since_travel - self.settings.return_delay - self.sparse_extension(),
             );
-            let face = if !self.travelled {
-                0.
-            } else if self.aim.sin() > 0.01 {
-                0.65
-            } else {
-                -0.65
-            };
-            goal = self.aim + wrap(face - self.aim) * settle;
-            if self.dragging {
-                goal = self.yaw;
-            }
-            if self.text && !self.dragging {
-                goal = self.side * 0.82;
-            }
+            let keep_bearing = self.directional_sit && self.settings.sit && !self.dragging;
             let mut resting = self.rest_approach();
             rate = 5.5;
-            let center = -std::f32::consts::FRAC_PI_4;
-            let finish =
-                if self.returning_to_sleep() && !self.dragging && !self.text && self.settings.sit {
+            if keep_bearing {
+                // Retain the direction of the last stroke through rest. Relax
+                // the shoulders slightly, without ever switching flanks.
+                goal = self.aim - 0.475 * self.aim.sin() * settle;
+            } else {
+                let face = if !self.travelled {
+                    0.
+                } else if self.aim.sin() > 0.01 {
+                    0.65
+                } else {
+                    -0.65
+                };
+                goal = self.aim + wrap(face - self.aim) * settle;
+                if self.dragging {
+                    goal = self.yaw;
+                }
+                if self.text && !self.dragging {
+                    goal = self.side * 0.82;
+                }
+                let center = -std::f32::consts::FRAC_PI_4;
+                let finish = if self.returning_to_sleep()
+                    && !self.dragging
+                    && !self.text
+                    && self.settings.sit
+                {
                     // In a brief wake the long forward landing holds its
                     // bearing, then turns in a single step before sitting.
                     // Compress the approach, keeping the nap clock intact.
@@ -1620,14 +1855,20 @@ impl Motion {
                 } else {
                     center
                 };
-            goal += wrap(finish - goal) * resting;
+                goal += wrap(finish - goal) * resting;
+            }
             if self.loading {
                 goal = self.side * 0.33;
             }
             if self.voice > 0. {
                 goal = self.side * 0.21;
             }
-            if self.stretching() && !self.loading && self.voice <= 0. && self.rest_visible() {
+            if !keep_bearing
+                && self.stretching()
+                && !self.loading
+                && self.voice <= 0.
+                && self.rest_visible()
+            {
                 goal = if resting > 0.9 {
                     -1.08
                 } else {
@@ -1687,11 +1928,44 @@ impl Motion {
             goal += arc * bias * (1. - self.wall_landing());
             rate = rate.max(10. * bias);
         }
+        if self.desktop_overlay
+            && self.returning_to_stance()
+            && self.buttons == 0
+            && self.tap >= 1.
+            && !self.roll.active
+            && !self.loading
+            && self.voice <= 0.
+            && !self.needs_clearance()
+            && !self.pointer.resizing()
+            && self.pointer.reach < 0.01
+            && self.drag_landing().is_none()
+        {
+            // The standing neutral is front-facing. Sit and sleep retain
+            // their own bearings, including Columbia's directional seat.
+            if !self.text && !self.returning_to_sleep() {
+                let preseat = self.settings.sit && self.rest_approach() > 0.;
+                goal = if !preseat {
+                    0.
+                } else if self.directional_sit {
+                    1.08 * self.aim.sin()
+                } else {
+                    -PI * 0.25
+                };
+            }
+            self.turn_home(goal, dt);
+            return;
+        }
         if !self.roll.active {
             rate *= self.settings.turn_rate;
         }
         let mut err = wrap(goal - self.yaw);
-        if err.abs() > 2.67 && self.turn_side == 0. {
+        if self.desktop_overlay {
+            self.turn_side = 0.;
+            // Shed angular momentum pointing away from the new goal.
+            if self.turn * err < 0. {
+                self.turn = 0.;
+            }
+        } else if err.abs() > 2.67 && self.turn_side == 0. {
             self.turn_side = if self.yaw.sin().abs() > 0.26 {
                 -self.yaw.sin().signum()
             } else {
@@ -1704,7 +1978,18 @@ impl Motion {
         if self.turn_side != 0. && err.abs() > 2.15 && err.signum() != self.turn_side {
             err += self.turn_side * TAU;
         }
-        follow(&mut self.turn, rate * err.clamp(-1., 1.), 36., dt);
+        let mut velocity = rate * err.clamp(-1., 1.);
+        if self.recovery.gentle && !self.ground.backing {
+            let limit = gentle_rate(self.travel_speed(), self.settings.turn_rate);
+            velocity = velocity.clamp(-limit, limit);
+            self.turn = self.turn.clamp(-limit, limit);
+        }
+        follow(
+            &mut self.turn,
+            velocity,
+            if self.recovery.gentle { 20. } else { 36. },
+            dt,
+        );
         let change = self.turn * dt;
         if change * err >= 0. && change.abs() >= err.abs() {
             self.yaw = wrap(goal);
@@ -1736,13 +2021,23 @@ impl Motion {
         }
         // A planted paw travels 24.8 units during 62% of a walk cycle.
         // Lengthen the step before capping cadence on foreshortened paths.
-        const WALK_HZ: f32 = 5.65;
+        let walk_hz = if self.desktop_overlay { 3.5 } else { 5.65 };
         const WALK_CYCLES_PER_UNIT: f32 = 0.62 / 24.8;
         let feet_speed = self.velocity.x.hypot(self.velocity.y / GROUND_Y) / self.pixels_per_unit;
-        // A vertical walk just below the default run threshold needs 2.19.
-        let walk_span = (0.56 + curve(10., 190., gait_speed) * 0.82)
-            .max((feet_speed * WALK_CYCLES_PER_UNIT / WALK_HZ).min(2.2));
-        let run_span = 0.65 + curve(145., 600., gait_speed) * 0.47;
+        // Lengthen the stride before increasing the cadence. Even a
+        // moderate vertical movement is long on the projected ground.
+        let walk_span = if self.desktop_overlay {
+            (feet_speed / 96.).clamp(1., 1.45)
+        } else {
+            0.56 + curve(10., 190., gait_speed) * 0.82
+        }
+        .max((feet_speed * WALK_CYCLES_PER_UNIT / walk_hz).min(2.2));
+        let mut run_span = 0.65 + curve(145., 600., gait_speed) * 0.47;
+        if self.desktop_overlay {
+            // Preserve the contact distance on foreshortened runs. Use the
+            // last part of the frequency range only at a full sprint.
+            run_span = run_span.max((feet_speed * 0.27 / (40. * 4.3)).min(1.12));
+        }
         let old = self.running;
         if self.settings.run && !self.ground.backing && gait_speed > run_speed {
             self.run_hold += dt;
@@ -1763,6 +2058,12 @@ impl Motion {
             0.8 * curve(0.1 * walk_speed, 0.85 * walk_speed, gait_speed)
         };
         follow(&mut self.walk_weight, weight, 26., dt);
+        if self.recovery.collecting() || self.recovery.pivoting {
+            self.shuffle(dt, 0., p);
+            self.recovery
+                .pivot_feet(p, self.forepaw_radius, self.yaw, self.directional_sit);
+            return 0.;
+        }
         let moving = self.walk_weight * curve(0.165, 0.045, self.since_travel);
         let shuffle = self.shuffle_amount(moving);
         let resume = self.ground.shuffle_weight >= 0.70 && shuffle < 0.70 && moving > 0.8;
@@ -1817,7 +2118,7 @@ impl Motion {
                 .velocity
                 .normalize_or_zero()
                 .dot(vec2(self.yaw.sin(), self.yaw.cos()));
-            let walk_step = (distance * WALK_CYCLES_PER_UNIT / walk_span).min(WALK_HZ * dt);
+            let walk_step = (distance * WALK_CYCLES_PER_UNIT / walk_span).min(walk_hz * dt);
             let run_step = (distance * 0.27 / (40. * run_span)).min(5.2 * dt);
             self.stride = (self.stride + walk_step * aligned).rem_euclid(1.);
             self.gallop_phase = (self.gallop_phase + run_step * aligned).rem_euclid(1.);
@@ -1837,10 +2138,12 @@ impl Motion {
         let cross = (drift.dot(vec2(c, -s)) * 0.017).clamp(-4., 4.);
         let turn = (self.turn / 12.).clamp(-1., 1.) * weight;
         let trailing = self.turn_lag * weight;
-        p.pelvis.z += along * 0.38;
+        if !self.recovery.collecting() && !self.recovery.pivoting {
+            p.pelvis.z += along * 0.38;
+            p.pelvis.x += cross * 0.30;
+        }
         p.chest.z += along * 0.74;
         p.head.z += along * 1.12;
-        p.pelvis.x += cross * 0.30;
         p.chest.x += cross * 0.55;
         p.head.x += cross;
         p.head.y -= along.abs() * 0.22;
@@ -1854,6 +2157,9 @@ impl Motion {
         p.tail_curl_up += (along * 0.039).clamp(-0.25, 0.25);
         for ear in &mut p.ear_pitch {
             *ear += (-along).max(0.) * 0.034;
+        }
+        if self.recovery.collecting() || self.recovery.pivoting {
+            return;
         }
         // A moderate U-turn only lifts the body around the crosswise
         // part of the arc. Allow another footfall before the turn ends.
@@ -2005,6 +2311,7 @@ impl Motion {
         }
         let moving = self.gait(dt, &mut p);
         self.inertia(&mut p, curve(0.4, -0.3, since_sit));
+        self.recovery.plant(&mut p);
         let footholds = p.paws;
         if self.settings.idle_fx {
             self.relax(&mut p);
@@ -2044,7 +2351,8 @@ impl Motion {
                 let jump = envelope(u, 0.11, 0.245, 0.275, 0.407);
                 lift(&mut strike, jump * 8.4);
                 for i in 0..2 {
-                    strike.paws[i].x += jump * if i == 0 { 5. } else { -5. };
+                    // Fan out past the cheeks before planting together.
+                    strike.paws[i].x += jump * if i == 0 { 21. } else { -21. };
                 }
             }
             if fx.hold > 0. {
@@ -2075,20 +2383,10 @@ impl Motion {
                 }
             }
         }
-        // cat-cursor Cat::pose: both forepaws meet at the moving target.
-        // Blend back to the running stride at speed and keep the hind gait.
         if self.drag_mix > 0.001 && self.tap >= 1. {
-            let (target, speed) = self.drag_target();
-            let fast = curve(150., 380., speed);
-            let strength = self.drag_mix * self.settings.drag_reach;
-            let pin = strength * (1. - fast * 0.78);
-            let lean = strength * (1. - 0.55 * fast);
-            p.chest.y -= 5.5 * lean;
-            p.head.y -= 7. * lean;
-            p.head_pitch += 10_f32.to_radians() * strength;
-            for (paw, sx) in p.paws[..2].iter_mut().zip([5., -5.]) {
-                *paw = paw.lerp(vec3(target.x + sx, 0., target.y), pin);
-            }
+            let target = self.drag_target();
+            let strength = self.drag_mix.max(self.push.weight() * 0.88) * self.settings.drag_reach;
+            self.push.pose(&mut p, target, strength);
         }
         if self.drag_rebound > 0. && self.tap >= 1. {
             let spring = (self.drag_rebound * PI).sin() * self.settings.drag_rebound;
@@ -2979,13 +3277,18 @@ mod tests {
                     }
                 }
                 assert!(high > 5. && hi - lo > 14.);
-                // At full speed the forepaws can walk again.
+                // Running keeps both front paws planted. Only the hind
+                // legs continue to cycle, with a longer rear extension.
                 let mut front = 0_f32;
+                let mut rear = 0_f32;
+                let mut far = 0_f32;
                 for _ in 0..hz {
                     let (p, _, _) = m.advance(dt, 400. * dt, 0., 1, 0);
                     front = front.max(p.paws[0].y).max(p.paws[1].y);
+                    rear = rear.max(p.paws[2].y).max(p.paws[3].y);
+                    far = far.min(p.paws[2].z).min(p.paws[3].z);
                 }
-                assert!(front > 5.);
+                assert!(front < 1. && rear > 5. && far < -28.);
             }
         }
     }

@@ -88,6 +88,7 @@ pub(super) struct Ground {
     pub(super) rush: Rush,
     chase: Chase,
     gap: Vec2,
+    pivoted: bool,
     leap: f32,
     wall_jump: f32,
     pub(super) parallel: f32,
@@ -116,7 +117,7 @@ pub(super) struct Ground {
     trim: Vec2,
     corner: Option<Vec2>,
     guide: Option<(Vec2, Vec2)>,
-    guide_age: f32,
+    pub(super) guide_age: f32,
     pub(super) bearing: f32,
     pub(super) backing: bool,
     committed: bool,
@@ -128,6 +129,7 @@ impl Default for Ground {
         Self {
             chase: Chase::default(),
             gap: vec2(0., REACH),
+            pivoted: false,
             leap: 0.,
             rush: Rush::default(),
             wall_jump: 0.,
@@ -169,6 +171,7 @@ impl Default for Ground {
 impl Motion {
     pub fn reset_chase(&mut self) {
         self.ground.support = Default::default();
+        self.ground.pivoted = false;
         self.ground.spring_paws = None;
         self.ground.chase = Chase::default();
         self.roll.wake_age = None;
@@ -227,18 +230,13 @@ impl Motion {
     }
     // Convert the true hotspot relative to the chased torso into local
     // desk coordinates. Clamp reach before adding the paw separation.
-    pub(super) fn drag_target(&self) -> (Vec2, f32) {
+    pub(super) fn drag_target(&self) -> Vec2 {
         let (x, y) = self.chased(0, 0);
         let offset = vec2(x as f32, y as f32 / GROUND_Y) / (self.pixels_per_unit * self.density);
         let gap = self.project_drag(self.ground.gap) - offset;
-        let v = self.ground.velocity;
-        let speed = vec2(v.x, v.y * GROUND_Y).length();
-        (
-            vec2(
-                left(self.yaw).dot(gap).clamp(-20., 20.),
-                forward(self.yaw).dot(gap).clamp(24., 44.),
-            ),
-            speed,
+        vec2(
+            left(self.yaw).dot(gap).clamp(-20., 20.),
+            forward(self.yaw).dot(gap).clamp(24., 44.),
         )
     }
     pub(super) fn contact_aim(&self) -> f32 {
@@ -360,6 +358,7 @@ impl Motion {
             self.since_travel > 0.4 + g.sparse + sparse_turn_window(g.sparse)
         };
         let disabled = !self.settings.backstep
+            || self.destination.is_some()
             || self.roll.active
             || self.fall > 0.
             || self.purr > 0.
@@ -872,12 +871,42 @@ impl Motion {
         // The center cannot orbit the hotspot instantly. Use a bounded
         // foot shuffle for a change of flank. A click can close the last
         // part of the gap within the paw's windup.
-        if stay {
+        // Rotate about the midpoint of the two front pads. Account for
+        // the character's painted bearing and scale. Keep the resulting
+        // offset through the last step so the spring cannot undo the pivot.
+        if strike
+            || contact
+            || self.since_travel == 0.
+            || self.dragging
+            || self.roll.active
+            || self.fall > 0.
+            || self.loading
+            || self.purr > 0.
+        {
+            g.pivoted = false;
+        }
+        let pivot = |angle| {
+            forward(recovery::bearing(angle, self.directional_sit))
+                * (self.forepaw_radius * self.cursor_zoom)
+        };
+        if self.recovery.pivoting && !contact && !stay {
+            g.gap = old + travel + pivot(self.yaw) - pivot(self.yaw - self.recovery.yaw_step);
+            g.pivoted = true;
+        } else if g.pivoted && !stay {
+            g.gap = old + travel;
+        } else if stay {
             // Reorienting in a stretch, spin or roll should not orbit a
             // pinned nose. Small hand tremors move only the marker.
             g.gap = if self.roll.wake_age.is_some() {
                 vec2(0., -REACH)
-            } else if self.roll.active || self.fall > 0. || self.purr > 0. {
+            } else if self.roll.active {
+                // Move the ball behind its direction of travel. At a corner
+                // spend only part of this step on changing the offset, so
+                // the rotation and the visible displacement stay in sync.
+                let target = travel.normalize_or_zero() * REACH;
+                let turn = (target - old) * (1. - (-20. * dt).exp());
+                old + limit(turn, travel.length() * 0.66)
+            } else if self.fall > 0. || self.purr > 0. {
                 old
             } else {
                 limit(old + travel, REACH + 30.)
@@ -905,6 +934,18 @@ impl Motion {
                     self.tap.max(self.press_time / SINGLE_S)
                 };
                 desired.x += g.leap * curve(0.95, 0.68, phase);
+            }
+            // When walking to an offset, the destination includes the
+            // normal paw reach. Rotating must not move the body around it.
+            if !strike && !contact && !self.dragging {
+                desired *= 1. - self.center_weight;
+                if let Some(goal) = self.destination
+                    && self.at_destination
+                {
+                    // Place the front pivot during the approach, so swinging
+                    // the hips ends at the user's selected ground position.
+                    desired += (pivot(self.yaw) - pivot(goal)) * self.center_weight;
+                }
             }
             let residual = desired - old;
             let rate = if strike {
@@ -987,8 +1028,11 @@ impl Motion {
             && !self.dragging
             && !self.loading
             && !planted;
-        if !self.settings.walk || !quiet {
+        if !self.settings.walk || !quiet || self.recovery.collecting() {
             return 0.;
+        }
+        if self.recovery.gentle {
+            return 1.;
         }
         let g = &self.ground;
         let pivot = curve(0.35, 3.8, self.turn.abs()) * curve(330., 125., self.speed);
@@ -1032,7 +1076,9 @@ impl Motion {
         } else {
             0.
         };
-        self.extend_gallop(dt, p);
+        if !self.recovery.collecting() && !self.recovery.pivoting {
+            self.extend_gallop(dt, p);
+        }
     }
 
     // A contact constraint belongs after the springs: the spring is still
@@ -1053,6 +1099,7 @@ impl Motion {
             && self.purr == 0.
             && self.fall == 0.
             && !self.dragging
+            && !self.recovery.collecting()
             && self.tap >= 1.;
         let g = &mut self.ground;
         if let Some(spring) = g.spring_paws.take() {
@@ -1060,6 +1107,29 @@ impl Motion {
         }
         let previous = self.body.pose.paws;
         self.body.toward(p, haste, dt);
+        let landing =
+            self.recovery.collecting() && self.drag_rebound == 0. && self.drag_mix < 0.001;
+        let held =
+            self.dragging && self.push.braced() && self.tap >= 1. && self.settings.drag_reach > 0.;
+        if landing || held || self.recovery.pivoting {
+            // The recovery starts at the displayed, already corrected
+            // paw positions. Do not add a leftover walking offset twice.
+            g.support = Default::default();
+            g.landing_time = 0.;
+            // A grip only plants the rear pair here. Keep edge reaches
+            // and other independent paw gestures on their own springs.
+            self.body.plant(
+                p,
+                std::array::from_fn(|i| {
+                    if held {
+                        i >= 2
+                    } else {
+                        p.paws[i] == footholds[i]
+                    }
+                }),
+            );
+            return;
+        }
         // The shuffle planner has already eased the swing. Do not apply
         // this extra pull to paws that a click or another pose has taken.
         if g.shuffle_weight > 0. {
@@ -1356,7 +1426,9 @@ impl Motion {
         // The outside paw travels farther than the center during a turn.
         // Lead the next transfer before it reaches the leg's limit.
         let speed = g.velocity.length().max(g.step.length() / dt) + self.turn.abs() * 18.;
-        let period = if underway {
+        let period = if self.recovery.gentle {
+            (22. / speed.max(1.)).clamp(0.19, 0.274)
+        } else if underway {
             (13. / speed).clamp(0.046, 0.106)
         } else {
             0.128
@@ -1404,12 +1476,24 @@ impl Motion {
                 }
             }
         }
-        let height = if self.since_travel > 0.20 { 2.3 } else { 5.6 };
+        let stepping = self.recovery.gentle && !g.backing;
+        let height = if stepping {
+            7.4
+        } else if self.since_travel > 0.20 {
+            2.3
+        } else {
+            5.6
+        };
         let targets = std::array::from_fn::<_, 4, _>(|i| {
             let foot = g.feet[i];
             let at = ideal[i] + limit(foot.at - ideal[i], 15.);
             let lift = height * (PI * foot.flight).sin();
-            vec3(at.dot(l), lift, at.dot(f))
+            let cross = if stepping {
+                self.turn.signum() * lift * if i < 2 { 0.68 } else { -0.54 }
+            } else {
+                0.
+            };
+            vec3(at.dot(l) + cross, lift, at.dot(f))
         });
         // Between a shuffle and a regular stride, keep the closest low
         // foot as support. Reposition the remaining paws on a small arc.

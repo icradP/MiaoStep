@@ -1,5 +1,11 @@
 use std::{env, path::PathBuf, process::Command};
 fn main() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
+        && env::var_os("CARGO_FEATURE_MACOS_APP").is_some()
+    {
+        appkit();
+        return;
+    }
     println!("cargo:rerun-if-changed=cat.ico");
     println!("cargo:rerun-if-changed=cat.rc");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
@@ -31,4 +37,56 @@ fn main() {
     } else {
         println!("cargo:warning=Could not compile the optional app icon.");
     }
+}
+
+// Keep the same Rust entry point for CLI exports and for the .app. Swift
+// provides the AppKit event loop, and calls the renderer on the main thread.
+fn appkit() {
+    println!("cargo:rerun-if-changed=macos");
+    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let object = out.join("MiaoStep.o");
+    let swiftc = Command::new("xcrun")
+        .args(["--find", "swiftc"])
+        .output()
+        .expect("xcrun");
+    let path = PathBuf::from(String::from_utf8(swiftc.stdout).unwrap().trim());
+    let arch = match env::var("CARGO_CFG_TARGET_ARCH").unwrap().as_str() {
+        "aarch64" => "arm64",
+        "x86_64" => "x86_64",
+        _ => panic!("Unsupported macOS architecture"),
+    };
+    let target = format!("{arch}-apple-macosx14.0");
+    let status = Command::new("xcrun")
+        .args(["--sdk", "macosx", "swiftc"])
+        .args([
+            "-O",
+            "-parse-as-library",
+            "-whole-module-optimization",
+            "-emit-object",
+            "-target",
+            &target,
+            "-import-objc-header",
+            "macos/bridge.h",
+            "macos/App.swift",
+            "macos/Input.swift",
+            "macos/Settings.swift",
+            "macos/Tuning.swift",
+            "-module-cache-path",
+        ])
+        .arg(out.join("swift-modules"))
+        .arg("-o")
+        .arg(&object)
+        .status()
+        .expect("swiftc");
+    assert!(status.success(), "AppKit build failed");
+    let lib = path
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("lib/swift/macosx");
+    println!("cargo:rustc-link-search=native={}", lib.display());
+    println!("cargo:rustc-link-arg={}", object.display());
+    println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
 }

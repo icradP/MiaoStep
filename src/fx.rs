@@ -564,6 +564,87 @@ impl Canvas<'_> {
         }
     }
 }
+/// Emit one burst around the footprint of the planted paw(s). A raised
+/// pat can end far short of the cursor, even outside its canvas.
+pub(crate) fn paw_contact(
+    pixels: &mut [u32],
+    n: usize,
+    hit: crate::model::Strike,
+    pads: [(f32, f32); 2],
+    (strength, heading): (f32, f32),
+) {
+    // A queued click can be winding up before the last pulse expires.
+    if hit.reach < 0.86 || strength <= 0. || n < 16 || pixels.len() / n < n {
+        return;
+    }
+    let scale = n as f32 / 190.;
+    let [a, b] = pads.map(|(x, y)| p(x, y) / scale);
+    let both = hit.mask == 3;
+    let center = match hit.mask {
+        1 => a,
+        2 => b,
+        _ => (a + b) * 0.5,
+    };
+    let above = hit.raised.is_some();
+    let aim = hit.target / scale - center;
+    let mut angle = if let Some(side) = hit.raised {
+        // On a side view the pointer may be above the forehead. Tilt
+        // those strokes away from the eyes, toward the outer wrist.
+        let direction = aim.normalize_or_zero();
+        let lateral = (direction.x * side).max(0.62) * side;
+        lateral.atan2(direction.y.min(-0.22))
+    } else {
+        heading
+    };
+    let (l, t, r, bottom) = hit.clip;
+    let low = p(l.max(0.), t.max(0.)) / scale;
+    let high = p(r.min(n as f32), bottom.min(n as f32)) / scale;
+    let inset = |x: f32, lo: f32, hi: f32| fade(1. - (x - lo) / 16.) - fade(1. - (hi - x) / 16.);
+    let dx = inset(center.x, low.x, high.x);
+    let dy = inset(center.y, low.y, high.y);
+    let turn = dx.atan2(dy) - angle;
+    angle += dx.abs().max(dy.abs()) * turn.sin().atan2(turn.cos());
+    let phase = 1. - strength;
+    let alpha = fade(strength / 0.66);
+    let near = 7.5 + 8.5 * phase;
+    let far = 14. + 3. * phase;
+    let width = 1.75_f32.max(1.2 / scale);
+    let halo = width + 2.05;
+    let margin = halo * 0.5 + 0.6 / scale;
+    let mut brush = Canvas {
+        buf: pixels,
+        n,
+        scale,
+        t: 0.,
+        below: false,
+    };
+    let count = if both { 6 } else { 5 };
+    let spread = if above { 0.75 } else { 1.34 } - 0.55 * dx.abs().min(dy.abs());
+    for i in 0..count {
+        let step = i as f32 * 2. / (count - 1) as f32 - 1.;
+        let (s, c) = (angle + step * spread).sin_cos();
+        let ray = p(s, c * if above { 1. } else { 0.61 + 0.25 * dy.abs() });
+        let start = if !both {
+            center
+        } else if ray.dot(a - b) > 0. {
+            a
+        } else {
+            b
+        };
+        let line = [start + ray * near, start + ray * far];
+        if line.iter().any(|v| {
+            v.x < low.x + margin
+                || v.x > high.x - margin
+                || v.y < low.y + margin
+                || v.y > high.y - margin
+        }) {
+            continue;
+        }
+        brush.stroke(&line, halo, 0xfbfaf7, alpha);
+        brush.stroke(&line, width, 0x353536, alpha);
+    }
+}
+
 /// Five short strokes in the ground plane, centred at the *actual* pointer.
 /// The compositor draws the cursor glyph last. Do not feed these pixels
 /// into the spring that positions the cat near a monitor edge.
