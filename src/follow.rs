@@ -40,6 +40,10 @@ impl Chase {
         change
     }
 
+    pub(crate) fn logical_offset(&self) -> crate::pose::Vec2 {
+        crate::pose::vec2(self.position[0] as f32, self.position[1] as f32)
+    }
+
     pub fn offset(&self, x: i32, y: i32) -> (i32, i32) {
         self.scaled_offset(x, y, 1.)
     }

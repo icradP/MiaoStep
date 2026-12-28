@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Editable character documents. All distances are measured in rig units.
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Ink(pub u32);
+impl Serialize for Ink {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&format!("#{:06x}", self.0 & 0xffffff))
+    }
+}
 impl<'de> Deserialize<'de> for Ink {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
@@ -14,7 +19,7 @@ impl<'de> Deserialize<'de> for Ink {
             .ok_or_else(|| serde::de::Error::custom("expected #RRGGBB"))
     }
 }
-#[derive(Deserialize, Debug, Clone, Copy, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum Bone {
     Head,
@@ -28,23 +33,26 @@ pub enum Bone {
     EarL,
     EarR,
 }
-#[derive(Deserialize, Debug, Clone, Copy, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Ears {
     Pointed,
     Round,
     Folded,
 }
-#[derive(Deserialize, Debug, Clone)]
+fn zero_rot(r: &[f32; 3]) -> bool {
+    r.iter().all(|v| v.abs() < 1e-6)
+}
+#[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Layer {
     pub bone: Bone,
     pub at: [f32; 3],
     pub r: [f32; 3],
     pub color: Ink,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "zero_rot")]
     pub rotate: [f32; 3],
 }
-#[derive(Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Style {
     #[default]
@@ -53,7 +61,7 @@ pub enum Style {
     Columbia,
     Sesame,
 }
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 #[serde(default)]
 pub struct Cat {
     /// Only a file we loaded may be reread on profile application. Never
@@ -78,13 +86,35 @@ pub struct Cat {
     pub eyes: [f32; 4],
     pub tail: [f32; 3],
     pub ear_shape: Ears,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub socks: Option<Ink>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub inner: Option<Ink>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tip: Option<Ink>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pupil: Option<Ink>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub shine: Option<Ink>,
     pub marks: Vec<Layer>,
     pub parts: Vec<Layer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paint_layers: Vec<crate::paint::PaintLayer>,
+    #[serde(skip)]
+    pub(crate) paint_cache: crate::paint::PaintCache,
+}
+impl Cat {
+    #[inline]
+    pub fn painted(&self) -> Option<&crate::paint::ResolvedPaint> {
+        if self.paint_layers.is_empty() {
+            return None;
+        }
+        let resolved = self.paint_cache.get(&self.paint_layers);
+        (!resolved.is_empty()).then_some(resolved)
+    }
+    pub fn invalidate_paint(&mut self) {
+        self.paint_cache.invalidate();
+    }
 }
 impl Default for Cat {
     fn default() -> Self {
@@ -114,6 +144,8 @@ impl Default for Cat {
             shine: None,
             marks: vec![],
             parts: vec![],
+            paint_layers: vec![],
+            paint_cache: Default::default(),
         }
     }
 }
@@ -133,6 +165,9 @@ pub fn parse(data: &str) -> Result<Cat, String> {
     c.cursor_scale = c.cursor_scale.clamp(0.75, 1.);
     if c.marks.len() > 128 || c.parts.len() > 96 {
         return Err("花纹最多 128 个，配件最多 96 个".into());
+    }
+    if c.paint_layers.len() > 16 {
+        return Err("手绘涂装最多 16 个图层".into());
     }
     for layer in c.marks.iter().chain(c.parts.iter()) {
         if layer.at.iter().any(|a| a.abs() > 120.)
@@ -168,23 +203,82 @@ pub fn parse(data: &str) -> Result<Cat, String> {
 }
 pub fn read(file: &Path) -> Result<Cat, String> {
     let meta = file.symlink_metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.len() > 1024 * 1024 {
-        return Err("仅支持 1 MB 以内的 JSON 文件".into());
+    if !meta.is_file() || meta.len() > 4 * 1024 * 1024 {
+        return Err("仅支持 4 MB 以内的 JSON 文件".into());
     }
     let mut cat = parse(&std::fs::read_to_string(file).map_err(|e| e.to_string())?)?;
     cat.source = Some(file.to_owned());
     Ok(cat)
 }
+pub fn bundled_dir() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        let bundle = parent.join("../Resources/cats");
+        if bundle.is_dir() {
+            return Some(bundle);
+        }
+        let beside = parent.join("cats");
+        if beside.is_dir() {
+            return Some(beside);
+        }
+    }
+    let local = PathBuf::from("cats");
+    local.is_dir().then_some(local)
+}
 pub fn dir() -> PathBuf {
-    let d = std::env::current_exe()
-        .unwrap_or_default()
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join("cats");
-    if !d.exists() && cfg!(debug_assertions) {
+    if cfg!(test) {
+        let d = std::env::current_exe()
+            .unwrap_or_default()
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join("cats");
+        if !d.exists() {
+            return PathBuf::from("cats");
+        }
+        return d;
+    }
+    let user = crate::settings::data_dir().join("cats");
+    if let Some(bundled) = bundled_dir() {
+        if bundled == user {
+            return user;
+        }
+        if !user.is_dir() {
+            let _ = std::fs::create_dir_all(&user);
+        }
+        if user.is_dir() {
+            let has_json = std::fs::read_dir(&user)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| {
+                    e.path()
+                        .extension()
+                        .is_some_and(|x| x.eq_ignore_ascii_case("json"))
+                });
+            if !has_json {
+                for entry in std::fs::read_dir(&bundled).into_iter().flatten().flatten() {
+                    let src = entry.path();
+                    if src
+                        .extension()
+                        .is_some_and(|x| x.eq_ignore_ascii_case("json"))
+                        && let Some(name) = src.file_name()
+                    {
+                        let dst = user.join(name);
+                        if !dst.exists() {
+                            let _ = std::fs::copy(&src, &dst);
+                        }
+                    }
+                }
+            }
+            return user;
+        }
+        return bundled;
+    }
+    if !user.exists() && cfg!(debug_assertions) {
         return PathBuf::from("cats");
     }
-    d
+    user
 }
 pub fn load(dir: &Path) -> (Vec<Cat>, Vec<String>) {
     let mut list = vec![];

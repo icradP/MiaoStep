@@ -15,7 +15,7 @@ pub(super) fn bearing(yaw: f32, columbia: bool) -> f32 {
 
 #[derive(Default)]
 pub(super) struct Recovery {
-    busy: bool,
+    pub(super) busy: bool,
     phase: Option<f32>,
     landing: Pose,
     lead: usize,
@@ -124,7 +124,7 @@ impl Recovery {
         }
     }
 
-    pub(super) fn plant(&self, p: &mut Pose) {
+    pub(super) fn plant(&self, p: &mut Pose, bounce: bool) {
         let Some(age) = self.phase else {
             return;
         };
@@ -155,6 +155,9 @@ impl Recovery {
             p.paws[i] = at;
             p.paw_curl[i] = from.paw_curl[i] * (1. - land) + 0.18 * lift;
         }
+        if !bounce {
+            return;
+        }
         // The elastic wave is local to the spine. The head has a slower
         // joint spring and follows through while the chest is rising.
         let pulse = |delay: f32| {
@@ -182,6 +185,7 @@ impl Motion {
         // Do not play a separate landing between consecutive packets.
         let speed = self.travel_speed();
         let moving = self.since_travel < 0.037
+            || (self.ground.backing && self.ground.guide_age < 0.145)
             // Decaying speed crosses the slow-walk threshold on every fast
             // stop. Only a new stroke can interrupt an ongoing landing.
             || (!self.recovery.collecting() && speed < 135. && self.since_travel < 0.48 && self.ground.guide_age < 0.145);
@@ -213,7 +217,9 @@ impl Motion {
         if busy || moving {
             r.busy = true;
             r.phase = None;
-            r.arc = 0.;
+            if !self.pouncing || !self.at_destination {
+                r.arc = 0.;
+            }
             if self.since_travel == 0. {
                 r.force = 0.10 + 1.10 * curve(55., 500., speed);
             } else if busy {
@@ -238,13 +244,46 @@ impl Motion {
         }
     }
 
+    // The flight has one immutable bearing. Only the landing may
+    // turn around the planted front paws, independently of idle return.
+    pub(super) fn steer_pounce(&mut self, goal: f32, dt: f32) {
+        let error = wrap(goal - self.yaw);
+        let r = &mut self.recovery;
+        self.aim = goal;
+        self.turn_side = 0.;
+        if self.at_destination && error.abs() > 0.0001 {
+            let rate = 7.5 * self.settings.turn_rate;
+            let speed = rate.min((45. * rate * error.abs()).sqrt());
+            let change = error.signum() * (speed * dt).min(error.abs());
+            if r.yaw_step * change < 0. {
+                r.arc = 0.;
+            }
+            r.span = r.arc + error.abs();
+            r.arc += change.abs();
+            r.yaw_step = change;
+            r.pivoting = true;
+            self.yaw = wrap(self.yaw + change);
+            self.turn = change / dt;
+        } else {
+            self.yaw = goal;
+            self.turn = 0.;
+        }
+        if self.yaw.sin().abs() > 0.15 {
+            self.side = self.yaw.sin().signum();
+        }
+        follow(&mut self.turn_lag, self.turn, 12., dt);
+    }
+
     // A speed limit and a braking distance give every turn the same
     // angular cruise speed. Short arcs never inherit a full turn's time.
     pub(super) fn turn_home(&mut self, goal: f32, dt: f32) {
         let error = wrap(goal - self.yaw);
-        let limit = self.settings.home_speed.to_radians();
-        let accel = limit / 0.145;
-        let stop = (2. * accel * error.abs()).sqrt();
+        let (limit, ramp) = self.home_turn_profile();
+        let accel = limit / ramp;
+        // Include this sample's travel in the stopping distance. Otherwise
+        // the last tick has to absorb the remaining speed all at once.
+        let half_step = 0.5 * accel * dt;
+        let stop = (2. * accel * error.abs() + half_step * half_step).sqrt() - half_step;
         let mut speed = (self.turn * error.signum()).clamp(0., limit);
         speed += (stop.min(limit) - speed).clamp(-accel * dt, accel * dt);
         let change = error.signum() * (speed * dt).min(error.abs());
@@ -278,31 +317,29 @@ mod tests {
             for _ in 0..46 {
                 m.advance(dt, 3., 0., button, 0);
             }
+            let heading = m.yaw;
             let mut up = false;
             let mut steps = 0;
-            let mut turning = 0;
             for tick in 0..170 {
                 let delta = if tick % 2 == 0 { -1. } else { 0. };
-                let old = m.yaw;
                 let (p, angle, _) = m.advance(dt, delta, 0., button, 0);
-                if m.recovery.gentle && !m.ground.backing {
-                    assert!(
-                        wrap(angle - old).abs() < 4.4 * dt,
-                        "{button} {tick}: {old} to {angle}"
-                    );
-                    assert!(!m.recovery.collecting());
-                    let raised = p.paws[2].y > 2.5;
-                    if !up && raised {
-                        steps += 1;
-                    }
-                    up = raised;
-                    turning += 1;
+                assert!(
+                    wrap(angle - heading).abs() < 0.025,
+                    "{button} turned at {tick}"
+                );
+                assert!(!m.recovery.collecting(), "early stop {button} at {tick}");
+                let raised = p.paws[2].y > 2.5;
+                if !up && raised {
+                    steps += 1;
                 }
+                up = raised;
             }
-            assert!(
-                turning > 48 && (1..=5).contains(&steps),
-                "{button} {steps} steps in {turning} frames"
-            );
+            assert!((1..=6).contains(&steps), "{button} took {steps} rear steps");
+            // A deliberate running reversal still chooses the opposite
+            // side after the same slow stroke.
+            for _ in 0..60 {
+                m.advance(dt, -12., 0., button, 0);
+            }
             assert!(m.yaw.sin() < -0.97);
             if button == 0 {
                 let mut quick = false;

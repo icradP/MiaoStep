@@ -48,8 +48,9 @@ impl IdleTimer {
             if self.pulse > 0. && self.remaining <= self.pulse {
                 self.remaining *= pulse / self.pulse;
             } else {
-                let left = (self.remaining - self.pulse) / (self.interval - self.pulse);
-                self.remaining = pulse + left * (next - pulse);
+                let span = (self.interval - self.pulse).max(0.001);
+                let left = (self.remaining - self.pulse) / span;
+                self.remaining = pulse + left * (next - pulse).max(0.);
             }
             self.interval = next;
             self.pulse = pulse;
@@ -161,6 +162,7 @@ impl Motion {
         let approach = self.rest_approach();
         let changing = self.recovery.collecting()
             || self.recovery.pivoting
+            || self.idle_travelling()
             || self.roll.active
             || self.wake > 0.
             || self.fall > 0.

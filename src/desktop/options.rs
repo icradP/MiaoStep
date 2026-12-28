@@ -107,10 +107,11 @@ impl Details {
 
 impl Pet {
     pub(crate) fn set_options(&mut self, roll: bool, sit: bool, volume: bool) {
-        let s = &mut self.scene.motion.settings;
-        s.scroll = roll;
-        s.sit = sit;
-        s.volume = volume;
+        let mut updated = self.scene.motion.settings.clone();
+        updated.scroll = roll;
+        updated.sit = sit;
+        updated.volume = volume;
+        self.scene.motion.apply_settings(updated);
     }
 
     pub(crate) fn configure(&mut self, index: usize, b: Behavior, d: Details) {
@@ -122,37 +123,38 @@ impl Pet {
         // overwrite the user's times on the first rendered frame.
         self.select_skin(index);
         let s = &mut self.scene.motion.settings;
-        s.follow_speed = b.speed.clamp(0.4, 2.);
-        s.follow_gap = b.gap.clamp(0., 160.);
+        let clean = |v: f32, default: f32| if v.is_finite() { v } else { default };
+        s.follow_speed = clean(b.speed, 1.).clamp(0.4, 2.);
+        s.follow_gap = clean(b.gap, 0.).clamp(0., 160.);
         s.follow_position = b.position.min(8);
-        s.home_speed = b.home_speed.clamp(60., 300.);
+        s.home_speed = clean(b.home_speed, 90.).clamp(60., 300.);
         s.idle_position = b.idle_position.min(8);
-        s.idle_gap = b.idle_gap.clamp(0., 160.);
-        s.return_delay = b.home_wait.clamp(0.30, 2.);
-        s.follow_ms = b.delay.clamp(0., 140.).round() as u32;
-        s.turn_rate = b.turn.clamp(0.4, 2.);
-        s.dash_min = b.dash_min.clamp(240., 1200.);
-        s.dash_speed = b.dash_speed.clamp(0.75, 1.5);
-        s.move_px = b.start.clamp(0., 12.);
-        s.sit_move_px = b.stand.clamp(0., 25.);
+        s.idle_gap = clean(b.idle_gap, 0.).clamp(0., 160.);
+        s.return_delay = clean(b.home_wait, 0.46).clamp(0.30, 2.);
+        s.follow_ms = clean(b.delay, 42.).clamp(0., 140.).round() as u32;
+        s.turn_rate = clean(b.turn, 1.24).clamp(0.4, 2.);
+        s.dash_min = clean(b.dash_min, 480.).clamp(240., 1200.);
+        s.dash_speed = clean(b.dash_speed, 1.).clamp(0.75, 1.5);
+        s.move_px = clean(b.start, 2.5).clamp(0., 12.);
+        s.sit_move_px = clean(b.stand, 3.5).clamp(0., 25.);
         s.stretch = b.stretch != 0;
         s.lie = b.lie != 0;
         s.sleep = b.sleep != 0;
         s.quick_nap = b.quick_nap != 0;
         s.sleep_fx = b.sleep_fx != 0;
         s.signature = b.signature != 0;
-        s.sit_after = b.sit_after;
-        s.stretch_after = b.stretch_after;
-        s.lie_after = b.lie_after;
-        s.sleep_after = b.sleep_after;
+        s.sit_after = clean(b.sit_after, 6.);
+        s.stretch_after = clean(b.stretch_after, 10.1);
+        s.lie_after = clean(b.lie_after, 13.);
+        s.sleep_after = clean(b.sleep_after, 40.);
         s.validate_rest_times();
-        s.stretch_s = b.stretch_duration.clamp(1.4, 5.6);
-        s.sleep_blend_s = b.sleep_blend.clamp(0.5, 3.);
-        s.nap_after = b.nap_after.clamp(3., 20.);
-        s.wake_px = b.wake_distance.clamp(1., 50.);
-        s.wake_s = b.wake_duration.clamp(1.4, 5.6);
-        s.shadow_strength = b.shadow.clamp(0., 1.5);
-        s.scroll_speed = b.roll_speed.clamp(0.5, 2.);
+        s.stretch_s = clean(b.stretch_duration, 2.8).clamp(1.4, 5.6);
+        s.sleep_blend_s = clean(b.sleep_blend, 1.2).clamp(0.5, 3.);
+        s.nap_after = clean(b.nap_after, 3.25).clamp(3., 20.);
+        s.wake_px = clean(b.wake_distance, 5.).clamp(1., 50.);
+        s.wake_s = clean(b.wake_duration, 2.8).clamp(1.4, 5.6);
+        s.shadow_strength = clean(b.shadow, 1.).clamp(0., 1.5);
+        s.scroll_speed = clean(b.roll_speed, 1.).clamp(0.5, 2.);
         let hard_shake = b.shake_fall != 0;
         if s.hard_shake != hard_shake {
             let mut updated = s.clone();
@@ -167,7 +169,7 @@ impl Pet {
         self.sync_tracking();
     }
 
-    pub(super) fn sync_tracking(&mut self) {
+    pub(crate) fn sync_tracking(&mut self) {
         let s = &self.scene.motion.settings;
         let idle = (s.idle_position, s.idle_gap);
         if self.idle_settings != idle {

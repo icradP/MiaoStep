@@ -1,135 +1,55 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Screen-aware actions for the floating desktop pet. The system pointer
 //! stays put; the pose and the visible contact are solved in the same frame.
-use super::{Input, Tracking};
+use super::Input;
 use crate::{
     Scene,
     pose::{self, Pose, Vec2, vec2, vec3},
     raster::smooth,
 };
-use std::collections::VecDeque;
 
 fn ease(t: f32, a: f32, b: f32) -> f32 {
     smooth((t - a) / (b - a))
 }
 
 #[derive(Default)]
-pub(super) struct Pounce {
-    samples: VecDeque<(f64, Vec2)>,
-    time: f64,
-    elapsed: f32,
-    duration: f32,
-    power: f32,
-    cooldown: f32,
+pub(super) struct AirPat {
+    start: Option<f32>,
 }
 
-impl Pounce {
-    // Look at net pointer travel before pursuit/spacing divide it into
-    // smaller steps. A shake or a steady slow stroke must not add up.
+pub(super) struct Swing {
+    mask: u8,
+    lift: f32,
+    drop: f32,
+}
+
+impl AirPat {
     pub fn advance(
         &mut self,
-        raw: Vec2,
-        dt: f32,
-        tracking: &Tracking,
-        blocked: bool,
-        pressing: bool,
-    ) {
-        self.time += f64::from(dt);
-        self.elapsed += dt;
-        self.cooldown = (self.cooldown - dt).max(0.);
-        if blocked {
-            self.samples.clear();
-            self.duration = 0.;
-            return;
-        }
-        if self.elapsed < self.duration || self.cooldown > 0. {
-            return;
-        }
-        while self
-            .samples
-            .front()
-            .is_some_and(|(t, _)| self.time - t >= 0.135)
-        {
-            self.samples.pop_front();
-        }
-        if raw == Vec2::ZERO {
-            return;
-        }
-        self.samples.push_back((self.time, raw));
-        let travel = self
-            .samples
-            .iter()
-            .fold(Vec2::ZERO, |d, (_, v)| d + *v)
-            .length();
-        if travel < tracking.dash_min {
-            return;
-        }
-        self.elapsed = 0.;
-        self.power = 0.78 + 0.22 * smooth(travel / tracking.dash_min - 1.);
-        self.duration = if pressing {
-            (travel / 4400. + 0.07).clamp(0.24, 0.66)
-        } else {
-            ((travel / 1550. + 0.09) / (tracking.dash_speed * tracking.speed.sqrt()))
-                .clamp(0.33, 0.92)
+        motion: &mut crate::motion::Motion,
+        flight: Option<(Vec2, f32)>,
+        cursor: Vec2,
+        size: f32,
+    ) -> Option<Swing> {
+        // The pointer can change direction after takeoff. A click at a
+        // different point must wait for that point's own approach.
+        let target = flight.filter(|(at, _)| (*at - cursor).length() <= size * 0.075);
+        let Some(((_, phase), mask)) = target.zip(motion.landing_paw()) else {
+            self.start = None;
+            return None;
         };
-        self.cooldown = self.duration + 0.12;
-        self.samples.clear();
-    }
-
-    pub fn active(&self) -> bool {
-        self.elapsed < self.duration
-    }
-
-    pub fn apply(&self, scene: &mut Scene, p: &mut Pose) {
-        if self.elapsed >= self.duration {
-            return;
+        if phase >= 1. {
+            self.start = None;
+            motion.land_press();
+            return None;
         }
-        let t = self.elapsed / self.duration;
-        let cancel = scene
-            .motion
-            .strike()
-            .map_or(1., |(_, u)| 1. - ease(u, 0., 0.23));
-        let load = ease(t, 0., 0.085) * ease(t, 0.20, 0.085);
-        let flight = ((t - 0.09) / 0.72).clamp(0., 1.);
-        let height = 4. * flight * (1. - flight) * self.power;
-        let land = ease(t, 0.70, 0.84) * ease(t, 1., 0.84);
-        let extend = ease(t, 0.11, 0.33) * ease(t, 0.83, 0.58);
-        let trail = ease(t, 0.04, 0.235) * ease(t, 0.91, 0.62);
-        let mut q = pose::stand();
-        q.squash = 1. - 0.13 * load - 0.11 * land - 0.035 * height;
-        let pitch = height * (1. - 2. * flight);
-        q.chest.y -= 8. * load + 9. * land + 2. * height - 4.2 * pitch;
-        q.pelvis.y -= 6. * load + 5. * land;
-        q.chest.z += 4.5 * extend;
-        q.pelvis.z -= 4. * trail;
-        q.head.y -= 11. * load + 13. * land + 9.5 * height - 6. * pitch;
-        q.head.z += 7. * extend;
-        q.head_pitch = 0.13 * (2. * flight - 1.) * height;
-        // Keep the near iris visible as the eyes track a lateral throw.
-        q.head_yaw = -0.34 * scene.motion.heading().sin() * extend;
-        q.ear_pitch = [0.38 * height; 2];
-        q.tail_lift = 0.18 - 0.35 * height - 0.93 * pitch + 1.10 * land;
-        q.tail_curl_up = 0.2 - 0.88 * height;
-        q.tail_side = 0.24 * p.tail_side;
-        q.eye_open = p.eye_open;
-        for (i, k) in [1., -1.].into_iter().enumerate() {
-            q.paws[i] = vec3(
-                k * (10. - 3. * extend),
-                (13.7 + k * 2.2 + 5. * pitch) * extend,
-                17. + (24. + k * 2.) * extend + 5. * land,
-            );
-            q.paws[i + 2] = vec3(
-                k * 9.,
-                (11. - k * 2. - 6. * pitch) * trail,
-                -16. - (27. + 2. * k) * trail + 6. * land,
-            );
-            q.paw_curl[i] = (0.12 - pitch * 0.3) * extend;
-            q.paw_curl[i + 2] = 1.37 * trail;
-        }
-        let blend = ease(t, 0., 0.12) * ease(t, 1., 0.78);
-        *p = p.lerp(&q, blend * cancel);
-        scene.render.lift = height * 25. * cancel;
-        scene.render.flight = scene.render.flight.max(height * cancel);
+        // A queued click peaks at the apex. A late click uses only the
+        // remaining descent; shorten its swing rather than replaying it.
+        let start = *self.start.get_or_insert(phase.max(0.29));
+        let u = ((phase - start) / (1. - start)).clamp(0., 1.);
+        let lift = ease(u, 0., 0.30) * ease(u, 0.98, 0.43) * ease(1. - start, 0.05, 0.33);
+        let drop = ((u - 0.62) / 0.38).clamp(0., 1.).powi(2);
+        (u > 0.).then_some(Swing { mask, lift, drop })
     }
 }
 
@@ -140,10 +60,11 @@ pub(super) fn strike(
     cursor: Vec2,
     input: Input,
     n: usize,
+    swing: Option<Swing>,
 ) -> bool {
     let click = scene.motion.strike();
     let grip = scene.motion.push_grip();
-    if click.is_none() && grip.is_none() {
+    if click.is_none() && grip.is_none() && swing.is_none() {
         return false;
     }
     let scale = n as f32 / 190.;
@@ -164,7 +85,10 @@ pub(super) fn strike(
         let (sn, cs) = yaw.sin_cos();
         let px = scale * zoom;
         let radius = scene.cats[scene.index].paw;
-        let spread = vec2(cs, -sn * 0.74) * ((4.65 + 3.5 * (1. - weight)) * radius * px);
+        // The grip can still be easing in when the preceding long press
+        // already put both pads on the pointer. Keep that contact.
+        let reach = weight.max(scene.motion.press_extension() * scene.motion.settings.drag_reach);
+        let spread = vec2(cs, -sn * 0.74) * ((4.65 + 3.5 * (1. - reach)) * radius * px);
         // A wall can move the torso further from the pointer. Reach up
         // at the top instead of stretching the forearms through the face.
         let away = (-cs).max(0.);
@@ -186,8 +110,9 @@ pub(super) fn strike(
         scene.render.strike = Some(crate::model::Strike {
             target,
             mask: 3,
+            partner: 0.,
             pad_offset: spread,
-            reach: weight,
+            reach,
             up: 0.,
             windup: 0.,
             edges,
@@ -196,9 +121,50 @@ pub(super) fn strike(
         });
         return true;
     }
+    if let Some(Swing { mask, lift, drop }) = swing {
+        let side = match mask {
+            1 => 1.,
+            2 => -1.,
+            _ => 0.,
+        };
+        p.head.x -= 4. * side * lift;
+        p.head.z -= 7. * lift;
+        p.head.y += 4. * lift;
+        p.chest_roll += side * 0.08 * lift;
+        for (i, k) in [1., -1.].into_iter().enumerate() {
+            if mask & (1 << i) == 0 {
+                continue;
+            }
+            p.paws[i] = p.paws[i].lerp(vec3(16. * k, 33., 29.), lift);
+            p.paw_curl[i] += (0.62 - p.paw_curl[i]) * lift;
+        }
+        // Keep the elbow bent while the marker is still far ahead. Only
+        // pull the pad toward the exact hotspot when it comes within reach.
+        let reach = drop * ease(delta.length(), 73., 41.);
+        let pad_offset = if mask == 3 {
+            vec2(yaw.cos(), -0.60 * yaw.sin()) * (5.65 * scene.cats[scene.index].paw * scale * zoom)
+        } else {
+            Vec2::ZERO
+        };
+        scene.render.strike = Some(crate::model::Strike {
+            target: cursor,
+            mask,
+            partner: 0.,
+            pad_offset,
+            reach,
+            up: 0.,
+            windup: lift * 0.82,
+            edges,
+            clip,
+            raised: None,
+        });
+        return true;
+    }
     let Some((mask, t)) = click else {
         return false;
     };
+    let extension = scene.motion.press_extension();
+    let partner = if mask == 3 { 0. } else { extension };
     let up = ease(height, 10., 38.);
     // Pick the shoulder facing the target. Directly overhead, either
     // side works, so preserve the usual left/right button preference.
@@ -238,14 +204,23 @@ pub(super) fn strike(
         watch.chest.y += (6. + 2.5 * sn.abs()) * reach;
         watch.chest.z += 5.5 * sn.abs() * reach;
         watch.chest_roll = side * 0.13 * reach;
+        // Preserve the high reach while transferring the same load
+        // to the hindquarters as on a ground-level press.
+        watch.pelvis = watch.pelvis.lerp(p.pelvis, extension);
+        watch.tail_lift += (p.tail_lift - watch.tail_lift) * extension;
         watch.eye_open = p.eye_open;
         *p = p.lerp(&watch, weight);
-        scene.hot = (cursor.x.round() as u32, cursor.y.round() as u32);
+        let max_px = n.saturating_sub(1) as f32;
+        scene.hot = (
+            cursor.x.round().clamp(0., max_px) as u32,
+            cursor.y.round().clamp(0., max_px) as u32,
+        );
         scene.render.strike = Some(crate::model::Strike {
             target: cursor,
             pad_offset: Vec2::ZERO,
             clip,
             mask: paw,
+            partner,
             reach,
             up: 1.,
             edges,
@@ -274,23 +249,25 @@ pub(super) fn strike(
     let margin = cat.paw * px;
     // Keep the midpoint on the click. In profile one paw is further
     // back, so their separation projects partly onto the vertical axis.
-    let pad_offset = if both {
-        vec2(yaw.cos(), -0.60 * yaw.sin()) * (5.65 * margin)
-    } else {
-        Vec2::ZERO
-    };
+    let spread = if both { 1. } else { partner };
+    let pad_offset = vec2(yaw.cos(), -0.60 * yaw.sin()) * (5.65 * margin * spread);
     let inset = |d: f32, spread: f32| (margin * 2.65 + spread.abs() - d * density).max(0.);
     let offset = vec2(
         inset(input.left, pad_offset.x) - inset(input.right, pad_offset.x),
         inset(input.top, pad_offset.y) - inset(input.bottom, pad_offset.y),
     );
     if cursor.x >= 0. && cursor.y >= 0. && cursor.x < n as f32 && cursor.y < n as f32 {
-        scene.hot = (cursor.x.round() as u32, cursor.y.round() as u32);
+        let max_px = n.saturating_sub(1) as f32;
+        scene.hot = (
+            cursor.x.round().clamp(0., max_px) as u32,
+            cursor.y.round().clamp(0., max_px) as u32,
+        );
         scene.render.strike = Some(crate::model::Strike {
             target: cursor + offset,
             pad_offset,
             clip,
             mask,
+            partner,
             reach,
             up,
             edges,
@@ -320,40 +297,6 @@ mod tests {
             paint: 1,
             dt: 1. / 60.,
             ..Input::default()
-        }
-    }
-
-    #[test]
-    fn rapid_pointer_travel_launches_one_pounce_and_lands() {
-        let cfg = Tracking::default();
-        for hz in [30, 60, 120, 144] {
-            let mut jump = Pounce::default();
-            let dt = 1. / hz as f32;
-            for dir in [-1., 1.].into_iter().cycle().take(hz) {
-                jump.advance(vec2(dir * 75., 0.), dt, &cfg, false, false);
-            }
-            assert_eq!(jump.duration, 0.);
-            for _ in 0..hz {
-                jump.advance(vec2(750. * dt, 0.), dt, &cfg, false, false);
-            }
-            assert_eq!(jump.duration, 0.);
-            for _ in 0..hz / 10 {
-                jump.advance(vec2(-5500. * dt, 2700. * dt), dt, &cfg, false, false);
-            }
-            assert!(jump.duration > 0.);
-            let mut pet = Pet::new();
-            let mut peak = 0f32;
-            for _ in 0..hz {
-                jump.advance(Vec2::ZERO, dt, &cfg, false, false);
-                let mut p = pose::stand();
-                pet.scene.render.lift = 0.;
-                jump.apply(&mut pet.scene, &mut p);
-                peak = peak.max(pet.scene.render.lift);
-                if pet.scene.render.lift > 18. {
-                    assert!(p.paws[0].z > 35. && p.paws[2].z < -40.);
-                }
-            }
-            assert!(peak >= 18. && pet.scene.render.lift == 0.);
         }
     }
 
@@ -425,6 +368,98 @@ mod tests {
                 assert!(hit && pet.scene.motion.strike().is_none());
                 for (rest, after) in base.into_iter().zip(pet.scene.render.forepaws) {
                     assert!((rest.0 - after.0).hypot(rest.1 - after.1) < 4. * px);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_bows_bring_both_pads_together_at_the_pointer() {
+        for skin in 0..3 {
+            for button in [1, 2, 3, 4] {
+                let mut pet = Pet::new();
+                for tick in 0..130 {
+                    let x = 590. + tick.min(32) as f32 * 3.;
+                    let f = pet.sample(Input {
+                        skin,
+                        points: 152.,
+                        scale: 2.,
+                        paint: u8::from(tick > 60),
+                        buttons: if tick >= 48 { button } else { 0 },
+                        ..sample(x, 490.)
+                    });
+                    if tick < 85 {
+                        continue;
+                    }
+                    let [left, right] = pet.scene.render.forepaws;
+                    let contact = ((left.0 + right.0) * 0.5, (left.1 + right.1) * 0.5);
+                    assert!((left.0 - right.0).hypot(left.1 - right.1) > 5.);
+                    let miss = (f.x + contact.0 * 0.5).hypot(f.y + contact.1 * 0.5);
+                    assert!(
+                        miss < 0.1,
+                        "skin {skin}, key {button}, frame {tick}, drift {miss}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stationary_hold_clears_the_cursor_and_chooses_the_inside_at_each_wall() {
+        for (skin, points) in [(0, 48.), (1, 112.), (2, 256.)] {
+            for x in [1., 780., 1919.] {
+                let mut pet = Pet::new();
+                let input = Input {
+                    skin,
+                    points,
+                    buttons: 1,
+                    ..sample(x, 410.)
+                };
+                for tick in 0..120 {
+                    let f = pet.sample(Input {
+                        paint: u8::from(tick % 6 == 0 || tick == 119),
+                        ..input
+                    });
+                    if f.pixels == 0 || tick < 50 {
+                        continue;
+                    }
+                    if x == 780. {
+                        let [a, b] = pet.scene.render.forepaws;
+                        let at = vec2(f.x, f.y) + vec2(a.0 + b.0, a.1 + b.1) / 4.;
+                        assert!(at.length() < 0.1, "skin {skin}, tick {tick}, drift {at:?}");
+                    }
+                    if tick == 119 {
+                        let dx = f.x + points * 0.5;
+                        assert!(dx.abs() > 0.20 * points && dx.abs() < 0.31 * points + 2.);
+                        assert!(if x < 10. {
+                            dx > 0.
+                        } else {
+                            x < 1900. || dx < 0.
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_held_pair_stays_at_the_pointer_through_drag_start_stop_and_restart() {
+        for skin in 0..3 {
+            let mut pet = Pet::new();
+            for tick in 0..135 {
+                let x = 560.
+                    + 4. * (tick as f32 - 65.).clamp(0., 24.)
+                    + 2. * (tick as f32 - 112.).max(0.);
+                let f = pet.sample(Input {
+                    skin,
+                    buttons: 1,
+                    paint: u8::from(tick >= 55),
+                    ..sample(x, 440.)
+                });
+                if tick >= 55 {
+                    let [a, b] = pet.scene.render.forepaws;
+                    let at = vec2(f.x, f.y) + vec2(a.0 + b.0, a.1 + b.1) / 4.;
+                    assert!(at.length() < 0.1, "skin {skin}, tick {tick}, drift {at:?}");
                 }
             }
         }
@@ -542,10 +577,219 @@ mod tests {
         assert!(burst);
     }
 
+    fn landing_case(portal: bool) -> Pet {
+        let mut pet = Pet::new();
+        let cfg = &mut pet.scene.motion.settings;
+        cfg.dash = !portal;
+        cfg.portal = portal;
+        cfg.bubble = false;
+        pet
+    }
+
+    fn air_phase(pet: &Pet) -> Option<f32> {
+        pet.portal
+            .as_ref()
+            .and_then(|portal| portal.landing())
+            .or_else(|| pet.pounce.landing())
+            .map(|(_, phase)| phase)
+    }
+
+    #[test]
+    fn a_landing_click_swings_on_the_descent_and_hits_exactly_once() {
+        for portal in [false, true] {
+            for (key, hz, skin) in [(1, 60, 0), (2, 30, 1), (3, 120, 2), (4, 144, 0)] {
+                let mut pet = landing_case(portal);
+                let input = Input {
+                    skin,
+                    points: 112.,
+                    scale: 1.,
+                    dt: 1. / hz as f32,
+                    ..sample(230., 450.)
+                };
+                pet.sample(input);
+                let end = Input {
+                    x: 1120.,
+                    left: 1120.,
+                    right: 800.,
+                    ..input
+                };
+                let mut raised = 0f32;
+                let mut hits = 0;
+                let mut active = false;
+                let mut visited = false;
+                for tick in 0..2 * hz {
+                    let f = pet.sample(Input {
+                        buttons: if tick < 2 { key } else { 0 },
+                        ..end
+                    });
+                    let phase = air_phase(&pet);
+                    if let Some(t) = phase {
+                        visited = true;
+                        if t < 1. {
+                            assert!(pet.scene.motion.pending_strike());
+                            assert!(pet.scene.motion.contact().is_none());
+                            if (0.40..0.66).contains(&t) {
+                                let swing = pet.scene.render.strike.unwrap();
+                                assert_eq!(swing.mask, key.min(3));
+                                assert_eq!(swing.reach, 0.);
+                                raised = raised.max(swing.windup);
+                            }
+                        }
+                    }
+                    let hit = pet.scene.motion.contact().is_some();
+                    if hit && !active {
+                        hits += 1;
+                        assert_eq!(phase, Some(1.), "portal {portal}, key {key}, tick {tick}");
+                        assert!(!pet.scene.motion.pending_strike());
+                        assert_eq!(pet.scene.render.lift, 0.);
+                        let strike = pet.scene.render.strike.unwrap();
+                        assert!(strike.windup == 0. && strike.reach > 0.99);
+                        let [l, r] = pet
+                            .scene
+                            .render
+                            .forepaws
+                            .map(|(x, y)| vec2(x + f.x, y + f.y));
+                        let at = match key {
+                            1 => l,
+                            2 => r,
+                            _ => (l + r) * 0.5,
+                        };
+                        assert!(at.length() < 0.1, "portal {portal}, key {key}, miss {at:?}");
+                    }
+                    if hits > 0 {
+                        assert!(pet.scene.motion.strike().is_none_or(|(_, t)| t >= 0.40));
+                    }
+                    active = hit;
+                }
+                assert!(
+                    visited && raised > 0.65 && hits == 1,
+                    "portal {portal}, key {key}, raised {raised}, hits {hits}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn late_button_edges_survive_between_paints_and_obey_effect_switches() {
+        for portal in [false, true] {
+            for fx in [false, true] {
+                let mut pet = landing_case(portal);
+                pet.scene.motion.settings.impact_fx = fx;
+                let input = Input {
+                    points: 152.,
+                    scale: 1.,
+                    ..sample(164., 560.)
+                };
+                pet.sample(input);
+                let end = Input {
+                    x: 1150.,
+                    left: 1150.,
+                    right: 770.,
+                    ..input
+                };
+                let mut down = false;
+                let mut landed = false;
+                for _ in 0..120 {
+                    let press = !down && air_phase(&pet).is_some_and(|t| t > 0.68);
+                    pet.sample(Input {
+                        paint: u8::from(!press),
+                        buttons: u8::from(press),
+                        ..end
+                    });
+                    down |= press;
+                    if air_phase(&pet) == Some(1.) {
+                        landed = true;
+                        assert!(down && !pet.scene.motion.pending_strike());
+                        assert_eq!(pet.scene.motion.contact().is_some(), fx);
+                        let hit = pet.scene.render.strike.unwrap();
+                        assert_eq!((hit.mask, hit.reach), (1, 1.));
+                    }
+                }
+                assert!(landed && pet.scene.motion.strike().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_first_physical_click_is_spent_on_touchdown() {
+        for portal in [false, true] {
+            for held in [false, true] {
+                let mut pet = landing_case(portal);
+                let input = Input {
+                    points: 152.,
+                    scale: 1.,
+                    paint: 0,
+                    ..sample(205., 440.)
+                };
+                pet.sample(input);
+                let mut count = 0;
+                let mut last = 0.;
+                let mut saw_hold = false;
+                for tick in 0..140 {
+                    let buttons = u8::from(if held {
+                        tick < 95
+                    } else {
+                        tick == 0 || tick == 6
+                    });
+                    pet.sample(Input {
+                        x: 1260.,
+                        buttons,
+                        ..input
+                    });
+                    let m = &pet.scene.motion;
+                    if m.effects.impact > last {
+                        count += 1;
+                        assert_eq!(air_phase(&pet) == Some(1.), count == 1);
+                    }
+                    last = m.effects.impact;
+                    saw_hold |= m.press_extension() > 0.9;
+                }
+                assert_eq!(count, if held { 1 } else { 2 });
+                assert_eq!(saw_hold, held);
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_far_beyond_the_committed_landing_waits_for_its_own_target() {
+        for portal in [false, true] {
+            let mut pet = landing_case(portal);
+            let input = Input {
+                points: 152.,
+                scale: 1.,
+                paint: 0,
+                ..sample(140., 390.)
+            };
+            pet.sample(input);
+            let mut clicked = false;
+            let mut first = false;
+            let mut hit = false;
+            for _ in 0..240 {
+                let down = !clicked && air_phase(&pet).is_some_and(|t| t > 0.30);
+                clicked |= down;
+                pet.sample(Input {
+                    x: if clicked { 1820. } else { 925. },
+                    buttons: u8::from(down),
+                    ..input
+                });
+                if air_phase(&pet) == Some(1.) && !first {
+                    assert!(pet.scene.motion.contact().is_none());
+                    first = true;
+                }
+                if pet.scene.motion.contact().is_some() {
+                    assert!(first && pet.pursuit.behind.length() < 13.);
+                    hit = true;
+                }
+            }
+            assert!(clicked && first && hit);
+        }
+    }
+
     #[test]
     fn chasing_a_flick_squints_then_relaxes_on_landing() {
         for skin in 0..3 {
             let mut pet = Pet::new();
+            pet.scene.motion.settings.dash = true;
             let start = Input {
                 skin,
                 points: 152.,
@@ -689,9 +933,15 @@ mod tests {
                     } else {
                         assert_eq!(pet.scene.render.lift, 0.);
                         assert_eq!(paws, mask);
-                        let (a, b) = pet.scene.render.forepaws[0];
-                        let miss = (frame.x + a / scale as f32).hypot(frame.y + b / scale as f32);
-                        assert!(miss < 5., "ground strike missed by {miss}");
+                        let [first, second] = pet.scene.render.forepaws;
+                        let hit = pet.scene.render.strike.unwrap();
+                        let at = if hit.partner >= 0.999 {
+                            vec2(first.0 + second.0, first.1 + second.1) * 0.5
+                        } else {
+                            vec2(first.0, first.1) - hit.pad_offset
+                        };
+                        let miss = (vec2(frame.x, frame.y) + at / scale as f32).length();
+                        assert!(miss < 0.1, "ground strike missed by {miss}");
                     }
                     let actual = vec2(frame.x, frame.y)
                         + vec2(pet.scene.hot.0 as f32, pet.scene.hot.1 as f32) / scale as f32;
@@ -863,6 +1113,7 @@ mod tests {
     fn switching_skins_and_fast_travel_with_an_edge_click_do_not_trigger_a_leap() {
         for skin in 0..3 {
             let mut pet = Pet::new();
+            pet.scene.motion.settings.dash = true;
             let top = Input {
                 scale: 1.,
                 points: 152.,
@@ -961,11 +1212,15 @@ mod tests {
     #[test]
     fn contact_and_roll_cancel_airborne_poses_cleanly() {
         let mut pet = Pet::new();
+        pet.scene.motion.settings.dash = true;
         pet.sample(sample(95., 450.));
-        for _ in 0..13 {
+        for _ in 0..60 {
             pet.sample(sample(955., 450.));
+            if pet.scene.render.lift > 6. {
+                break;
+            }
         }
-        assert!(pet.scene.render.lift > 6.);
+        assert!(pet.pounce.airborne() && pet.scene.render.lift > 6.);
         pet.sample(Input {
             wheel: 120,
             ..sample(955., 450.)

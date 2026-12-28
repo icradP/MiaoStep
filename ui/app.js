@@ -1,0 +1,3115 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+'use strict';
+
+(() => {
+  const hashParams = new URLSearchParams(location.hash.replace(/^#/, ''));
+  const TOKEN = hashParams.get('token') || '';
+
+  async function rpc(cmd, args = {}) {
+    let resText;
+    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.miaostep) {
+      const reply = await window.webkit.messageHandlers.miaostep.postMessage(JSON.stringify({ cmd, args }));
+      resText = typeof reply === 'string' ? reply : JSON.stringify(reply);
+    } else {
+      const headers = { 'Content-Type': 'application/json' };
+      if (TOKEN) headers['X-Miao-Token'] = TOKEN;
+      const resp = await fetch('/api/rpc', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ cmd, args }),
+      });
+      resText = await resp.text();
+    }
+    const parsed = JSON.parse(resText);
+    if (!parsed.ok) throw new Error(parsed.error || '操作失败');
+    return parsed.data;
+  }
+
+  async function fetchRgba(path) {
+    const sep = path.includes('?') ? '&' : '?';
+    const url = TOKEN ? `${path}${sep}token=${encodeURIComponent(TOKEN)}` : path;
+    const resp = await fetch(url);
+    if (!resp.ok) throw new Error('帧数据加载失败');
+    return await resp.arrayBuffer();
+  }
+
+  function paintRgbaCanvas(canvas, buffer, size) {
+    if (!canvas || buffer.byteLength !== size * size * 4) return;
+    if (canvas.width !== size) canvas.width = size;
+    if (canvas.height !== size) canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    ctx.putImageData(new ImageData(new Uint8ClampedArray(buffer), size, size), 0, 0);
+  }
+
+  const $ = (id) => document.getElementById(id);
+  let toastTimer = 0;
+  function toast(msg) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.hidden = true; }, 3200);
+  }
+
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const ICON_PATHS = {
+    brush: [['path', { d: 'M11.8 2.2L13.8 4.2L6.1 11.9L3.2 12.8L4.1 9.9L11.8 2.2Z' }]],
+    erase: [
+      ['path', { d: 'M9.6 3.1L13.4 6.9L7.4 12.9H3.8L2.5 11.6L9.6 3.1Z' }],
+      ['path', { d: 'M6.8 12.9H13.5' }],
+    ],
+    eyedrop: [
+      ['path', { d: 'M10.5 2.5L13.5 5.5L11.4 7.6L8.4 4.6L10.5 2.5Z' }],
+      ['path', { d: 'M8.9 5.1L3.3 10.7V12.7H5.3L10.9 7.1' }],
+    ],
+    orbit: [
+      ['circle', { cx: '8', cy: '8', r: '5.3' }],
+      ['ellipse', { cx: '8', cy: '8', rx: '5.3', ry: '2.2' }],
+    ],
+    move: [
+      ['path', { d: 'M8 2.3V13.7M2.3 8H13.7' }],
+      ['path', { d: 'M6.3 4L8 2.3L9.7 4M6.3 12L8 13.7L9.7 12M4 6.3L2.3 8L4 9.7M12 6.3L13.7 8L12 9.7' }],
+    ],
+    undo: [
+      ['path', { d: 'M6.2 4.2L3.2 7.2L6.2 10.2' }],
+      ['path', { d: 'M3.5 7.2H9.8C11.7 7.2 13 8.5 13 10.3C13 12 11.7 13.2 9.8 13.2H7.5' }],
+    ],
+    redo: [
+      ['path', { d: 'M9.8 4.2L12.8 7.2L9.8 10.2' }],
+      ['path', { d: 'M12.5 7.2H6.2C4.3 7.2 3 8.5 3 10.3C3 12 4.3 13.2 6.2 13.2H8.5' }],
+    ],
+    eye: [
+      ['path', { d: 'M1.8 8C3.2 5.2 5.5 3.8 8 3.8C10.5 3.8 12.8 5.2 14.2 8C12.8 10.8 10.5 12.2 8 12.2C5.5 12.2 3.2 10.8 1.8 8Z' }],
+      ['circle', { cx: '8', cy: '8', r: '1.9' }],
+    ],
+    eyeOff: [
+      ['path', { d: 'M2.4 2.4L13.6 13.6' }],
+      ['path', { d: 'M4.3 5C3.3 5.8 2.5 6.8 1.8 8C3.2 10.8 5.5 12.2 8 12.2C9.4 12.2 10.7 11.7 11.8 10.9' }],
+      ['path', { d: 'M6.8 3.9C7.2 3.8 7.6 3.8 8 3.8C10.5 3.8 12.8 5.2 14.2 8C13.8 8.8 13.3 9.5 12.7 10.1' }],
+    ],
+    plus: [['path', { d: 'M8 3.2V12.8M3.2 8H12.8' }]],
+    up: [['path', { d: 'M4.2 9.8L8 6L11.8 9.8' }]],
+    down: [['path', { d: 'M4.2 6.2L8 10L11.8 6.2' }]],
+    play: [['polygon', { points: '4.8,3.4 12.6,8 4.8,12.6', fill: 'currentColor', stroke: 'none' }]],
+    pause: [
+      ['rect', { x: '4.4', y: '3.5', width: '2.4', height: '9', rx: '0.6', fill: 'currentColor', stroke: 'none' }],
+      ['rect', { x: '9.2', y: '3.5', width: '2.4', height: '9', rx: '0.6', fill: 'currentColor', stroke: 'none' }],
+    ],
+  };
+
+  function iconSvg(name) {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('class', 'ico-inline');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.5');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    for (const [tag, attrs] of ICON_PATHS[name] || []) {
+      const node = document.createElementNS(SVG_NS, tag);
+      for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+      svg.append(node);
+    }
+    return svg;
+  }
+
+  // --- Metadata Constants ---
+  const PAGE_META = {
+    general: ['角色与常规', '选择或管理桌面猫咪，调整画布尺寸、落地投影、指针样式与分级帧率。'],
+    actions: ['动作开关', '开关立即生效。黑洞和飞扑可以分别开启，距离与速度在「动作参数」中调节。'],
+    motion: ['动作参数', '分别调节黑洞穿梭、跳跃飞扑、滚轮翻滚和摇晃反应。'],
+    follow: ['跟随与转向', '控制是否跟随鼠标，调整步速、间距、转向和待机落点。'],
+    click: ['点击与拖动', '分别设置鼠标按键拍爪、双键合击、普通拖动、文本划词让位及系统状态动作。'],
+    rest: ['待机与休息', '设置坐卧和睡眠时间，调整唤醒与日常小动作。'],
+    bubbles: ['互动气泡', '设置哪些时刻弹出气泡，以及小猫会说什么。'],
+    shortcuts: ['快捷键', '点按右侧录入组合键。在其他应用中也能使用，按 Esc 取消。'],
+    workshop: ['3D 涂装工坊', '由 Rust 渲染核心实时驱动，支持多图层、多姿态 3D 画笔涂抹、比例塑形与配饰编辑。'],
+    playground: ['指针与动作', '实测 12 种系统指针、中文划词与拖放避让，并实时回放任意猫咪的 24 种标准动作。'],
+  };
+
+  const POSITIONS = ['自动跟随', '右侧', '右下', '下方', '左下', '左侧', '左上', '上方', '右上'];
+  const IDLE_POSITIONS = ['角色默认', '右侧', '右下', '下方', '左下', '左侧', '左上', '上方', '右上'];
+
+  const BONES = {
+    head: '头部', chest: '胸口', pelvis: '臀部',
+    fl: '左前爪', fr: '右前爪', bl: '左后爪', br: '右后爪',
+    tail: '尾尖', ear_l: '左耳', ear_r: '右耳',
+  };
+
+  const SWATCHES = [
+    '#08060c', '#384256', '#7b533e', '#d98a46', '#f4c06f', '#faf6ef', '#ffffff',
+    '#ffb5b5', '#e63946', '#f28482', '#84a59d', '#457b9d', '#9b5de5', '#2b2d42',
+  ];
+
+  const SAY_GROUPS = [
+    {
+      title: '通用动作（16 项）',
+      items: [
+        ['say_click', '单击', '拍到啦'], ['say_combo', '连击', '再来一爪'], ['say_hold', '长按', '先按住喵'],
+        ['say_drag', '拖动', '跟我走'], ['say_select', '划词', '圈起来啦'], ['say_scroll', '滚动', '翻个跟头'],
+        ['say_shake', '摇动', '尾巴晃晃'], ['say_back', '后退', '退两步'], ['say_run', '快跑', '追上你啦'],
+        ['say_stop', '停步', '歇一歇'], ['say_sit', '坐下', '坐会儿'], ['say_groom', '洗脸', '舔舔爪'],
+        ['say_doze', '打盹', '打个盹'], ['say_sleep', '睡觉', '呼噜噜'], ['say_wake', '唤醒', '醒啦'],
+        ['say_wait', '忙碌', '让我想想'],
+      ],
+    },
+    {
+      title: '按键与滚动细分（16 项）',
+      items: [
+        ['say_left', '主键', '爪印一枚'], ['say_right', '副键', '换爪拍'], ['say_middle', '中键', '两爪一扑'],
+        ['say_chord', '双键', '一起按住'], ['say_multi', '多击', '连环拍'], ['say_release', '松开', '松爪啦'],
+        ['say_drag_end', '拖完', '放这儿啦'], ['say_select_end', '选完', '选好啦'],
+        ['say_drag_pause', '拖动停顿', '要放这儿吗'], ['say_select_pause', '划词停顿', '读到这儿'],
+        ['say_scroll_up', '上滚', '往上翻'], ['say_scroll_down', '下滚', '往下翻'],
+        ['say_scroll_end', '停滚', '停稳啦'], ['say_soft_shake', '轻摇', '好舒服呀'],
+        ['say_hard_shake', '重摇', '晕乎乎'], ['say_text', '文本区', '来写字呀'],
+      ],
+    },
+    {
+      title: '移动与系统事件（16 项）',
+      items: [
+        ['say_move', '起步', '出发喵'], ['say_walk', '慢走', '踮着爪走'], ['say_turn', '急转', '拐个弯'],
+        ['say_brake', '急停', '刹住啦'], ['say_reposition', '挪位', '挪一挪'], ['say_lie', '趴下', '趴一会儿'],
+        ['say_stretch', '伸展', '伸个懒腰'], ['say_wait_end', '忙完', '好啦'], ['say_edge', '贴边', '到边啦'],
+        ['say_resize', '缩放', '拉一拉'], ['say_forbidden', '禁止', '过不去喵'], ['say_link', '链接', '点开看看'],
+        ['say_volume_up', '调高音量', '大声点'], ['say_volume_down', '调低音量', '轻一点'],
+        ['say_mute', '静音', '嘘'], ['say_unmute', '恢复音量', '听见啦'],
+      ],
+    },
+  ];
+
+  const GALLERY_ACTIONS = [
+    ['停步与待机', '停下鼠标，观察四爪收步、呼吸、眨眼与耳尖微动'],
+    ['走路', '小幅慢移，朝移动方向转身，四肢交替迈步'],
+    ['奔跑', '快速横扫，前后爪交替蹬地起伏，减速转回走路'],
+    ['坐下', '静止约 6 秒后坐下，随后抬爪洗脸理毛'],
+    ['加载忙碌', '系统忙碌指针时坐下看头顶旋转指示轮'],
+    ['趴下', '伸懒腰后前爪收拢，胸腹贴地并逐渐眯眼打盹'],
+    ['睡觉', '长时间静止后闭眼蜷缩，头顶飘起 Zzz'],
+    ['轻推睡醒', '入睡后轻移几像素停住，睁眼张望、伸腰起身'],
+    ['左爪拍击', '单击主键，左前爪抬起沿弧线拍向指针'],
+    ['右爪拍击', '单击副键，右前爪抬起拍向指针'],
+    ['双爪合扑', '点按中键或左右键同按，双前爪合扑落点两侧'],
+    ['重摇眩晕摔倒', '快速大幅往返摇动，旋转摔倒冒星星后回追鼠标'],
+    ['轻摇呼噜转身', '小幅来回轻摇逗猫，眯眼冒爱心与呼噜波纹'],
+    ['伸懒腰', '坐姿与趴下之间前爪前伸、背部拱起、尾巴摆动'],
+    ['音量喵叫气泡', '默认输出音量变化或静音切换时张嘴弹出气泡'],
+    ['向下翻滚', '滚轮向下滚动，蜷成球体向前翻滚落地'],
+    ['按住拖动', '双爪贴住指针，移动时始终抬臀，停稳后放下'],
+    ['长按保持', '双爪前伸，同时压低胸口、抬高后臀'],
+    ['文本划词让位', '在 I 形文本指针处按住拖选，自动留出文字视野'],
+    ['向上翻滚', '滚轮向上滚动，反向翻滚落地'],
+    ['连续滚动换向', '连续滚动时保持蜷起，移动鼠标可以转弯'],
+    ['屏幕边缘避让', '移近屏幕四边与顶角，按实际轮廓向内让位'],
+    ['角色招牌造型', '开启坐下与招牌动作：黑猫卷尾、哥伦比亚亮肉垫、芝麻酥抱碗'],
+    ['连续快速拍爪', '每次点击都重新抬爪拍下，按住才会伸展抬臀'],
+  ];
+
+  const POINTER_MARKS = [
+    ['普通', 'default'], ['链接', 'pointer'], ['文字', 'text'], ['等待', 'wait'],
+    ['后台忙碌', 'progress'], ['十字', 'crosshair'], ['禁止', 'not-allowed'], ['移动', 'move'],
+    ['左右缩放', 'ew-resize'], ['上下缩放', 'ns-resize'], ['左上右下', 'nwse-resize'], ['右上左下', 'nesw-resize'],
+  ];
+
+  // --- Global App State ---
+  const state = {
+    platform: 'macos',
+    version: '0.5.0',
+    page: 'general',
+    search: '',
+    settings: null,
+    defaults: null,
+    skins: [],
+    skinRev: 1,
+    clips: [],
+    workshop: null,
+    wsTab: 'paint', // 'paint' | 'shape' | 'layers3d' | 'json'
+    wsLayerKind: 'marks', // 'marks' | 'parts'
+    wsSelected3d: { marks: 0, parts: 0 },
+    wsTool: 'brush', // 'brush' | 'erase' | 'eyedrop' | 'orbit' | 'move'
+    wsDarkStage: false,
+    brush: {
+      color: '#e63946',
+      radius: 6.0,
+      hardness: 0.45,
+      opacity: 1.0,
+      mirror: true,
+    },
+    refPhoto: {
+      img: null,
+      zoom: 100,
+      modelOpacity: 75,
+      panX: 0,
+      panY: 0,
+    },
+    gallery: {
+      skin: '0',
+      clip: 0,
+      frame: 0,
+      playing: true,
+      rate: 1.0,
+      subClock: 0,
+      lastTick: 0,
+      loadingFrame: false,
+    },
+  };
+
+  let saveTimer = 0;
+  let pendingSave = false;
+  let saveRevision = 0;
+  let saveQueue = Promise.resolve();
+  function scheduleSave(immediate = false) {
+    clearTimeout(saveTimer);
+    pendingSave = true;
+    // Serialize writes. A response to an earlier click must never roll back
+    // switches the user has changed while that write was in flight.
+    const revision = ++saveRevision;
+    const run = async () => {
+      if (revision !== saveRevision) return;
+      try {
+        const res = await rpc('save_settings', { settings: state.settings });
+        if (revision === saveRevision) state.settings = res.settings;
+        if (res.clips) {
+          state.clips = res.clips;
+          state.gallery.frame = 0;
+        }
+        updateSidebarHeader();
+      } catch (e) {
+        toast(e.message);
+      } finally {
+        if (revision === saveRevision) pendingSave = false;
+      }
+    };
+    const enqueue = () => { saveQueue = saveQueue.then(run); };
+    if (immediate) enqueue();
+    else saveTimer = setTimeout(enqueue, 120);
+  }
+
+  // Parse localized or standard numbers cleanly without misreading grouping separators.
+  function parseCleanNumber(raw) {
+    let s = String(raw || '').trim().replace(/\s+/g, '');
+    if (!s) return NaN;
+    if (s.includes(',') && s.includes('.')) {
+      if (s.lastIndexOf(',') > s.lastIndexOf('.')) {
+        s = s.replace(/\./g, '').replace(',', '.');
+      } else {
+        s = s.replace(/,/g, '');
+      }
+    } else if (s.includes(',')) {
+      const parts = s.split(',');
+      if (parts.length === 2 && parts[1].length <= 2) {
+        s = parts[0] + '.' + parts[1];
+      } else {
+        s = s.replace(/,/g, '');
+      }
+    }
+    const n = Number(s);
+    return Number.isFinite(n) ? n : NaN;
+  }
+
+  function clampVal(v, min, max) {
+    return Math.min(max, Math.max(min, v));
+  }
+
+  function formatNum(v, integer = false) {
+    if (integer) return String(Math.round(v));
+    return String(Math.round(v * 100) / 100);
+  }
+
+  function reorderRestSchedule(changedKey) {
+    const s = state.settings;
+    const keys = ['sit_after', 'stretch_after', 'lie_after', 'sleep_after'];
+    const flags = [s.sit, s.stretch, s.lie, s.sleep];
+    const idx = Math.max(0, keys.indexOf(changedKey));
+    let next = s[keys[idx]];
+    for (let i = idx - 1; i >= 0; i--) {
+      if (flags[i]) {
+        s[keys[i]] = Math.min(s[keys[i]], Math.round((next - 0.5) * 100) / 100);
+        s[keys[i]] = Math.max(1, s[keys[i]]);
+        next = s[keys[i]];
+      }
+    }
+    let prev = 0;
+    const mins = [1, 2, 3, 4];
+    for (let i = 0; i < keys.length; i++) {
+      if (flags[i]) {
+        s[keys[i]] = Math.max(mins[i], Math.round((prev + 0.5) * 100) / 100, s[keys[i]]);
+        prev = s[keys[i]];
+      }
+    }
+  }
+
+  // --- DOM Builders ---
+  function h(tag, attrs = {}, ...children) {
+    const el = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v == null || v === false) continue;
+      if (k === 'class') el.className = v;
+      else if (k === 'hidden') el.hidden = Boolean(v);
+      else if (k === 'disabled') el.disabled = Boolean(v);
+      else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2).toLowerCase(), v);
+      else el.setAttribute(k, String(v));
+    }
+    for (const child of children.flat()) {
+      if (child == null || child === false) continue;
+      el.append(child instanceof Node ? child : document.createTextNode(String(child)));
+    }
+    return el;
+  }
+
+  function makeSection(title, rows, footer = '', rightAction = null) {
+    const q = state.search.trim().toLowerCase();
+    const filtered = q
+      ? rows.filter((r) => !r.dataset.search || r.dataset.search.includes(q))
+      : rows;
+    if (!filtered.length) return null;
+    const head = title
+      ? h('div', { class: 'section-title' }, h('span', {}, title), rightAction)
+      : null;
+    const foot = footer ? h('p', { class: 'section-foot' }, footer) : null;
+    return h('div', { class: 'section-block' }, head, h('div', { class: 'section-rows' }, filtered), foot);
+  }
+
+  function toggleRow(key, title, hint = '', onAfterChange = null) {
+    const input = h('input', { type: 'checkbox', 'aria-label': title, 'data-setting': key });
+    input.checked = Boolean(state.settings[key]);
+    input.addEventListener('change', () => {
+      state.settings[key] = input.checked;
+      if (onAfterChange) onAfterChange(input.checked);
+      scheduleSave(true);
+    });
+    const row = h(
+      'div',
+      { class: 'setting-row' },
+      h('div', { class: 'row-label' }, h('span', { class: 'row-title' }, title), hint && h('span', { class: 'row-hint' }, hint)),
+      h('label', { class: 'switch' }, input, h('span', { class: 'switch-track' }))
+    );
+    row.dataset.search = `${title} ${hint} ${key}`.toLowerCase();
+    return row;
+  }
+
+  function sliderRow(key, title, min, max, step, unit, opts = {}) {
+    const integer = Boolean(opts.integer);
+    const toggleKey = opts.toggleKey || null;
+    const hint = opts.hint || '';
+
+    const range = h('input', {
+      type: 'range',
+      min,
+      max,
+      step: integer ? 1 : Math.min(step, 0.01),
+      'aria-label': title,
+    });
+    const box = h('input', { type: 'text', class: 'num-box', 'aria-label': title + '数值' });
+
+    const syncControls = (val) => {
+      range.value = String(val);
+      if (document.activeElement !== box) {
+        box.value = formatNum(val, integer);
+      }
+    };
+    syncControls(state.settings[key]);
+
+    const applyValue = (raw, commit = false) => {
+      if (!Number.isFinite(raw)) {
+        syncControls(state.settings[key]);
+        return;
+      }
+      let v = clampVal(raw, min, max);
+      v = integer ? Math.round(v) : Math.round(v * 100) / 100;
+      state.settings[key] = v;
+      if (opts.onCommit) opts.onCommit(v, commit);
+      syncControls(state.settings[key]);
+      scheduleSave(commit);
+    };
+
+    range.addEventListener('input', () => {
+      const raw = Number(range.value);
+      const snapped = Math.round(raw / step) * step;
+      applyValue(snapped, false);
+      box.value = formatNum(state.settings[key], integer);
+    });
+    range.addEventListener('change', () => scheduleSave(true));
+
+    const stepBy = (dir) => {
+      const next = state.settings[key] + dir * step;
+      applyValue(next, true);
+      box.value = formatNum(state.settings[key], integer);
+    };
+
+    box.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        applyValue(parseCleanNumber(box.value), true);
+        box.blur();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        stepBy(1);
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        stepBy(-1);
+      }
+    });
+    box.addEventListener('blur', () => {
+      applyValue(parseCleanNumber(box.value), true);
+      box.value = formatNum(state.settings[key], integer);
+    });
+
+    let leftLabel;
+    const ctrls = [range, box, h('span', { class: 'unit-tag' }, unit)];
+
+    const setDisabled = (off) => {
+      range.disabled = off;
+      box.disabled = off;
+    };
+
+    if (toggleKey) {
+      const chk = h('input', { type: 'checkbox', 'aria-label': '启用' + title, 'data-setting': toggleKey });
+      chk.checked = Boolean(state.settings[toggleKey]);
+      setDisabled(!chk.checked);
+      chk.addEventListener('change', () => {
+        state.settings[toggleKey] = chk.checked;
+        setDisabled(!chk.checked);
+        if (opts.onToggle) opts.onToggle(chk.checked);
+        scheduleSave(true);
+      });
+      leftLabel = h(
+        'div',
+        { class: 'row-label-inline' },
+        h('label', { class: 'switch' }, chk, h('span', { class: 'switch-track' })),
+        h('div', {}, h('div', { class: 'row-title' }, title), hint && h('div', { class: 'row-hint' }, hint))
+      );
+    } else {
+      leftLabel = h('div', { class: 'row-label' }, h('span', { class: 'row-title' }, title), hint && h('span', { class: 'row-hint' }, hint));
+    }
+
+    const row = h('div', { class: 'setting-row' }, leftLabel, h('div', { class: 'row-ctrl' }, ctrls));
+    row.dataset.search = `${title} ${hint} ${key}`.toLowerCase();
+    return row;
+  }
+
+  function segmentedRow(key, title, options, hint = '', onChange = null) {
+    const seg = h('div', { class: 'segmented' });
+    const rebuild = () => {
+      seg.replaceChildren();
+      for (const [label, val] of options) {
+        const btn = h(
+          'button',
+          {
+            type: 'button',
+            class: state.settings[key] === val ? 'active' : '',
+            onClick: () => {
+              state.settings[key] = val;
+              if (onChange) onChange(val);
+              rebuild();
+              scheduleSave(true);
+            },
+          },
+          label
+        );
+        seg.append(btn);
+      }
+    };
+    rebuild();
+    const row = h(
+      'div',
+      { class: 'setting-row' },
+      h('div', { class: 'row-label' }, h('span', { class: 'row-title' }, title), hint && h('span', { class: 'row-hint' }, hint)),
+      seg
+    );
+    row.dataset.search = `${title} ${hint} ${key}`.toLowerCase();
+    return row;
+  }
+
+  function selectRow(key, title, options, hint = '', onChange = null) {
+    const sel = h('select', { class: 'mac-select', 'aria-label': title });
+    for (const [label, val] of options) {
+      const opt = h('option', { value: val }, label);
+      if (state.settings[key] === val) opt.selected = true;
+      sel.append(opt);
+    }
+    sel.addEventListener('change', () => {
+      const raw = sel.value;
+      const sample = options[0][1];
+      const parsed = typeof sample === 'number' ? Number(raw) : raw;
+      state.settings[key] = parsed;
+      if (onChange) onChange(parsed);
+      scheduleSave(true);
+    });
+    const row = h(
+      'div',
+      { class: 'setting-row' },
+      h('div', { class: 'row-label' }, h('span', { class: 'row-title' }, title), hint && h('span', { class: 'row-hint' }, hint)),
+      sel
+    );
+    row.dataset.search = `${title} ${hint} ${key}`.toLowerCase();
+    return row;
+  }
+
+  // --- Sidebar & Thumbnails ---
+  async function loadThumbInto(canvas, index) {
+    try {
+      const buf = await fetchRgba(`/api/skin/thumb?index=${index}&rev=${state.skinRev}`);
+      paintRgbaCanvas(canvas, buf, 160);
+    } catch {
+      /* ignore transient thumb cancel */
+    }
+  }
+
+  function updateSidebarHeader() {
+    if (!state.settings) return;
+    const el = $('activeSkinLabel');
+    if (el) el.textContent = `${state.settings.skin} · v${state.version}`;
+    const heroCvs = $('heroThumb');
+    if (heroCvs && state.skins.length > 0) {
+      const idx = Math.max(0, state.skins.findIndex((s) => s.name === state.settings.skin));
+      loadThumbInto(heroCvs, idx);
+    }
+  }
+
+  function resetAllToDefault() {
+    if (!confirm('要将所有桌面参数恢复为默认值吗？（保留快捷键、当前角色与角色库文件）')) return;
+    const {skin,hotkeys} = state.settings;
+    state.settings = structuredClone(state.defaults);
+    Object.assign(state.settings,{skin,hotkeys});
+    scheduleSave(true);
+    renderCurrentPage();
+    toast('已恢复默认设置');
+  }
+
+  // --- Page 1: General & Characters ---
+  function updateAppearance(container = document) {
+    const root = container instanceof HTMLElement ? container : document;
+    const canvas = root.querySelector('#appearanceCat');
+    if (!canvas) return;
+    const s = state.settings;
+    const shortEdge = Math.min(screen.width, screen.height) || 1080;
+    const factor = s.auto_size ? shortEdge / 1080 : 1;
+    const size = clampVal(Math.round(s.size_points * factor), 48, 256);
+    canvas.style.width = canvas.style.height = `${size}px`;
+    canvas.style.opacity = String(s.pet_opacity / 100);
+    root.querySelector('#appearanceValue').textContent = s.pet_opacity
+      ? `${size} 点 · ${s.pet_opacity}%` : '已隐藏';
+  }
+  window.addEventListener('resize', updateAppearance);
+  window.screen.addEventListener?.('change', updateAppearance);
+
+  const recommended = {
+    follow: 'Control+Alt+Shift+KeyF', visible: 'Control+Alt+Shift+KeyH',
+    previous: 'Control+Alt+Shift+ArrowLeft', next: 'Control+Alt+Shift+ArrowRight',
+  };
+  let recording = null;
+  let recordTimeout;
+  let failedKeys = [];
+
+  function keyName(code) {
+    const mac = state.platform === 'macos';
+    const names = { Control: mac ? '⌃' : 'Ctrl', Alt: mac ? '⌥' : 'Alt', Shift: mac ? '⇧' : 'Shift',
+      Meta: mac ? '⌘' : 'Win', ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→', Space: '空格' };
+    return names[code] || code.replace(/^(Key|Digit)/, '');
+  }
+
+  function finishRecording() {
+    if (!recording) return;
+    clearTimeout(recordTimeout);
+    const { button, previous } = recording;
+    recording = null;
+    button.classList.remove('recording');
+    button.replaceChildren(...previous);
+    rpc('shortcut_recording', {active:false}).catch((e) => toast(e.message));
+  }
+
+  function beginRecording(action, button) {
+    finishRecording();
+    recording = {action, button, previous: Array.from(button.childNodes)};
+    button.classList.add('recording');
+    button.textContent = '请按组合键…';
+    rpc('shortcut_recording', {active:true}).catch((e) => { finishRecording(); toast(e.message); });
+    recordTimeout = setTimeout(finishRecording, 15000);
+  }
+
+  function updateKeys(keys) {
+    finishRecording();
+    state.settings.hotkeys = keys;
+    failedKeys = [];
+    scheduleSave(true);
+    renderCurrentPage();
+    setTimeout(syncDesktop, 420);
+  }
+
+  function usePresetKeys() {
+    const keys = {...state.settings.hotkeys};
+    const taken = new Set(Object.values(keys));
+    let changed = false;
+    for (const [name, combo] of Object.entries(recommended)) {
+      if (keys[name] || taken.has(combo)) continue;
+      keys[name] = combo;
+      changed = true;
+    }
+    if (changed) updateKeys(keys);
+    toast(changed ? '已为未设置的操作填入推荐组合' : '推荐组合已设置或已被使用');
+  }
+
+  window.addEventListener('keydown', (e) => {
+    if (!recording) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (e.repeat || /^(Control|Alt|Shift|Meta)(Left|Right)$/.test(e.code)) return;
+    if (e.code === 'Escape') { finishRecording(); return; }
+    const {action} = recording;
+    const keys = {...state.settings.hotkeys};
+    if (e.code === 'Backspace' || e.code === 'Delete') {
+      delete keys[action];
+      updateKeys(keys);
+      return;
+    }
+    if (!(e.ctrlKey || e.altKey || e.metaKey)
+      || !/^(Key[A-Z]|Digit[0-9]|Arrow(Left|Right|Up|Down)|Space|F([1-9]|1[0-2]))$/.test(e.code)) {
+      toast('请按住 Ctrl、Alt 或系统键，再按字母、数字、方向键、空格或 F 键');
+      return;
+    }
+    const combo = [e.ctrlKey && 'Control',e.altKey && 'Alt',e.shiftKey && 'Shift',e.metaKey && 'Meta',e.code]
+      .filter(Boolean).join('+');
+    if (state.platform === 'windows' && (combo === 'Control+Alt+Shift+KeyQ' || e.code === 'F12')) {
+      toast('这组按键已保留，请换一组'); return;
+    }
+    if (Object.entries(keys).some(([name,value]) => name !== action && value === combo)) {
+      toast('该组合已被其他操作使用，请换一组'); return;
+    }
+    keys[action] = combo;
+    updateKeys(keys);
+  }, true);
+  window.addEventListener('blur', finishRecording);
+  window.addEventListener('pagehide', finishRecording);
+  document.addEventListener('pointerdown', (e) => {
+    if (recording && !recording.button.contains(e.target)) finishRecording();
+  },true);
+
+  function shortcutRow(action, id, label, hint = '', skin = null) {
+    const value = state.settings.hotkeys[action];
+    const failed = value && failedKeys.includes(id);
+    const record = h('button', {
+      type:'button', class:'record-key', 'data-shortcut':action, 'aria-label': label + '快捷键',
+      onClick: (e) => beginRecording(action, e.currentTarget),
+    }, value ? value.split('+').map((code) => h('kbd', {}, keyName(code))) : '录入快捷键');
+    const clear = h('button', {type:'button', class:'clear-key', title:'清除快捷键', 'aria-label': '清除' + label,
+      disabled: !value, onClick: () => {
+        const keys = {...state.settings.hotkeys};
+        delete keys[action];
+        updateKeys(keys);
+      }}, '×');
+    const icon = skin ? h('canvas', {class:'key-cat',width:160,height:160}) : null;
+    const row = h('div', {class:'setting-row shortcut-row'},
+      h('div',{class:'key-action'},icon,h('div',{class:'row-label'},
+        h('span',{class:'row-title'},label),
+        failed ? h('span',{class:'row-hint key-error'},'注册失败，可能已被系统或其他应用占用') :
+          (hint && h('span',{class:'row-hint'},hint)))),
+      h('div',{class:'key-controls'},record,clear));
+    row.dataset.search = ('快捷键 ' + label + ' ' + hint).toLowerCase();
+    if (icon && !state.search.trim()) loadThumbInto(icon, skin.index);
+    return row;
+  }
+
+  function buildShortcutPage() {
+    const follows = state.settings.follow_enabled;
+    const visible = state.settings.pet_visible;
+    const rows = [
+      shortcutRow('follow',1,'暂停 / 恢复跟随',follows ? '当前跟随鼠标' : '已暂停，留在原地待机'),
+      shortcutRow('visible',2,'隐藏 / 显示小猫',visible ? '当前显示' : '当前隐藏'),
+      shortcutRow('previous',3,'切换到上一只'),
+      shortcutRow('next',4,'切换到下一只'),
+    ];
+    const cats = state.skins.map((skin) => shortcutRow('skin:' + skin.name,100 + skin.index,skin.name,
+      skin.name === state.settings.skin ? '当前角色' : '',skin));
+    const active = new Set([...Object.keys(recommended), ...state.skins.map((s) => 'skin:' + s.name)]);
+    for (const id of Object.keys(state.settings.hotkeys)) {
+      if (!active.has(id)) cats.push(shortcutRow(id, -1, id.slice(5), '角色已移除，可清除绑定'));
+    }
+    const clearAll = h('button', {type:'button', class:'link-btn', onClick: () => {
+      if (confirm('清除全部快捷键？')) updateKeys({});
+    }}, '全部清除');
+    return [
+      makeSection('全局操作', rows, state.platform === 'macos'
+        ? '至少搭配 ⌃ Control、⌥ Option 或 ⌘ Command。录入时按删除键可清除。'
+        : '至少搭配 Ctrl、Alt 或 Windows 键。录入时按退格键可清除。',clearAll),
+      makeSection('直接切换角色',cats,'按角色名称保存，新增的小猫也会出现在这里。'),
+    ].filter(Boolean);
+  }
+
+  async function syncDesktop() {
+    if (!state.settings || recording || pendingSave) return;
+    const rev = saveRevision;
+    try {
+      await saveQueue;
+      const {failed, ...live} = await rpc('desktop_state');
+      if (rev !== saveRevision || recording || pendingSave) return;
+      const changed = Object.keys(live).some((k) => JSON.stringify(live[k]) !== JSON.stringify(state.settings[k]));
+      const changedStatus = failed.join(',') !== failedKeys.join(',');
+      if (!changed && !changedStatus) return;
+      failedKeys = failed;
+      Object.assign(state.settings,live);
+      if (changed) updateSidebarHeader();
+      if (state.page === 'shortcuts' || (changed && (['general','follow'].includes(state.page) || state.search.trim()))) {
+        renderCurrentPage();
+      }
+    } catch (e) { toast(e.message); }
+  }
+  window.addEventListener('miaostep-controls', syncDesktop);
+  window.addEventListener('focus', () => { updateAppearance(); syncDesktop(); });
+  setInterval(() => {
+    if (!document.hidden && document.hasFocus() && state.platform === 'windows') syncDesktop();
+  }, 1200);
+
+  function buildGeneralPage() {
+    const out = [];
+    if (!state.search.trim()) {
+      const activeIdx = Math.max(0, state.skins.findIndex((s) => s.name === state.settings.skin));
+      const activeMeta = state.skins[activeIdx] || null;
+      const heroCanvas = h('canvas', { id: 'heroThumb', width: 160, height: 160 });
+      if (state.skins.length > 0) loadThumbInto(heroCanvas, activeIdx);
+
+      const styleLabels = {
+        black: '小黑喵骨架',
+        columbia: '哥伦比亚长发骨架',
+        sesame: '芝麻酥圆润骨架',
+        classic: '通用经典骨架',
+      };
+      const summaryParts = [];
+      if (activeMeta) {
+        summaryParts.push(styleLabels[activeMeta.style] || '自定义骨架');
+        if (activeMeta.paint_layers > 0) summaryParts.push(`手绘涂装 ${activeMeta.paint_layers} 层`);
+        if (activeMeta.parts > 0) summaryParts.push(`立体配饰 ${activeMeta.parts}`);
+      }
+      summaryParts.push(`最高 ${state.settings.fps} 帧/秒`);
+
+      out.push(
+        h(
+          'section',
+          { class: 'hero-profile' },
+          h('div', { class: 'hero-avatar-ring' }, heroCanvas),
+          h('h1', { class: 'hero-name' }, state.settings.skin),
+          h('p', { class: 'hero-lead' }, summaryParts.join(' · ')),
+          h(
+            'div',
+            { class: 'hero-actions' },
+            h('button', {
+              type: 'button',
+              class: 'btn btn-ink',
+              onClick: async () => {
+                state.workshop = await rpc('workshop_load', { index: activeIdx });
+                switchPage('workshop');
+              },
+            }, iconSvg('brush'), '进入 3D 涂装'),
+            h('button', {
+              type: 'button',
+              class: 'btn btn-quiet',
+              onClick: async () => {
+                state.workshop = await rpc('workshop_load', { blank: true });
+                switchPage('workshop');
+              },
+            }, iconSvg('plus'), '新建角色'),
+            h('button', {
+              type: 'button',
+              class: 'btn btn-quiet',
+              onClick: () => $('fileImportCat').click(),
+            }, '导入 JSON'),
+            h('button', {
+              type: 'button',
+              class: 'btn btn-quiet',
+              onClick: resetAllToDefault,
+            }, '恢复默认参数')
+          )
+        )
+      );
+
+      const grid = h('div', { class: 'skin-grid' });
+      state.skins.forEach((sk) => {
+        const cvs = h('canvas', { width: 160, height: 160 });
+        loadThumbInto(cvs, sk.index);
+        const badges = [];
+        if (sk.paint_layers > 0) badges.push(`涂装 ${sk.paint_layers} 层`);
+        if (sk.parts > 0) badges.push(`配饰 ${sk.parts}`);
+        if (!badges.length) badges.push(sk.bundled ? '内置造型' : '自定义造型');
+
+        const card = h(
+          'div',
+          {
+            class: 'skin-card' + (state.settings.skin === sk.name ? ' selected' : ''),
+            onClick: async () => {
+              try {
+                const res = await rpc('skin_select', { index: sk.index });
+                state.settings = res.settings;
+                state.skins = res.skins;
+                updateSidebarHeader();
+                renderCurrentPage();
+              } catch (e) { toast(e.message); }
+            },
+          },
+          h('div', { class: 'skin-avatar-circle' }, cvs),
+          h('div', { class: 'skin-name', title: sk.name }, sk.name),
+          h('div', { class: 'skin-tags' }, badges.join(' · ')),
+          h(
+            'div',
+            { class: 'skin-card-actions' },
+            h('button', {
+              type: 'button',
+              class: 'btn btn-quiet',
+              onClick: async (e) => {
+                e.stopPropagation();
+                try {
+                  state.workshop = await rpc('workshop_load', { index: sk.index });
+                  switchPage('workshop');
+                } catch (err) { toast(err.message); }
+              },
+            }, '涂装'),
+            h('button', {
+              type: 'button',
+              class: 'btn btn-quiet',
+              title: '复制一份新角色',
+              onClick: async (e) => {
+                e.stopPropagation();
+                try {
+                  const res = await rpc('skin_duplicate', { index: sk.index });
+                  state.skins = res.skins;
+                  state.skinRev = res.skin_rev;
+                  state.workshop = res.workshop;
+                  toast('已创建副本并载入工坊');
+                  switchPage('workshop');
+                } catch (err) { toast(err.message); }
+              },
+            }, '复制'),
+            h('button', {
+              type: 'button',
+              class: 'btn btn-quiet btn-danger',
+              title: sk.bundled ? '恢复该内置角色原貌' : '删除该角色文件',
+              onClick: async (e) => {
+                e.stopPropagation();
+                const msg = sk.bundled
+                  ? `要将内置角色「${sk.name}」恢复为出厂原貌吗？`
+                  : `确定要删除自定义角色「${sk.name}」吗？`;
+                if (!confirm(msg)) return;
+                try {
+                  const res = await rpc('skin_delete', { index: sk.index });
+                  state.skins = res.skins;
+                  state.skinRev = res.skin_rev;
+                  state.settings = res.settings;
+                  updateSidebarHeader();
+                  renderCurrentPage();
+                  toast(sk.bundled ? '已恢复出厂造型' : '已删除角色');
+                } catch (err) { toast(err.message); }
+              },
+            }, sk.bundled ? '还原' : '删除')
+          )
+        );
+        grid.append(card);
+      });
+
+      const reloadBtn = h('button', {
+        type: 'button',
+        class: 'link-btn',
+        onClick: async () => {
+          const res = await rpc('skins_reload');
+          state.skins = res.skins;
+          state.skinRev = res.skin_rev;
+          state.settings = res.settings;
+          updateSidebarHeader();
+          renderCurrentPage();
+          toast(`已刷新 ${state.skins.length} 个角色`);
+        },
+      }, '刷新角色列表');
+
+      out.push(
+        h(
+          'div',
+          { class: 'section-block' },
+          h('div', { class: 'section-title' }, h('span', {}, `角色库（${state.skins.length} / 64）`), reloadBtn),
+          grid
+        )
+      );
+    }
+
+    const desktop = makeSection('桌面控制', desktopToggles());
+    if (desktop) out.splice(Math.min(1, out.length), 0, desktop);
+    const appearanceRows = [
+      toggleRow('auto_size', '随屏幕自动缩放', '以屏幕短边 1080 点为基准，跨屏时平滑过渡', updateAppearance),
+      sliderRow('size_points', '角色大小', 48, 256, 1, '点', {
+        integer: true, hint: '可输入 48–256 点，自动缩放时调节基准大小', onCommit: updateAppearance,
+      }),
+      sliderRow('pet_opacity', '整体不透明度', 0, 100, 1, '%', {
+        integer: true, hint: '同时调整阴影和特效的透明度，0% 隐藏猫咪', onCommit: updateAppearance,
+      }),
+      sliderRow('shadow_strength', '落地投影浓度', 0, 1.5, 0.05, '倍', { hint: '身体、四爪与尾巴向桌面投射柔和阴影，0 为关闭' }),
+    ];
+    if (!state.search.trim()) {
+      const idx = Math.max(0, state.skins.findIndex((s) => s.name === state.settings.skin));
+      const canvas = h('canvas', { id: 'appearanceCat', width: 384, height: 384, 'aria-label': '角色大小和不透明度预览' });
+      const preview = h('div', { class: 'appearance-preview' },
+        canvas, h('span', { class: 'appearance-label' }, '本屏预览'), h('output', { id: 'appearanceValue' }));
+      appearanceRows.unshift(preview);
+      updateAppearance(preview);
+      fetchRgba(`/api/skin/thumb?index=${idx}&appearance=1&rev=${state.skinRev}`)
+        .then((buf) => paintRgbaCanvas(canvas, buf, 384))
+        .catch(() => { preview.hidden = true; });
+    }
+    if (state.platform === 'windows') {
+      appearanceRows.push(
+        segmentedRow(
+          'cursor',
+          '桌面指针样式',
+          [['空心定位环', 'ring'], ['保留系统指针', 'native'], ['金色点击点', 'dot']],
+          '猫咪始终在独立点击穿透层上跟随'
+        )
+      );
+    }
+    out.push(makeSection('外观与显示', appearanceRows));
+
+    out.push(
+      makeSection(
+        '系统与性能帧率',
+        [
+          toggleRow('auto_pause', '全屏游戏或演示时自动暂停', '降低全屏独占应用下的处理器与显卡唤醒'),
+          sliderRow('fps', '活动最高帧率', 30, 144, 1, '帧/秒', { integer: true }),
+          sliderRow('transition_fps', '待机过渡帧率', 30, 144, 1, '帧/秒', { integer: true, hint: '用于回正、坐下、伸懒腰、气泡等过渡阶段' }),
+          sliderRow('idle_fps', '静止待机帧率', 20, 144, 1, '帧/秒', { integer: true }),
+          sliderRow('sleep_fps', '熟睡节能帧率', 12, 144, 1, '帧/秒', { integer: true }),
+        ],
+        '静止后自动分级降频；各档均不超过当前显示器物理刷新率。'
+      )
+    );
+    return out.filter(Boolean);
+  }
+
+  // --- Page 2: Follow, Idle & Scroll ---
+  const ACTION_GROUPS = [
+    ['常用动作', [
+      ['portal', '黑洞穿梭', '远距离穿梭，支持滚进滚出'],
+      ['dash', '跳跃飞扑', '快速远移时先跑，最后一步扑向落点'],
+      ['strike_enabled', '拍击', '统一控制单爪与双爪拍击'],
+      ['scroll', '滚轮翻滚', '连续滚动只在结束时落地'],
+      ['hold', '长按保持', '双爪前伸，后腿让位'],
+      ['sleep', '睡觉', '静止一段时间后入睡'],
+    ]],
+    ['移动与转向', [
+      ['walk', '走路'], ['run', '奔跑'], ['backstep', '后退'],
+      ['stop_bounce', '急停回弹'], ['reposition', '停步后回正'],
+      ['gaze_enabled', '视线跟随鼠标'], ['edge', '边缘转向'], ['edge_line', '顶边引导线'],
+    ]],
+    ['拍击与拖动', [
+      ['left_click', '左键拍击'], ['right_click', '右键拍击'],
+      ['middle_click', '中键双爪拍击'], ['chord', '左右键合击'],
+      ['impact_fx', '拍击特效'],
+      ['drag', '按住拖动'], ['text', '文本划词'],
+    ]],
+    ['休息与唤醒', [
+      ['sit', '坐下'], ['stretch', '伸懒腰'], ['lie', '趴下'],
+      ['sleep_fx', '睡眠 Zzz'], ['wake', '轻推唤醒'], ['quick_nap', '快速再睡'],
+      ['signature', '卷尾与抱碗'], ['columbia_sit', '哥伦比亚喵闭眼坐姿'],
+    ]],
+    ['待机细节', [
+      ['breathing', '呼吸起伏'], ['blink_fx', '眨眼'], ['ear_fx', '耳朵轻抖'],
+      ['idle_fx', '待机小动作'], ['idle_rock', '身体轻摇'], ['idle_tail', '摆尾'],
+      ['groom', '洗脸'], ['doze', '打盹'],
+    ]],
+    ['其他反应', [
+      ['soft_shake', '轻摇呼噜转身'], ['hard_shake', '重摇眩晕摔倒'],
+      ['loading', '等待时坐下'], ['volume', '音量变化时喵叫'],
+      ['resize_pose', '窗口缩放时伸爪'], ['forbidden_pose', '禁止操作时收爪'],
+    ]],
+  ];
+
+  function buildActionsPage() {
+    const master = toggleRow('actions_enabled', '启用桌面动作', '关闭后小猫保持站姿，保留下面的开关设置。', () => { if (state.search) renderCurrentPage(); else refresh(); });
+    const sources = new Map();
+    const groups = ACTION_GROUPS.map(([name, items]) => {
+      const rows = items.map(([key, title, hint]) => {
+        const row = toggleRow(key, title, hint, () => {
+          if (['sit', 'stretch', 'lie', 'sleep'].includes(key)) {
+            state.settings.custom_rest_schedule = true;
+            reorderRestSchedule(key + '_after');
+          }
+          refresh();
+        });
+        sources.set(key, row);
+        return row;
+      });
+      const jump = name === '常用动作' && !state.search.trim()
+        ? h('button', { type: 'button', class: 'link-btn', onClick: () => switchPage('motion') }, '调节动作参数') : null;
+      const block = makeSection(name, rows, '', jump);
+      block?.classList.add('action-grid');
+      return block;
+    });
+    const parent = {
+      left_click: 'strike_enabled', right_click: 'strike_enabled',
+      middle_click: 'strike_enabled', chord: 'strike_enabled', impact_fx: 'strike_enabled',
+      sleep_fx: 'sleep', quick_nap: 'sleep', signature: 'sit', columbia_sit: 'sit',
+      groom: 'idle_fx', doze: 'idle_fx', idle_rock: 'idle_fx', idle_tail: 'idle_fx',
+      edge_line: 'edge',
+    };
+    function refresh() {
+      for (const [key, row] of sources) {
+        const disabled = !state.settings.actions_enabled || (parent[key] && !state.settings[parent[key]]);
+        row.classList.toggle('action-muted', Boolean(disabled));
+        row.querySelector('input').disabled = Boolean(disabled);
+      }
+    }
+    refresh();
+    return [makeSection('', [master]), ...groups].filter(Boolean);
+  }
+
+  function actionParameters(name, key, hint, rows, after) {
+    const refresh = () => {
+      const disabled = !state.settings[key] || !state.settings.actions_enabled;
+      for (const row of rows) {
+        row.querySelectorAll('input,button').forEach((el) => { el.disabled = disabled; });
+      }
+      if (after) after();
+    };
+    const toggle = toggleRow(key, '启用' + name, hint, refresh);
+    toggle.querySelector('input').disabled = !state.settings.actions_enabled;
+    refresh();
+    return makeSection(name, [toggle, ...rows]);
+  }
+
+  function buildGaitSettings(flight = false) {
+    // Mirror the enabled thresholds in Settings::validated without
+    // rebuilding the page or interrupting an active slider drag.
+    const gates = new Map();
+    function refresh() {
+      const s = state.settings;
+      if (s.walk && s.run) s.run_speed = Math.max(s.run_speed, s.walk_speed + 1);
+      if (s.run && s.dash) s.dash_trigger = Math.max(s.dash_trigger, s.run_speed + 1);
+      for (const [key, row] of gates) {
+        row.querySelector('input[type=range]').value = String(s[key]);
+        const box = row.querySelector('.num-box');
+        if (box !== document.activeElement) box.value = formatNum(s[key]);
+      }
+    }
+    function gate(key, toggleKey, title, min, max, step) {
+      const row = sliderRow(key, title, min, max, step, '单位/秒', {
+        toggleKey, onCommit: refresh, onToggle: refresh,
+      });
+      gates.set(key, row);
+      return row;
+    }
+    if (flight) {
+      return actionParameters('跳跃飞扑', 'dash', '起跳后锁定落点，落点有点击时在下降途中挥爪', [
+        gate('dash_trigger', null, '飞扑触发速度', 120, 8000, 10),
+        sliderRow('dash_min', '触发飞扑的最短距离', 240, 1200, 10, '单位', { hint: '快速移动鼠标，一次移够这段距离才会扑' }),
+        sliderRow('dash_stride', '最后一跃的距离', 100, 640, 10, '单位', { hint: '调大可提前起跳，调小会多跑几步' }),
+        sliderRow('dash_speed', '空中飞扑速度', 0.75, 1.5, 0.05, '倍'),
+        sliderRow('dash_brake', '落地缓冲时间', 0.12, 0.5, 0.01, '秒', { hint: '前爪着地后收腿，转向新位置再起跳' }),
+      ], refresh);
+    }
+    const walking = [
+      gate('walk_speed', 'walk', '开始走路的速度', 3, 100, 1),
+      gate('run_speed', 'run', '开始跑步的速度', 60, 600, 1),
+    ];
+    refresh();
+    return makeSection('走路与跑步', walking);
+  }
+
+  function desktopToggles() {
+    return [
+      toggleRow('follow_enabled', '跟随鼠标', '关闭后留在当前位置，仍然可以坐下和休息'),
+      toggleRow('pet_visible', '显示小猫', '隐藏后可通过快捷键或菜单重新显示'),
+    ];
+  }
+
+  function buildFollowPage() {
+    const out = [];
+    out.push(
+      makeSection(
+        '鼠标跟随与追赶',
+        [
+          desktopToggles()[0],
+          sliderRow('follow_speed', '跟随移动速度', 0.4, 2.0, 0.05, '倍'),
+          selectRow(
+            'follow_position',
+            '移动跟随方位',
+            POSITIONS.map((label, i) => [label, i]),
+            '自动跟随时停在移动轨迹后方；选固定方位时保持在该侧',
+            (choice) => {
+              if (choice !== 0 && state.settings.follow_gap === 0) {
+                state.settings.follow_gap = 80;
+                renderCurrentPage();
+              }
+            }
+          ),
+          sliderRow('follow_gap', '跟随保持距离', 0, 160, 1, '点'),
+          sliderRow('follow_ms', '跟随响应延迟', 0, 140, 1, '毫秒', { integer: true }),
+          sliderRow('move_px', '站立起步距离', 0, 12, 0.5, '像素'),
+          sliderRow('sit_move_px', '坐下起身距离', 0, 25, 0.5, '像素'),
+        ]
+      )
+    );
+
+    out.push(buildGaitSettings());
+    out.push(
+      makeSection(
+        '停步回正与待机落点',
+        [
+          selectRow('idle_position', '静止待机落点', IDLE_POSITIONS.map((label, i) => [label, i]), '独立于移动时的跟随方位，停步后绕鼠标走到该处再坐下'),
+          sliderRow('idle_gap', '静止待机距离', 0, 160, 1, '点', { hint: '0 表示按角色自动决定间距' }),
+          sliderRow('turn_rate', '移动转身速度', 0.4, 2.0, 0.01, '倍'),
+          sliderRow('home_speed', '回正绕行角速度', 60, 300, 5, '°/秒'),
+          sliderRow('return_delay', '停步回正等待', 0, 3.0, 0.01, '秒', { toggleKey: 'reposition' }),
+        ]
+      )
+    );
+
+    out.push(
+      makeSection(
+        '转向与后退',
+        [
+          sliderRow('reverse_px', '后退转身距离', 4, 55, 0.5, '像素', { toggleKey: 'backstep', hint: '慢慢后退时保持朝向，加速且超过这段距离才转身' }),
+          sliderRow('resume_turn_px', '停稳后重新转向距离', 0, 12, 0.5, '像素'),
+          sliderRow('resume_hold_s', '轻推暂缓回正时长', 0, 0.5, 0.01, '秒'),
+        ]
+      )
+    );
+    out.push(
+      makeSection(
+        '屏幕边缘',
+        [
+          toggleRow('edge', '靠近屏幕边缘自动转身让位'),
+          toggleRow('edge_line', '贴近顶边时显示前爪引导细线'),
+          sliderRow('edge_range', '屏幕边缘感应范围', 0.5, 2.0, 0.05, '倍'),
+          sliderRow('edge_glide', '沿侧边快速下落探出幅度', 0, 1.0, 0.05, '倍'),
+          sliderRow('corner_arc', '屏幕上角摆动幅度', 0, 1.0, 0.05, '倍'),
+          sliderRow('corner_min', '顶角摆动触发距离倍率', 0.5, 3.0, 0.05, '倍'),
+          sliderRow('edge_fold_s', '顶边趴下前收爪时长', 0.15, 1.0, 0.01, '秒'),
+          sliderRow('edge_swing_s', '顶边松爪引导线回摆时长', 0.2, 1.5, 0.05, '秒'),
+        ]
+      )
+    );
+    return out.filter(Boolean);
+  }
+
+  function buildMotionPage() {
+    const out = [];
+    if (!state.settings.actions_enabled) {
+      out.push(makeSection('', [toggleRow('actions_enabled', '启用桌面动作', '总开关已关闭，开启后可分别设置动作', renderCurrentPage)]));
+    }
+    out.push(actionParameters('黑洞穿梭', 'portal', '可滚进滚出，穿梭途中拨动滚轮也能接上翻滚', [
+      sliderRow('portal_min', '黑洞穿梭距离', 480, 2400, 20, '单位', {
+        hint: '只看落后距离，和飞扑开关、跟随速度无关',
+      }),
+    ]));
+    out.push(buildGaitSettings(true));
+    // Wheel direction combined helper + underlying scroll_up / scroll_down fields
+    const wheelMode = state.settings.scroll_up && state.settings.scroll_down
+      ? 'both'
+      : state.settings.scroll_up
+        ? 'up'
+        : 'down';
+    const wheelSeg = h('div', { class: 'segmented' });
+    for (const [label, mode] of [['双向', 'both'], ['仅向上/左', 'up'], ['仅向下/右', 'down']]) {
+      wheelSeg.append(
+        h('button', {
+          type: 'button',
+          class: wheelMode === mode ? 'active' : '',
+          onClick: () => {
+            state.settings.scroll_up = mode !== 'down';
+            state.settings.scroll_down = mode !== 'up';
+            scheduleSave(true);
+            renderCurrentPage();
+          },
+        }, label)
+      );
+    }
+    const wheelRow = h(
+      'div',
+      { class: 'setting-row' },
+      h('div', { class: 'row-label' }, h('span', { class: 'row-title' }, '滚轮触发方向')),
+      wheelSeg
+    );
+    wheelRow.dataset.search = '滚轮触发方向 scroll_up scroll_down';
+
+    out.push(actionParameters('滚轮翻滚', 'scroll', '随滚轮或触控板的实际滚动速度变化', [
+      sliderRow('scroll_speed', '翻滚速度倍率', 0.5, 2.0, 0.05, '倍'),
+      sliderRow('scroll_turns', '单次翻滚圈数', 1, 5, 1, '圈', { integer: true, hint: '轻拨一次完成设定圈数。持续滚动时连贯翻滚，松手后站稳。' }),
+      wheelRow,
+      sliderRow('scroll_tail', '停滚惯性时长', 0.05, 0.5, 0.01, '秒'),
+    ]));
+    out.push(
+      makeSection(
+        '摇晃反应',
+        [
+          sliderRow('shake_px', '轻摇呼噜转身距离', 6, 60, 1, '像素', { toggleKey: 'soft_shake', hint: '小幅往返轻摇冒出爱心与呼噜波纹' }),
+          sliderRow('spin_px', '快摇眩晕摔倒距离', 25, 180, 1, '像素', { toggleKey: 'hard_shake', hint: '连续大幅快速往返时转圈晕倒在原地' }),
+          sliderRow('spin_speed', '重摇最低触发速度', 300, 4000, 10, '像素/秒'),
+          sliderRow('shake_window', '连续往返判定时限', 0.3, 2.0, 0.05, '秒'),
+        ]
+      )
+    );
+
+    return out.filter(Boolean);
+  }
+
+  // --- Page 3: Click, Drag & System Reactions ---
+  function buildClickPage() {
+    const out = [];
+    out.push(
+      makeSection(
+        '鼠标按键与拍爪',
+        [
+          toggleRow('left_click', '主键（左键）伸左爪拍击'),
+          toggleRow('right_click', '副键（右键）伸右爪拍击'),
+          toggleRow('middle_click', '中键（滚轮按下）双前爪合扑'),
+          toggleRow('chord', '左右键同时按下合并为双爪合扑'),
+          sliderRow('click_speed', '单次拍爪动作速度', 0.5, 2.0, 0.05, '倍'),
+          sliderRow('combo_speed', '双击与连点加速', 1.0, 3.0, 0.05, '倍'),
+          sliderRow('chord_ms', '双键同时按下合并窗口', 0, 150, 1, '毫秒', { integer: true }),
+          sliderRow('impact_ms', '爪垫落点闪光短线时长', 50, 300, 5, '毫秒', { toggleKey: 'impact_fx' }),
+          sliderRow('hold_delay', '长按伸展延迟', 0.12, 1.0, 0.01, '秒', { toggleKey: 'hold', hint: '停住长按时，前爪按住指针，后腿挪到侧面' }),
+          sliderRow('combo_ms', '双击与连击判定间隔', 80, 800, 5, '毫秒'),
+        ]
+      )
+    );
+
+    out.push(
+      makeSection(
+        '普通拖动与文本划词避让',
+        [
+          sliderRow('drag_px', '普通拖动进入门槛', 2, 40, 0.5, '像素', { toggleKey: 'drag' }),
+          sliderRow('select_px', '文本 I 形光标划词门槛', 1, 20, 0.5, '像素', { toggleKey: 'text', hint: '拖选文字时主动避开当前行与选区' }),
+          sliderRow('drag_reach', '慢拖双爪前伸幅度', 0, 1.0, 0.05, '倍'),
+          sliderRow('drag_close', '拖动/划词时靠近光标程度', 0, 1.0, 0.05, '倍', { hint: '设为 0 时大幅退让留空' }),
+          sliderRow('drag_rebound', '松开鼠标双爪回弹幅度', 0, 1.0, 0.05, '倍'),
+          sliderRow('drag_tail', '普通拖动松手后停留时长', 0, 2.0, 0.01, '秒'),
+          sliderRow('selection_tail', '文本划词松手后停留时长', 0, 2.0, 0.01, '秒'),
+          sliderRow('release_px', '松手后提前恢复跟随距离', 0, 60, 0.5, '像素'),
+          sliderRow('drag_resume_px', '快速反拖转身距离', 0, 60, 0.5, '像素', { hint: '长按慢退时后脚倒着挪，持续快速反拖才转身' }),
+        ]
+      )
+    );
+
+    out.push(
+      makeSection(
+        '系统指针与音量反馈',
+        [
+          toggleRow('resize_pose', '窗口移动/边框缩放指针时俯身伸爪'),
+          toggleRow('forbidden_pose', '禁止操作指针时收爪垂耳避让'),
+          toggleRow('loading', '系统忙碌/后台加载指针时坐下看旋转轮'),
+          toggleRow('volume', '系统输出音量变化或静音时张嘴喵叫'),
+        ]
+      )
+    );
+    return out.filter(Boolean);
+  }
+
+  // --- Page 4: Rest Schedule & 48 Event Speech Bubbles ---
+  function buildRestPage() {
+    const out = [];
+    const resetScheduleBtn = h(
+      'button',
+      {
+        type: 'button',
+        class: 'link-btn',
+        onClick: () => {
+          const curSkin = state.skins.find((s) => s.name === state.settings.skin);
+          const isCol = curSkin && curSkin.style === 'columbia';
+          state.settings.custom_rest_schedule = false;
+          state.settings.sit = true;
+          state.settings.stretch = true;
+          state.settings.lie = true;
+          state.settings.sleep = true;
+          state.settings.sit_after = isCol ? 3.2 : 6.0;
+          state.settings.stretch_after = 10.1;
+          state.settings.lie_after = 13.0;
+          state.settings.sleep_after = 40.0;
+          state.settings.nap_after = isCol ? 8.0 : 3.25;
+          scheduleSave(true);
+          renderCurrentPage();
+          toast('已恢复按角色自动作息');
+        },
+      },
+      state.settings.custom_rest_schedule ? '已使用自定义时间表 · 点此恢复角色默认' : '当前跟随角色默认作息'
+    );
+
+    const onStageEdit = (key) => {
+      state.settings.custom_rest_schedule = true;
+      reorderRestSchedule(key);
+      renderCurrentPage();
+    };
+
+    out.push(
+      makeSection(
+        '静止休息时间轴（从最后一次鼠标活动起算）',
+        [
+          sliderRow('sit_after', '静止后坐下', 1, 60, 0.1, '秒', {
+            toggleKey: 'sit',
+            onCommit: (_, commit) => { if (commit) onStageEdit('sit_after'); else state.settings.custom_rest_schedule = true; },
+            onToggle: () => onStageEdit('sit_after'),
+          }),
+          sliderRow('stretch_after', '伸懒腰', 2, 120, 0.1, '秒', {
+            toggleKey: 'stretch',
+            onCommit: (_, commit) => { if (commit) onStageEdit('stretch_after'); else state.settings.custom_rest_schedule = true; },
+            onToggle: () => onStageEdit('stretch_after'),
+          }),
+          sliderRow('lie_after', '趴下休息', 3, 180, 0.1, '秒', {
+            toggleKey: 'lie',
+            onCommit: (_, commit) => { if (commit) onStageEdit('lie_after'); else state.settings.custom_rest_schedule = true; },
+            onToggle: () => onStageEdit('lie_after'),
+          }),
+          sliderRow('sleep_after', '蜷缩熟睡', 4, 600, 0.5, '秒', {
+            toggleKey: 'sleep',
+            onCommit: (_, commit) => { if (commit) onStageEdit('sleep_after'); else state.settings.custom_rest_schedule = true; },
+            onToggle: () => onStageEdit('sleep_after'),
+          }),
+          toggleRow('signature', '坐下后展示角色招牌动作', '小黑喵卷尾、芝麻酥喵抱饭碗'),
+          toggleRow('columbia_sit', '哥伦比亚喵闭眼坐姿'),
+          toggleRow('sleep_fx', '熟睡时头顶飘出 Zzz 字母'),
+        ],
+        '已启用的相邻阶段自动保持至少 0.5 秒间隔。',
+        resetScheduleBtn
+      )
+    );
+
+    out.push(
+      makeSection(
+        '唤醒、呼吸与待机小动作细节',
+        [
+          sliderRow('stretch_s', '伸懒腰持续时长', 1.4, 5.6, 0.05, '秒'),
+          sliderRow('sleep_blend_s', '入睡蜷身过渡时长', 0.5, 3.0, 0.05, '秒'),
+          sliderRow('wake_px', '熟睡轻移唤醒距离', 1, 50, 1, '像素', { toggleKey: 'wake' }),
+          sliderRow('wake_s', '轻推睁眼伸展时长', 1.4, 5.6, 0.05, '秒'),
+          sliderRow('nap_after', '短暂唤醒后快速再睡', 3, 20, 0.1, '秒', { toggleKey: 'quick_nap' }),
+          sliderRow('nap_cancel', '持续活动恢复正常作息门槛', 0.25, 5.0, 0.05, '秒'),
+          toggleRow('blink_fx', '自然随机眨眼'),
+          toggleRow('ear_fx', '待机与睡梦中耳朵轻抖'),
+          toggleRow('idle_fx', '启用身体轻摇、摆尾、洗脸与打盹'),
+          sliderRow('idle_sway', '身体呼吸轻摇幅度', 0, 2.0, 0.05, '倍'),
+          sliderRow('tail_sway', '待机尾巴摆动幅度', 0, 2.0, 0.05, '倍'),
+          sliderRow('groom_delay', '坐下后开始洗脸延迟', 0, 25, 0.05, '秒', { toggleKey: 'groom' }),
+          sliderRow('groom_s', '洗脸持续时长', 0.8, 4.0, 0.05, '秒'),
+          sliderRow('doze_delay', '趴下后开始打盹延迟', 0, 60, 0.1, '秒', { toggleKey: 'doze' }),
+          sliderRow('doze_s', '打盹困意加深时长', 1, 20, 0.5, '秒'),
+          sliderRow('blink_min_s', '最短眨眼间隔', 0.5, 30, 0.05, '秒'),
+          sliderRow('blink_max_s', '最长眨眼间隔', 0.5, 30, 0.05, '秒'),
+          sliderRow('blink_s', '单次眨眼闭合时长', 0.12, 0.32, 0.01, '秒'),
+          sliderRow('ear_min_s', '最短动耳间隔', 0.5, 30, 0.05, '秒'),
+          sliderRow('ear_max_s', '最长动耳间隔', 0.5, 30, 0.05, '秒'),
+          sliderRow('awake_breath_s', '清醒呼吸周期', 1.5, 8.0, 0.05, '秒'),
+          sliderRow('sleep_breath_s', '熟睡呼吸周期', 2.0, 8.0, 0.05, '秒'),
+          sliderRow('sleep_z_s', '睡眠飘字上升周期', 1.5, 8.0, 0.05, '秒'),
+          sliderRow('sleep_return_s', '熟睡让位后回落延时', 0, 0.5, 0.01, '秒'),
+        ]
+      )
+    );
+
+    return out.filter(Boolean);
+  }
+
+  function buildBubblePage() {
+    const out = [makeSection('气泡触发条件', [
+      sliderRow('sharp_turn_deg', '急转气泡最小转角', 45, 175, 5, '度'),
+      sliderRow('sharp_turn_gap', '急转气泡最短间隔', 0, 1.0, 0.01, '秒'),
+      sliderRow('brake_speed', '急停气泡前最低速度', 80, 2000, 10, '像素/秒'),
+      sliderRow('stop_delay', '停步气泡判定等待', 0.05, 0.5, 0.01, '秒'),
+      sliderRow('scroll_stop_s', '停滚气泡判定时间', 0, 1.0, 0.01, '秒'),
+      sliderRow('long_press', '长按文字气泡触发时间', 0.12, 2.0, 0.01, '秒'),
+      sliderRow('drag_pause_s', '按住停顿气泡判定时间', 0.1, 3.0, 0.01, '秒'),
+    ])];
+    // Speech Bubbles Section (Volume + 48 Event Captions)
+    const volTextInput = h('input', {
+      type: 'text',
+      class: 'text-box',
+      maxlength: '12',
+      placeholder: '留空默认 MEOW!',
+      value: state.settings.bubble_text || '',
+    });
+    volTextInput.addEventListener('change', () => {
+      state.settings.bubble_text = Array.from(volTextInput.value.trim()).slice(0, 8).join('');
+      volTextInput.value = state.settings.bubble_text;
+      scheduleSave(true);
+    });
+    const volRow = h(
+      'div',
+      { class: 'setting-row' },
+      h('div', { class: 'row-label' }, h('span', { class: 'row-title' }, '音量默认气泡文字'), h('span', { class: 'row-hint' }, '最多 8 个字符，留空时显示手绘 MEOW!')),
+      volTextInput
+    );
+    volRow.dataset.search = '音量默认气泡文字 bubble_text meow';
+
+    const bubbleRows = h(
+      'div',
+      { class: 'section-rows' },
+      toggleRow('bubble', '显示音量变化文字气泡'),
+      volRow,
+      sliderRow('say_seconds', '交互事件气泡停留时长', 0.4, 3.0, 0.1, '秒', { hint: '下方填写文案的动作触发时在头顶弹出气泡' })
+    );
+
+    SAY_GROUPS.forEach((grp, gi) => {
+      const q = state.search.trim().toLowerCase();
+      const items = q
+        ? grp.items.filter(([k, label, ex]) => `${k} ${label} ${ex}`.toLowerCase().includes(q))
+        : grp.items;
+      if (!items.length) return;
+
+      const grid = h('div', { class: 'bubble-grid' });
+      items.forEach(([key, label, example]) => {
+        const inp = h('input', {
+          type: 'text',
+          class: 'text-box',
+          placeholder: `如：${example}`,
+          value: state.settings[key] || '',
+        });
+        inp.addEventListener('change', () => {
+          state.settings[key] = Array.from(inp.value.trim()).slice(0, 8).join('');
+          inp.value = state.settings[key];
+          scheduleSave(true);
+        });
+        grid.append(h('label', { class: 'bubble-item' }, h('span', {}, label), inp));
+      });
+
+      const grpActions = h(
+        'div',
+        { style: 'display:flex;gap:6px' },
+        h('button', {
+          type: 'button',
+          class: 'btn btn-quiet btn-sm',
+          onClick: (e) => {
+            e.preventDefault();
+            let filled = 0;
+            grp.items.forEach(([key, , ex]) => {
+              if (!state.settings[key]) {
+                state.settings[key] = ex;
+                filled++;
+              }
+            });
+            if (filled > 0) {
+              scheduleSave(true);
+              renderCurrentPage();
+              toast(`已补全 ${filled} 条示例台词`);
+            }
+          },
+        }, '补全示例'),
+        h('button', {
+          type: 'button',
+          class: 'btn btn-quiet btn-sm',
+          onClick: (e) => {
+            e.preventDefault();
+            grp.items.forEach(([key]) => { state.settings[key] = ''; });
+            scheduleSave(true);
+            renderCurrentPage();
+            toast('已清空本组气泡文案');
+          },
+        }, '清空本组')
+      );
+
+      const det = h(
+        'details',
+        { class: 'bubble-group', open: gi === 0 || Boolean(q) },
+        h('summary', {}, h('span', {}, grp.title), grpActions),
+        grid
+      );
+      bubbleRows.append(det);
+    });
+
+    const filter = state.search.trim().toLowerCase();
+    if (filter) {
+      for (const row of bubbleRows.querySelectorAll('.setting-row')) {
+        if (!row.dataset.search?.includes(filter)) row.remove();
+      }
+    }
+    if (bubbleRows.children.length) out.push(
+      h(
+        'div',
+        { class: 'section-block' },
+        h('div', { class: 'section-title' }, h('span', {}, '语音与 48 项事件气泡（每项最多 8 字，留空则不弹出）')),
+        bubbleRows
+      )
+    );
+    return out.filter(Boolean);
+  }
+
+  // --- Page 5: 3D Character Workshop & Multi-Layer / Multi-Pose Brush Studio ---
+  let wsFrameInFlight = false;
+  let wsLoadedRev = -1;
+  let strokeQueue = [];
+  let strokeFlushBusy = false;
+
+  async function refreshWorkshopCanvas() {
+    const cvs = $('wsCanvas');
+    if (!cvs || !state.workshop) return;
+    const targetRev = state.workshop.rev;
+    if (wsFrameInFlight) return;
+    wsFrameInFlight = true;
+    try {
+      const buf = await fetchRgba(`/api/workshop/frame?rev=${targetRev}`);
+      paintRgbaCanvas(cvs, buf, state.workshop.res || 360);
+      wsLoadedRev = targetRev;
+      drawRefPhotoCanvas();
+    } catch {
+      /* ignore */
+    } finally {
+      wsFrameInFlight = false;
+      if (state.workshop && wsLoadedRev !== state.workshop.rev) {
+        refreshWorkshopCanvas();
+      }
+    }
+  }
+
+  function drawRefPhotoCanvas() {
+    const refCvs = $('wsRefCanvas');
+    const mainCvs = $('wsCanvas');
+    if (!refCvs || !mainCvs) return;
+    const size = state.workshop ? state.workshop.res : 360;
+    refCvs.width = size;
+    refCvs.height = size;
+    const ctx = refCvs.getContext('2d');
+    ctx.clearRect(0, 0, size, size);
+    if (state.refPhoto.img) {
+      const img = state.refPhoto.img;
+      const factor = Math.min(size / img.width, size / img.height) * (state.refPhoto.zoom / 100);
+      const w = img.width * factor;
+      const hImg = img.height * factor;
+      ctx.drawImage(img, (size - w) / 2 + state.refPhoto.panX, (size - hImg) / 2 + state.refPhoto.panY, w, hImg);
+      mainCvs.style.opacity = String(state.refPhoto.modelOpacity / 100);
+    } else {
+      mainCvs.style.opacity = '1';
+    }
+  }
+
+  function drawBrushOverlay(normX, normY) {
+    const ov = $('wsOverlayCanvas');
+    if (!ov) return;
+    const rect = ov.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(1, Math.round(rect.width * dpr));
+    const hPx = Math.max(1, Math.round(rect.height * dpr));
+    if (ov.width !== w || ov.height !== hPx) {
+      ov.width = w;
+      ov.height = hPx;
+    }
+    const ctx = ov.getContext('2d');
+    ctx.clearRect(0, 0, w, hPx);
+    if (normX == null || (state.wsTool !== 'brush' && state.wsTool !== 'erase')) return;
+    const rPx = (state.brush.radius / 160) * w;
+    const cx = normX * w;
+    const cy = normY * hPx;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, Math.max(2, rPx), 0, Math.PI * 2);
+    ctx.strokeStyle = state.wsTool === 'erase' ? '#ffffff' : state.brush.color;
+    ctx.lineWidth = 1.8 * dpr;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(cx, cy, Math.max(2, rPx) + 1.2 * dpr, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(0,0,0,0.45)';
+    ctx.lineWidth = 1 * dpr;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  async function flushStrokeQueue() {
+    if (strokeFlushBusy || !strokeQueue.length) return;
+    strokeFlushBusy = true;
+    while (strokeQueue.length) {
+      const batch = strokeQueue.splice(0, strokeQueue.length);
+      try {
+        const res = await rpc('workshop_stroke_move', { points: batch });
+        if (state.workshop) state.workshop.rev = res.rev;
+        await refreshWorkshopCanvas();
+      } catch {
+        break;
+      }
+    }
+    strokeFlushBusy = false;
+  }
+
+  function buildWorkshopPage() {
+    const ws = state.workshop;
+    if (!ws) return [h('p', {}, '正在初始化 3D 工坊…')];
+
+    const refCanvas = h('canvas', { id: 'wsRefCanvas', width: 360, height: 360 });
+    const mainCanvas = h('canvas', { id: 'wsCanvas', width: 360, height: 360 });
+    const overlayCanvas = h('canvas', { id: 'wsOverlayCanvas', width: 360, height: 360 });
+
+    const updateCursorStyle = () => {
+      mainCanvas.style.cursor =
+        state.wsTool === 'brush' || state.wsTool === 'erase'
+          ? 'none'
+          : state.wsTool === 'eyedrop'
+            ? 'crosshair'
+            : 'grab';
+    };
+    updateCursorStyle();
+
+    let dragMode = null;
+    let lastPt = null;
+    let spaceHeld = false;
+
+    const normCoord = (e) => {
+      const r = mainCanvas.getBoundingClientRect();
+      return [
+        clampVal((e.clientX - r.left) / Math.max(1, r.width), 0, 1),
+        clampVal((e.clientY - r.top) / Math.max(1, r.height), 0, 1),
+      ];
+    };
+
+    mainCanvas.addEventListener('pointermove', (e) => {
+      const [nx, ny] = normCoord(e);
+      drawBrushOverlay(nx, ny);
+      if (!dragMode) return;
+      const dx = nx - lastPt[0];
+      const dy = ny - lastPt[1];
+      lastPt = [nx, ny];
+
+      if (dragMode === 'paint') {
+        strokeQueue.push([nx, ny]);
+        flushStrokeQueue();
+      } else if (dragMode === 'orbit') {
+        const nextYaw = (((ws.yaw + dx * 260 + 180) % 360) + 360) % 360 - 180;
+        const nextPitch = clampVal(ws.pitch + dy * 150, -45, 65);
+        ws.yaw = Math.round(nextYaw);
+        ws.pitch = Math.round(nextPitch);
+        rpc('workshop_view', { yaw: ws.yaw, pitch: ws.pitch }).then((r) => {
+          ws.rev = r.rev;
+          const yEl = $('wsYawSlider');
+          const pEl = $('wsPitchSlider');
+          if (yEl) yEl.value = String(ws.yaw);
+          if (pEl) pEl.value = String(ws.pitch);
+          refreshWorkshopCanvas();
+        });
+      } else if (dragMode === 'panPhoto') {
+        const sz = ws.res || 360;
+        state.refPhoto.panX += dx * sz;
+        state.refPhoto.panY += dy * sz;
+        drawRefPhotoCanvas();
+      } else if (dragMode === 'move3d') {
+        const kind = state.wsLayerKind;
+        const idx = state.wsSelected3d[kind] || 0;
+        rpc('workshop_place_layer', { group: kind, index: idx, dx, dy }).then((nextState) => {
+          state.workshop = nextState;
+          refreshWorkshopCanvas();
+        });
+      }
+    });
+
+    mainCanvas.addEventListener('pointerleave', () => drawBrushOverlay(null, null));
+
+    mainCanvas.addEventListener('pointerdown', async (e) => {
+      const [nx, ny] = normCoord(e);
+      lastPt = [nx, ny];
+      mainCanvas.setPointerCapture(e.pointerId);
+
+      // Right-click, Middle-click, Alt+click, or Space+click always orbits 3D camera!
+      if (e.button === 1 || e.button === 2 || e.altKey || spaceHeld || state.wsTool === 'orbit') {
+        e.preventDefault();
+        dragMode = 'orbit';
+        return;
+      }
+
+      if (state.wsTool === 'eyedrop') {
+        // Sample reference photo if opaque under cursor and model faded, else sample rendered 3D cat
+        if (state.refPhoto.img && state.refPhoto.modelOpacity < 50) {
+          const refCtx = refCanvas.getContext('2d');
+          const px = refCtx.getImageData(Math.floor(nx * refCanvas.width), Math.floor(ny * refCanvas.height), 1, 1).data;
+          if (px[3] > 16) {
+            const hex = '#' + [px[0], px[1], px[2]].map((c) => c.toString(16).padStart(2, '0')).join('');
+            state.brush.color = hex;
+            state.wsTool = 'brush';
+            renderCurrentPage();
+            toast(`已吸取参考图颜色 ${hex}`);
+            return;
+          }
+        }
+        const res = await rpc('workshop_eyedrop', { x: nx, y: ny });
+        if (res.color) {
+          state.brush.color = res.color;
+          state.wsTool = 'brush';
+          renderCurrentPage();
+          toast(`已吸取模型颜色 ${res.color}`);
+        } else {
+          toast('请点击猫咪模型上有颜色的区域');
+        }
+        return;
+      }
+
+      if (state.wsTool === 'move') {
+        if (state.refPhoto.img && state.wsTab !== 'layers3d') {
+          dragMode = 'panPhoto';
+        } else {
+          await rpc('workshop_snapshot');
+          dragMode = 'move3d';
+        }
+        return;
+      }
+
+      if (state.wsTool === 'brush' || state.wsTool === 'erase') {
+        dragMode = 'paint';
+        strokeQueue = [];
+        try {
+          const res = await rpc('workshop_stroke_begin', {
+            x: nx,
+            y: ny,
+            color: state.brush.color,
+            radius: state.brush.radius,
+            hardness: state.brush.hardness,
+            opacity: state.brush.opacity,
+            erase: state.wsTool === 'erase',
+            mirror: state.brush.mirror,
+          });
+          ws.rev = res.rev;
+          refreshWorkshopCanvas();
+        } catch (err) {
+          dragMode = null;
+          toast(err.message);
+        }
+      }
+    });
+
+    const endPointer = async () => {
+      if (!dragMode) return;
+      const prevMode = dragMode;
+      dragMode = null;
+      if (prevMode === 'paint') {
+        await flushStrokeQueue();
+        try {
+          state.workshop = await rpc('workshop_stroke_end');
+          updateWorkshopHistoryButtons();
+          if (state.wsTab === 'paint') renderWorkshopInspector();
+        } catch { /* ignore */ }
+      } else if (prevMode === 'move3d' && state.wsTab === 'layers3d') {
+        renderWorkshopInspector();
+      }
+    };
+    mainCanvas.addEventListener('pointerup', endPointer);
+    mainCanvas.addEventListener('pointercancel', endPointer);
+    mainCanvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    // Wheel zooms brush radius when Shift held, else orbits yaw
+    mainCanvas.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      if (e.shiftKey) {
+        state.brush.radius = clampVal(Math.round((state.brush.radius - e.deltaY * 0.02) * 2) / 2, 0.5, 32);
+        const [nx, ny] = normCoord(e);
+        drawBrushOverlay(nx, ny);
+        if (state.wsTab === 'paint') renderWorkshopInspector();
+      } else {
+        ws.yaw = Math.round((((ws.yaw - e.deltaX * 0.4 - e.deltaY * 0.25 + 180) % 360) + 360) % 360 - 180);
+        rpc('workshop_view', { yaw: ws.yaw }).then((r) => {
+          ws.rev = r.rev;
+          const yEl = $('wsYawSlider');
+          if (yEl) yEl.value = String(ws.yaw);
+          refreshWorkshopCanvas();
+        });
+      }
+    }, { passive: false });
+
+    const tools = [
+      ['brush', 'brush', '画笔'],
+      ['erase', 'erase', '橡皮'],
+      ['eyedrop', 'eyedrop', '吸管'],
+      ['orbit', 'orbit', '视角'],
+      ['move', 'move', '移动'],
+    ];
+    const toolBar = h(
+      'div',
+      { class: 'ws-pill-bar' },
+      tools.map(([id, ico, label]) =>
+        h('button', {
+          type: 'button',
+          class: 'tool-btn' + (state.wsTool === id ? ' active' : ''),
+          onClick: () => {
+            state.wsTool = id;
+            renderCurrentPage();
+          },
+        }, iconSvg(ico), label)
+      )
+    );
+
+    const historyBar = h(
+      'div',
+      { class: 'ws-pill-bar' },
+      h('button', {
+        id: 'wsBtnUndo',
+        type: 'button',
+        class: 'tool-btn',
+        disabled: !ws.can_undo,
+        title: '撤销 (Cmd/Ctrl+Z)',
+        onClick: async () => {
+          state.workshop = await rpc('workshop_undo');
+          renderCurrentPage();
+        },
+      }, iconSvg('undo'), '撤销'),
+      h('button', {
+        id: 'wsBtnRedo',
+        type: 'button',
+        class: 'tool-btn',
+        disabled: !ws.can_redo,
+        title: '重做 (Cmd/Ctrl+Shift+Z)',
+        onClick: async () => {
+          state.workshop = await rpc('workshop_redo');
+          renderCurrentPage();
+        },
+      }, iconSvg('redo'), '重做'),
+      h('button', {
+        type: 'button',
+        class: 'tool-btn' + (!ws.show_parts ? ' active' : ''),
+        title: '暂时隐藏配饰以便涂抹下方毛色',
+        onClick: async () => {
+          const r = await rpc('workshop_view', { show_parts: !ws.show_parts });
+          ws.show_parts = r.show_parts;
+          ws.rev = r.rev;
+          renderCurrentPage();
+        },
+      }, ws.show_parts ? '配饰可见' : '穿透配饰'),
+      h('button', {
+        type: 'button',
+        class: 'tool-btn',
+        onClick: () => {
+          state.wsDarkStage = !state.wsDarkStage;
+          $('wsViewport')?.classList.toggle('dark-stage', state.wsDarkStage);
+        },
+      }, '底色')
+    );
+
+    const poses = ['站立', '坐姿', '招牌', '伸懒腰', '趴下', '睡觉', '行走'];
+    const poseSeg = h(
+      'div',
+      { class: 'segmented' },
+      poses.map((label, idx) =>
+        h('button', {
+          type: 'button',
+          class: ws.pose === idx ? 'active' : '',
+          onClick: async () => {
+            const r = await rpc('workshop_view', { pose: idx });
+            ws.pose = r.pose;
+            ws.rev = r.rev;
+            renderCurrentPage();
+          },
+        }, label)
+      )
+    );
+
+    const quickAngles = [
+      ['正面', 0, 22], ['斜侧', 45, 22], ['侧面', 90, 20],
+      ['背面', 180, 22], ['仰视下巴/肚皮', 0, -32], ['俯视背部', 25, 56],
+    ];
+
+    const stageCard = h(
+      'div',
+      { class: 'ws-stage-card' },
+      h(
+        'div',
+        { id: 'wsViewport', class: 'ws-viewport' + (state.wsDarkStage ? ' dark-stage' : '') },
+        h('div', { class: 'ws-floating-top' }, toolBar, historyBar),
+        h('div', { class: 'ws-canvas-box' }, refCanvas, mainCanvas, overlayCanvas),
+        h(
+          'div',
+          { class: 'ws-hint-banner' },
+          state.wsTool === 'brush' || state.wsTool === 'erase'
+            ? '左键在模型表面直接绘制 · 右键拖动（或按住 Alt）旋转 3D 视角 · Shift+滚轮调笔刷大小'
+            : '左键拖动旋转视角 · 可随时切换下方姿态检查各动作接缝'
+        )
+      ),
+      h(
+        'div',
+        { class: 'ws-bottom-bar' },
+        h('div', { class: 'ws-bar-row' }, h('span', { style: 'font-size:12px;color:var(--text-secondary)' }, '涂装姿态：'), poseSeg),
+        h(
+          'div',
+          { class: 'ws-bar-row' },
+          quickAngles.map(([label, y, p]) =>
+            h('button', {
+              type: 'button',
+              class: 'btn btn-soft',
+              style: 'padding:3px 8px;font-size:11.5px',
+              onClick: async () => {
+                const r = await rpc('workshop_view', { yaw: y, pitch: p });
+                ws.yaw = r.yaw;
+                ws.pitch = r.pitch;
+                ws.rev = r.rev;
+                renderCurrentPage();
+              },
+            }, label)
+          ),
+          h('span', { style: 'font-size:11.5px;color:var(--text-secondary);margin-left:auto' }, '水平'),
+          h('input', {
+            id: 'wsYawSlider',
+            type: 'range',
+            min: -180,
+            max: 180,
+            value: ws.yaw,
+            style: 'max-width:95px',
+            onInput: (e) => {
+              ws.yaw = Number(e.target.value);
+              rpc('workshop_view', { yaw: ws.yaw }).then((r) => { ws.rev = r.rev; refreshWorkshopCanvas(); });
+            },
+          }),
+          h('span', { style: 'font-size:11.5px;color:var(--text-secondary)' }, '俯仰'),
+          h('input', {
+            id: 'wsPitchSlider',
+            type: 'range',
+            min: -45,
+            max: 65,
+            value: ws.pitch,
+            style: 'max-width:80px',
+            onInput: (e) => {
+              ws.pitch = Number(e.target.value);
+              rpc('workshop_view', { pitch: ws.pitch }).then((r) => { ws.rev = r.rev; refreshWorkshopCanvas(); });
+            },
+          })
+        ),
+        h(
+          'div',
+          { class: 'ws-bar-row' },
+          h('button', {
+            type: 'button',
+            class: 'btn btn-quiet btn-sm',
+            onClick: () => $('fileRefPhoto').click(),
+          }, state.refPhoto.img ? '更换参考图' : [iconSvg('plus'), '垫底参考图描摹']),
+          state.refPhoto.img && [
+            h('span', { style: 'font-size:11.5px;color:var(--text-secondary)' }, '图缩放'),
+            h('input', {
+              type: 'range', min: 20, max: 280, value: state.refPhoto.zoom, style: 'max-width:80px',
+              onInput: (e) => { state.refPhoto.zoom = Number(e.target.value); drawRefPhotoCanvas(); },
+            }),
+            h('span', { style: 'font-size:11.5px;color:var(--text-secondary)' }, '模型不透明度'),
+            h('input', {
+              type: 'range', min: 15, max: 100, value: state.refPhoto.modelOpacity, style: 'max-width:80px',
+              onInput: (e) => { state.refPhoto.modelOpacity = Number(e.target.value); drawRefPhotoCanvas(); },
+            }),
+            h('button', {
+              type: 'button', class: 'btn btn-soft', style: 'padding:2px 7px;font-size:11.5px',
+              onClick: () => { state.refPhoto.img = null; renderCurrentPage(); },
+            }, '移除参考图'),
+          ]
+        )
+      )
+    );
+
+    // Right Inspector
+    const nameInput = h('input', {
+      type: 'text',
+      class: 'text-box',
+      style: 'flex:1;font-weight:600',
+      maxlength: 40,
+      value: ws.cat.name,
+      placeholder: '角色名称',
+    });
+    nameInput.addEventListener('change', async () => {
+      ws.cat.name = Array.from(nameInput.value.trim()).slice(0, 40).join('') || '未命名喵';
+      try {
+        state.workshop = await rpc('workshop_update_cat', { cat: ws.cat, push_undo: true });
+      } catch (e) { toast(e.message); }
+    });
+
+    const skinPicker = h('select', { class: 'mac-select', title: '切换要编辑的角色' });
+    state.skins.forEach((sk) => {
+      const opt = h('option', { value: sk.index }, sk.name);
+      if (ws.source_index === sk.index) opt.selected = true;
+      skinPicker.append(opt);
+    });
+    skinPicker.addEventListener('change', async () => {
+      state.workshop = await rpc('workshop_load', { index: Number(skinPicker.value) });
+      renderCurrentPage();
+    });
+
+    const subTabs = h(
+      'div',
+      { class: 'segmented', style: 'width:100%;display:grid;grid-template-columns:repeat(4,1fr)' },
+      [['paint', '3D 涂装'], ['shape', '造型比例'], ['layers3d', '花纹配饰'], ['json', 'JSON']].map(([id, label]) =>
+        h('button', {
+          type: 'button',
+          class: state.wsTab === id ? 'active' : '',
+          onClick: () => {
+            state.wsTab = id;
+            renderWorkshopInspector();
+          },
+        }, label)
+      )
+    );
+
+    const inspector = h(
+      'div',
+      { class: 'ws-inspector' },
+      h(
+        'div',
+        { class: 'ws-inspector-head' },
+        h('div', { style: 'display:flex;gap:6px;align-items:center' }, skinPicker, nameInput),
+        subTabs
+      ),
+      h('div', { id: 'wsInspectorBody', class: 'ws-inspector-body' })
+    );
+
+    const shell = h('div', { class: 'workshop-shell' }, stageCard, inspector);
+    setTimeout(() => {
+      renderWorkshopInspector();
+      refreshWorkshopCanvas();
+    }, 0);
+    return [shell];
+  }
+
+  function updateWorkshopHistoryButtons() {
+    const ws = state.workshop;
+    if (!ws) return;
+    const u = $('wsBtnUndo');
+    const r = $('wsBtnRedo');
+    if (u) u.disabled = !ws.can_undo;
+    if (r) r.disabled = !ws.can_redo;
+  }
+
+  function wsMiniSlider(label, getVal, min, max, step, onEdit, onStart = null) {
+    const range = h('input', { type: 'range', min, max, step });
+    const num = h('input', { type: 'text', class: 'num-box', style: 'width:54px' });
+    const sync = (v) => {
+      range.value = String(v);
+      if (document.activeElement !== num) num.value = formatNum(v, false);
+    };
+    sync(getVal());
+    if (onStart) range.addEventListener('pointerdown', onStart);
+    range.addEventListener('input', () => {
+      const v = Math.round(Number(range.value) * 100) / 100;
+      num.value = formatNum(v, false);
+      onEdit(v, false);
+    });
+    num.addEventListener('focus', () => { if (onStart) onStart(); });
+    num.addEventListener('change', () => {
+      const parsed = parseCleanNumber(num.value);
+      if (Number.isFinite(parsed)) {
+        const v = clampVal(Math.round(parsed * 100) / 100, min, max);
+        sync(v);
+        onEdit(v, true);
+      } else {
+        sync(getVal());
+      }
+    });
+    return h('div', { class: 'compact-row' }, h('span', {}, label), range, num);
+  }
+
+  function renderWorkshopInspector() {
+    const box = $('wsInspectorBody');
+    const ws = state.workshop;
+    if (!box || !ws) return;
+    box.replaceChildren();
+
+    if (state.wsTab === 'paint') {
+      // Brush settings
+      const colorPicker = h('input', {
+        type: 'color',
+        value: state.brush.color,
+        onInput: (e) => {
+          state.brush.color = e.target.value;
+          state.wsTool = 'brush';
+        },
+      });
+      const swatchEls = SWATCHES.map((hex) =>
+        h('button', {
+          type: 'button',
+          class: 'swatch' + (state.brush.color.toLowerCase() === hex ? ' active' : ''),
+          style: `background:${hex}`,
+          title: hex,
+          onClick: () => {
+            state.brush.color = hex;
+            colorPicker.value = hex;
+            if (state.wsTool !== 'brush' && state.wsTool !== 'erase') state.wsTool = 'brush';
+            renderWorkshopInspector();
+          },
+        })
+      );
+
+      box.append(
+        h('div', { class: 'ws-group-title' }, h('span', {}, '笔刷颜色与色板')),
+        h('div', { class: 'swatches' }, h('label', { class: 'color-chip-input' }, colorPicker, h('span', {}, '自定义')), swatchEls),
+        h('div', { class: 'ws-group-title' }, h('span', {}, '3D 画笔参数')),
+        wsMiniSlider('笔刷大小', () => state.brush.radius, 0.5, 32, 0.5, (v) => { state.brush.radius = v; }),
+        wsMiniSlider('边缘硬度', () => state.brush.hardness, 0, 0.95, 0.05, (v) => { state.brush.hardness = v; }),
+        wsMiniSlider('笔刷浓度', () => state.brush.opacity, 0.05, 1.0, 0.05, (v) => { state.brush.opacity = v; }),
+        h(
+          'div',
+          { style: 'display:flex;align-items:center;justify-content:space-between;padding:6px 0' },
+          h('span', {}, '左右对称镜像绘制 (X-Mirror)'),
+          (() => {
+            const chk = h('input', { type: 'checkbox' });
+            chk.checked = state.brush.mirror;
+            chk.addEventListener('change', () => { state.brush.mirror = chk.checked; });
+            return h('label', { class: 'switch' }, chk, h('span', { class: 'switch-track' }));
+          })()
+        )
+      );
+
+      // Multi-Layer Stack
+      const addLayerBtn = h('button', {
+        type: 'button',
+        class: 'btn btn-quiet btn-sm',
+        onClick: async () => {
+          try {
+            state.workshop = await rpc('workshop_layer_op', { op: 'add' });
+            renderWorkshopInspector();
+            updateWorkshopHistoryButtons();
+          } catch (e) { toast(e.message); }
+        },
+      }, iconSvg('plus'), '新建图层');
+
+      box.append(h('div', { class: 'ws-group-title' }, h('span', {}, `涂装图层（${ws.layers.length} / 16）`), addLayerBtn));
+
+      const list = h('div', { class: 'layer-list' });
+      [...ws.layers].reverse().forEach((layer) => {
+        const isAct = layer.index === ws.active_layer;
+        list.append(
+          h(
+            'div',
+            {
+              class: 'layer-row' + (isAct ? ' active' : ''),
+              onClick: async () => {
+                state.workshop = await rpc('workshop_layer_op', { op: 'select', index: layer.index });
+                renderWorkshopInspector();
+              },
+            },
+            h('button', {
+              type: 'button',
+              class: 'layer-eye',
+              title: layer.visible ? '隐藏此层' : '显示此层',
+              onClick: async (e) => {
+                e.stopPropagation();
+                state.workshop = await rpc('workshop_layer_op', { op: 'toggle', index: layer.index });
+                renderWorkshopInspector();
+                refreshWorkshopCanvas();
+              },
+            }, iconSvg(layer.visible ? 'eye' : 'eyeOff')),
+            h('span', { class: 'layer-title' }, layer.name + (layer.empty ? '（空）' : '')),
+            h('span', { style: 'font-size:11px;color:var(--text-secondary)' }, `${Math.round(layer.opacity * 100)}%`)
+          )
+        );
+      });
+      box.append(list);
+
+      const curLayer = ws.layers[ws.active_layer];
+      if (curLayer) {
+        box.append(
+          h('div', { class: 'ws-group-title' }, h('span', {}, `当前层设置：${curLayer.name}`)),
+          wsMiniSlider(
+            '图层透明度',
+            () => curLayer.opacity,
+            0,
+            1,
+            0.05,
+            async (v) => {
+              state.workshop = await rpc('workshop_layer_op', { op: 'opacity', index: curLayer.index, opacity: v });
+              refreshWorkshopCanvas();
+            },
+            () => rpc('workshop_snapshot')
+          ),
+          h(
+            'div',
+            { style: 'display:flex;flex-wrap:wrap;gap:5px;margin-top:6px' },
+            h('button', {
+              type: 'button', class: 'btn btn-quiet btn-sm',
+              onClick: async () => {
+                const n = prompt('重命名图层：', curLayer.name);
+                if (n && n.trim()) {
+                  state.workshop = await rpc('workshop_layer_op', { op: 'rename', index: curLayer.index, name: n });
+                  renderWorkshopInspector();
+                }
+              },
+            }, '重命名'),
+            h('button', {
+              type: 'button', class: 'btn btn-quiet btn-sm',
+              disabled: curLayer.index + 1 >= ws.layers.length,
+              onClick: async () => {
+                state.workshop = await rpc('workshop_layer_op', { op: 'move_up', index: curLayer.index });
+                renderWorkshopInspector();
+                refreshWorkshopCanvas();
+              },
+            }, iconSvg('up'), '上移'),
+            h('button', {
+              type: 'button', class: 'btn btn-quiet btn-sm',
+              disabled: curLayer.index === 0,
+              onClick: async () => {
+                state.workshop = await rpc('workshop_layer_op', { op: 'move_down', index: curLayer.index });
+                renderWorkshopInspector();
+                refreshWorkshopCanvas();
+              },
+            }, iconSvg('down'), '下移'),
+            h('button', {
+              type: 'button', class: 'btn btn-quiet btn-sm',
+              disabled: curLayer.index === 0,
+              onClick: async () => {
+                state.workshop = await rpc('workshop_layer_op', { op: 'merge_down', index: curLayer.index });
+                renderWorkshopInspector();
+                refreshWorkshopCanvas();
+              },
+            }, '向下合并'),
+            h('button', {
+              type: 'button', class: 'btn btn-quiet btn-sm',
+              onClick: async () => {
+                state.workshop = await rpc('workshop_layer_op', { op: 'clear', index: curLayer.index });
+                renderWorkshopInspector();
+                refreshWorkshopCanvas();
+              },
+            }, '清空本层'),
+            h('button', {
+              type: 'button', class: 'btn btn-quiet btn-sm btn-danger',
+              disabled: ws.layers.length <= 1,
+              onClick: async () => {
+                state.workshop = await rpc('workshop_layer_op', { op: 'delete', index: curLayer.index });
+                renderWorkshopInspector();
+                refreshWorkshopCanvas();
+              },
+            }, '删除层')
+          )
+        );
+      }
+    } else if (state.wsTab === 'shape') {
+      const cat = ws.cat;
+      const syncCat = async (pushUndo = false) => {
+        try {
+          state.workshop = await rpc('workshop_update_cat', { cat, push_undo: pushUndo });
+          updateWorkshopHistoryButtons();
+          refreshWorkshopCanvas();
+        } catch (e) { toast(e.message); }
+      };
+      const snapStart = () => { rpc('workshop_snapshot').then(() => updateWorkshopHistoryButtons()); };
+
+      const colorChip = (key, title) => {
+        const inp = h('input', {
+          type: 'color',
+          value: cat[key] || '#ffffff',
+          onPointerDown: snapStart,
+          onInput: (e) => { cat[key] = e.target.value; syncCat(false); },
+        });
+        return h('label', { class: 'color-chip-input' }, inp, h('span', {}, title));
+      };
+
+      const styleSel = h('select', { class: 'mac-select' });
+      [['classic', '通用骨架 (Classic)'], ['black', '小黑喵骨架 (Black)'], ['columbia', '哥伦比亚长发 (Columbia)'], ['sesame', '芝麻酥圆润 (Sesame)']].forEach(([v, l]) => {
+        const o = h('option', { value: v }, l);
+        if (cat.style === v) o.selected = true;
+        styleSel.append(o);
+      });
+      styleSel.addEventListener('change', () => { cat.style = styleSel.value; syncCat(true); renderWorkshopInspector(); });
+
+      const earSel = h('select', { class: 'mac-select' });
+      [['pointed', '尖耳'], ['round', '圆耳'], ['folded', '折耳']].forEach(([v, l]) => {
+        const o = h('option', { value: v }, l);
+        if (cat.ear_shape === v) o.selected = true;
+        earSel.append(o);
+      });
+      earSel.addEventListener('change', () => { cat.ear_shape = earSel.value; syncCat(true); });
+
+      box.append(
+        h('div', { class: 'ws-group-title' }, h('span', {}, '骨架风格与基础配色')),
+        h('div', { style: 'display:flex;justify-content:space-between;align-items:center;margin-bottom:6px' }, h('span', {}, '角色基底骨架'), styleSel),
+        h(
+          'div',
+          { style: 'display:flex;flex-wrap:wrap;gap:6px' },
+          colorChip('fur', '毛色'),
+          colorChip('eye', '眼色'),
+          colorChip('edge', '描边'),
+          cat.style === 'columbia' && colorChip('hair', '发色'),
+          cat.style === 'columbia' && colorChip('accent', '发尾渐变')
+        ),
+        wsMiniSlider('指针缩放', () => cat.cursor_scale, 0.75, 1.0, 0.01, (v) => { cat.cursor_scale = v; syncCat(false); }, snapStart),
+        h('div', { class: 'ws-group-title' }, h('span', {}, '可选局部配色')),
+        ...[['pupil', '瞳孔', '#18141c'], ['shine', '高光', '#fff8ee'], ['socks', '爪尖袜套', '#fff5e3'], ['inner', '耳内绒毛', '#f6a6a6'], ['tip', '尾尖毛色', '#fff5e3']].map(([k, title, defHex]) => {
+          const chk = h('input', { type: 'checkbox' });
+          chk.checked = cat[k] != null;
+          chk.addEventListener('change', () => {
+            cat[k] = chk.checked ? defHex : null;
+            syncCat(true);
+            renderWorkshopInspector();
+          });
+          return h(
+            'div',
+            { style: 'display:flex;align-items:center;justify-content:space-between;padding:3px 0' },
+            h('label', { style: 'display:flex;align-items:center;gap:6px;cursor:pointer' }, chk, h('span', {}, title)),
+            cat[k] != null && colorChip(k, cat[k])
+          );
+        }),
+        h('div', { class: 'ws-group-title' }, h('span', {}, '头部与五官')),
+        wsMiniSlider('头部宽度', () => cat.head[0], 11, 33, 0.1, (v) => { cat.head[0] = v; syncCat(false); }, snapStart),
+        wsMiniSlider('头部高度', () => cat.head[1], 9, 27, 0.1, (v) => { cat.head[1] = v; syncCat(false); }, snapStart),
+        wsMiniSlider('头部深度', () => cat.head[2], 9, 30, 0.1, (v) => { cat.head[2] = v; syncCat(false); }, snapStart),
+        wsMiniSlider('眼距偏移', () => cat.eyes[0], 2, 18, 0.05, (v) => { cat.eyes[0] = v; syncCat(false); }, snapStart),
+        wsMiniSlider('眼睛高低', () => cat.eyes[1], -10, 14, 0.05, (v) => { cat.eyes[1] = v; syncCat(false); }, snapStart),
+        wsMiniSlider('眼睛大小', () => cat.eyes[2], 0.8, 13, 0.05, (v) => { cat.eyes[2] = v; syncCat(false); }, snapStart),
+        wsMiniSlider('眼线粗细', () => cat.eyes[3], 0.3, 6, 0.05, (v) => { cat.eyes[3] = v; syncCat(false); }, snapStart),
+        h('div', { class: 'ws-group-title' }, h('span', {}, '耳朵造型'), earSel),
+        wsMiniSlider('耳根横向', () => cat.ear[0], 2, 25, 0.1, (v) => { cat.ear[0] = v; syncCat(false); }, snapStart),
+        wsMiniSlider('耳根高度', () => cat.ear[1], -5, 24, 0.1, (v) => { cat.ear[1] = v; syncCat(false); }, snapStart),
+        wsMiniSlider('耳根半宽', () => cat.ear[2], 1, 13, 0.1, (v) => { cat.ear[2] = v; syncCat(false); }, snapStart),
+        wsMiniSlider('耳尖外扩', () => cat.ear[3], 0, 34, 0.1, (v) => { cat.ear[3] = v; syncCat(false); }, snapStart),
+        wsMiniSlider('耳尖高度', () => cat.ear[4], 6, 38, 0.1, (v) => { cat.ear[4] = v; syncCat(false); }, snapStart),
+        wsMiniSlider('耳廓圆润', () => cat.ear[5], 0.3, 8, 0.05, (v) => { cat.ear[5] = v; syncCat(false); }, snapStart),
+        h('div', { class: 'ws-group-title' }, h('span', {}, '躯干、四肢与尾巴')),
+        wsMiniSlider('臀围半径', () => cat.body[0], 8, 25, 0.1, (v) => { cat.body[0] = v; syncCat(false); }, snapStart),
+        wsMiniSlider('胸围半径', () => cat.body[1], 8, 25, 0.1, (v) => { cat.body[1] = v; syncCat(false); }, snapStart),
+        wsMiniSlider('身高比例', () => cat.height, 0.65, 1.4, 0.01, (v) => { cat.height = v; syncCat(false); }, snapStart),
+        wsMiniSlider('腿部粗细', () => cat.leg, 0.55, 1.65, 0.01, (v) => { cat.leg = v; syncCat(false); }, snapStart),
+        wsMiniSlider('爪子大小', () => cat.paw, 0.55, 1.75, 0.01, (v) => { cat.paw = v; syncCat(false); }, snapStart),
+        wsMiniSlider('尾巴长度', () => cat.tail[0], 0, 90, 0.5, (v) => { cat.tail[0] = v; syncCat(false); }, snapStart),
+        wsMiniSlider('尾根粗细', () => cat.tail[1], 0.5, 10, 0.05, (v) => { cat.tail[1] = v; syncCat(false); }, snapStart),
+        wsMiniSlider('尾尖粗细', () => cat.tail[2], 0.5, 10, 0.05, (v) => { cat.tail[2] = v; syncCat(false); }, snapStart)
+      );
+    } else if (state.wsTab === 'layers3d') {
+      const cat = ws.cat;
+      const kind = state.wsLayerKind;
+      const list = cat[kind];
+      state.wsSelected3d[kind] = clampVal(state.wsSelected3d[kind] || 0, 0, Math.max(0, list.length - 1));
+      const curIdx = state.wsSelected3d[kind];
+      const item = list[curIdx] || null;
+      const snapStart = () => { rpc('workshop_snapshot').then(() => updateWorkshopHistoryButtons()); };
+      const syncCat = async (pushUndo = false) => {
+        state.workshop = await rpc('workshop_update_cat', { cat, push_undo: pushUndo });
+        updateWorkshopHistoryButtons();
+        refreshWorkshopCanvas();
+      };
+
+      const switchSeg = h(
+        'div',
+        { class: 'segmented', style: 'margin-bottom:8px' },
+        [['marks', `椭球花纹 (${cat.marks.length})`], ['parts', `立体配饰 (${cat.parts.length})`]].map(([id, label]) =>
+          h('button', {
+            type: 'button',
+            class: kind === id ? 'active' : '',
+            onClick: () => { state.wsLayerKind = id; renderWorkshopInspector(); },
+          }, label)
+        )
+      );
+
+      const addPreset = async (preset) => {
+        try {
+          state.workshop = await rpc('workshop_add_preset', { kind: preset });
+          const targetKind = preset === 'mark' ? 'marks' : 'parts';
+          state.wsLayerKind = targetKind;
+          state.wsSelected3d[targetKind] = state.workshop.cat[targetKind].length - 1;
+          renderWorkshopInspector();
+          refreshWorkshopCanvas();
+        } catch (e) { toast(e.message); }
+      };
+
+      box.append(
+        switchSeg,
+        h(
+          'div',
+          { style: 'display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px' },
+          kind === 'marks'
+            ? h('button', { type: 'button', class: 'btn btn-quiet btn-sm', onClick: () => addPreset('mark') }, iconSvg('plus'), '新建椭球花纹')
+            : [
+                h('button', { type: 'button', class: 'btn btn-quiet btn-sm', onClick: () => addPreset('part') }, iconSvg('plus'), '新建配饰'),
+                h('button', { type: 'button', class: 'btn btn-quiet btn-sm', onClick: () => addPreset('bowtie') }, iconSvg('plus'), '蝴蝶结'),
+                h('button', { type: 'button', class: 'btn btn-quiet btn-sm', onClick: () => addPreset('collar') }, iconSvg('plus'), '铃铛项圈'),
+              ]
+        )
+      );
+
+      if (!list.length) {
+        box.append(h('p', { class: 'section-foot' }, kind === 'marks' ? '暂无椭球花纹（也可直接在“3D 涂装”标签页用画笔手绘任意图案）。' : '暂无立体配饰，点击上方按钮添加。'));
+      } else {
+        const listEl = h('div', { class: 'layer-list', style: 'max-height:132px;overflow-y:auto' });
+        list.forEach((entry, i) => {
+          listEl.append(
+            h(
+              'div',
+              {
+                class: 'layer-row' + (i === curIdx ? ' active' : ''),
+                onClick: () => { state.wsSelected3d[kind] = i; renderWorkshopInspector(); },
+              },
+              h('span', { class: 'swatch', style: `width:14px;height:14px;background:${entry.color}` }),
+              h('span', { class: 'layer-title' }, `${kind === 'marks' ? '花纹' : '配饰'} ${i + 1}`),
+              h('span', { style: 'font-size:11px;color:var(--text-secondary)' }, BONES[entry.bone] || entry.bone)
+            )
+          );
+        });
+        box.append(listEl);
+
+        if (item) {
+          item.rotate = item.rotate || [0, 0, 0];
+          const boneSel = h('select', { class: 'mac-select' });
+          Object.entries(BONES).forEach(([bk, bl]) => {
+            const o = h('option', { value: bk }, bl);
+            if (item.bone === bk) o.selected = true;
+            boneSel.append(o);
+          });
+          boneSel.addEventListener('change', () => { item.bone = boneSel.value; syncCat(true); renderWorkshopInspector(); });
+
+          const colInp = h('input', {
+            type: 'color',
+            value: item.color,
+            onPointerDown: snapStart,
+            onInput: (e) => { item.color = e.target.value; syncCat(false); },
+          });
+
+          box.append(
+            h('div', { class: 'ws-group-title' }, h('span', {}, '附着骨骼与颜色（选“移动”可在画布拖动）')),
+            h(
+              'div',
+              { style: 'display:flex;gap:6px;align-items:center;margin-bottom:6px' },
+              boneSel,
+              h('label', { class: 'color-chip-input' }, colInp, h('span', {}, '颜色')),
+              h('button', {
+                type: 'button', class: 'btn btn-soft', style: 'padding:3px 7px;font-size:11.5px',
+                onClick: () => {
+                  const cp = structuredClone(item);
+                  cp.at[0] += 2;
+                  list.push(cp);
+                  state.wsSelected3d[kind] = list.length - 1;
+                  syncCat(true);
+                  renderWorkshopInspector();
+                },
+              }, '复制'),
+              h('button', {
+                type: 'button', class: 'btn btn-danger', style: 'padding:3px 7px;font-size:11.5px',
+                onClick: () => {
+                  list.splice(curIdx, 1);
+                  syncCat(true);
+                  renderWorkshopInspector();
+                },
+              }, '删除')
+            ),
+            wsMiniSlider('左右 X', () => item.at[0], -50, 50, 0.2, (v) => { item.at[0] = v; syncCat(false); }, snapStart),
+            wsMiniSlider('上下 Y', () => item.at[1], -50, 50, 0.2, (v) => { item.at[1] = v; syncCat(false); }, snapStart),
+            wsMiniSlider('前后 Z', () => item.at[2], -50, 50, 0.2, (v) => { item.at[2] = v; syncCat(false); }, snapStart),
+            wsMiniSlider('半径宽', () => item.r[0], 0.2, 40, 0.1, (v) => { item.r[0] = v; syncCat(false); }, snapStart),
+            wsMiniSlider('半径高', () => item.r[1], 0.2, 40, 0.1, (v) => { item.r[1] = v; syncCat(false); }, snapStart),
+            wsMiniSlider('半径深', () => item.r[2], 0.2, 40, 0.1, (v) => { item.r[2] = v; syncCat(false); }, snapStart),
+            wsMiniSlider('旋转 X°', () => item.rotate[0], -180, 180, 1, (v) => { item.rotate[0] = v; syncCat(false); }, snapStart),
+            wsMiniSlider('旋转 Y°', () => item.rotate[1], -180, 180, 1, (v) => { item.rotate[1] = v; syncCat(false); }, snapStart),
+            wsMiniSlider('旋转 Z°', () => item.rotate[2], -180, 180, 1, (v) => { item.rotate[2] = v; syncCat(false); }, snapStart)
+          );
+        }
+      }
+    } else if (state.wsTab === 'json') {
+      const area = h('textarea', { class: 'json-editor', spellcheck: 'false' }, '正在读取角色 JSON…');
+      rpc('workshop_get_json').then((r) => { area.value = r.json; });
+      box.append(
+        h('div', { class: 'ws-group-title' }, h('span', {}, '角色完整 JSON（含 RLE 压缩的 3D 涂装图层）')),
+        area,
+        h(
+          'div',
+          { style: 'display:flex;gap:6px;margin-top:8px' },
+          h('button', {
+            type: 'button',
+            class: 'btn btn-primary',
+            onClick: async () => {
+              try {
+                state.workshop = await rpc('workshop_set_json', { json: area.value });
+                toast('已解析并应用 JSON 造型');
+                refreshWorkshopCanvas();
+              } catch (e) { toast(e.message); }
+            },
+          }, '应用 JSON 到预览')
+        )
+      );
+    }
+
+    // Bottom persistent save bar inside inspector
+    box.append(
+      h(
+        'div',
+        { style: 'border-top:1px solid var(--line-subtle);margin-top:14px;padding-top:12px;display:grid;gap:6px' },
+        h('button', {
+          type: 'button',
+          class: 'btn btn-ink',
+          style: 'width:100%;padding:7.5px 12px',
+          onClick: async () => {
+            try {
+              const res = await rpc('workshop_save', { as_new: false });
+              state.skins = res.skins;
+              state.skinRev = res.skin_rev;
+              state.settings = res.settings;
+              state.workshop = res.workshop;
+              updateSidebarHeader();
+              toast(`已保存「${state.settings.skin}」并同步到桌面猫`);
+            } catch (e) { toast(e.message); }
+          },
+        }, '保存角色并应用到桌面'),
+        h(
+          'div',
+          { style: 'display:grid;grid-template-columns:1fr 1fr;gap:6px' },
+          h('button', {
+            type: 'button',
+            class: 'btn btn-quiet',
+            onClick: async () => {
+              try {
+                const res = await rpc('workshop_save', { as_new: true });
+                state.skins = res.skins;
+                state.skinRev = res.skin_rev;
+                state.settings = res.settings;
+                state.workshop = res.workshop;
+                updateSidebarHeader();
+                renderCurrentPage();
+                toast(`已另存为新角色「${state.settings.skin}」`);
+              } catch (e) { toast(e.message); }
+            },
+          }, '另存为新角色'),
+          h('button', {
+            type: 'button',
+            class: 'btn btn-quiet',
+            onClick: async () => {
+              try {
+                const res = await rpc('skin_export_json', {});
+                const blob = new Blob([res.json], { type: 'application/json' });
+                const a = document.createElement('a');
+                a.href = URL.createObjectURL(blob);
+                a.download = res.file_name;
+                a.click();
+                setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+              } catch (e) { toast(e.message); }
+            },
+          }, '导出 .json 文件')
+        )
+      )
+    );
+  }
+
+  // --- Page 6: Interactive Pointer Tester & Live 24-Action Gallery ---
+  let pointerCycleTimer = 0;
+
+  async function renderGalleryFrame() {
+    const cvs = $('galleryCanvas');
+    if (!cvs || state.gallery.loadingFrame) return;
+    const { skin, clip, frame } = state.gallery;
+    const rev = skin === 'workshop' ? (state.workshop?.rev || 0) : state.skinRev;
+    state.gallery.loadingFrame = true;
+    try {
+      const buf = await fetchRgba(`/api/gallery/frame?skin=${encodeURIComponent(skin)}&clip=${clip}&frame=${frame}&rev=${rev}`);
+      paintRgbaCanvas(cvs, buf, 288);
+      const bar = $('galleryScrub');
+      const count = (state.clips[clip] && state.clips[clip][0]) || 32;
+      if (bar) {
+        bar.max = String(count - 1);
+        bar.value = String(frame);
+      }
+      const counter = $('galleryCounter');
+      if (counter) counter.textContent = `${String(frame + 1).padStart(2, '0')} / ${String(count).padStart(2, '0')}`;
+    } catch {
+      /* ignore */
+    } finally {
+      state.gallery.loadingFrame = false;
+    }
+  }
+
+  function syncPlayBtnLabel(btn, playing) {
+    if (!btn) return;
+    btn.replaceChildren(iconSvg(playing ? 'pause' : 'play'), document.createTextNode(playing ? '暂停' : '播放'));
+  }
+
+  function buildPlaygroundPage() {
+    clearInterval(pointerCycleTimer);
+    pointerCycleTimer = 0;
+
+    // 1. Live 24-Action Player Card
+    const skinSel = h('select', { class: 'mac-select' });
+    state.skins.forEach((sk) => {
+      const opt = h('option', { value: String(sk.index) }, sk.name);
+      if (state.gallery.skin === String(sk.index)) opt.selected = true;
+      skinSel.append(opt);
+    });
+    const wsOpt = h('option', { value: 'workshop' }, `当前工坊编辑中（${state.workshop?.cat?.name || '猫咪'}）`);
+    if (state.gallery.skin === 'workshop') wsOpt.selected = true;
+    skinSel.append(wsOpt);
+    skinSel.addEventListener('change', () => {
+      state.gallery.skin = skinSel.value;
+      state.gallery.frame = 0;
+      state.gallery.subClock = 0;
+      renderGalleryFrame();
+    });
+
+    const listEl = h('div', { class: 'gallery-list' });
+    GALLERY_ACTIONS.forEach(([title], idx) => {
+      listEl.append(
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'gallery-item' + (state.gallery.clip === idx ? ' active' : ''),
+            onClick: () => {
+              state.gallery.clip = idx;
+              state.gallery.frame = 0;
+              state.gallery.subClock = 0;
+              state.gallery.lastTick = 0;
+              renderCurrentPage();
+            },
+          },
+          h('span', { style: 'opacity:0.6;font-variant-numeric:tabular-nums' }, String(idx + 1).padStart(2, '0')),
+          h('span', { style: 'font-weight:520' }, title)
+        )
+      );
+    });
+
+    const clipMeta = state.clips[state.gallery.clip] || [32, 2.0];
+    const [clipFrames, clipSec] = clipMeta;
+    const [actTitle, actDesc] = GALLERY_ACTIONS[state.gallery.clip];
+
+    const scrub = h('input', {
+      id: 'galleryScrub',
+      type: 'range',
+      min: 0,
+      max: Math.max(0, clipFrames - 1),
+      step: 1,
+      value: state.gallery.frame,
+      style: 'width:100%',
+      onInput: (e) => {
+        state.gallery.playing = false;
+        state.gallery.frame = Number(e.target.value);
+        state.gallery.subClock = 0;
+        syncPlayBtnLabel($('btnGalleryPlay'), false);
+        renderGalleryFrame();
+      },
+    });
+
+    const stepFrame = (delta) => {
+      state.gallery.playing = false;
+      state.gallery.frame = (state.gallery.frame + delta + clipFrames) % clipFrames;
+      state.gallery.subClock = 0;
+      syncPlayBtnLabel($('btnGalleryPlay'), false);
+      renderGalleryFrame();
+    };
+
+    const rateSel = h('select', { class: 'mac-select' });
+    [[0.25, '0.25× 慢放'], [0.5, '0.5×'], [1.0, '1× 原速']].forEach(([v, l]) => {
+      const o = h('option', { value: v }, l);
+      if (state.gallery.rate === v) o.selected = true;
+      rateSel.append(o);
+    });
+    rateSel.addEventListener('change', () => { state.gallery.rate = Number(rateSel.value); });
+
+    const playBtn = h('button', {
+      id: 'btnGalleryPlay',
+      type: 'button',
+      class: 'btn btn-ink',
+      onClick: (e) => {
+        state.gallery.playing = !state.gallery.playing;
+        state.gallery.lastTick = 0;
+        syncPlayBtnLabel(e.currentTarget, state.gallery.playing);
+      },
+    });
+    syncPlayBtnLabel(playBtn, state.gallery.playing);
+
+    const galleryBlock = h(
+      'div',
+      { class: 'section-block' },
+      h('div', { class: 'section-title' }, h('span', {}, '24 种标准动作实时回放'), skinSel),
+      h(
+        'div',
+        { class: 'surface-panel' },
+        h(
+          'div',
+          { class: 'gallery-layout' },
+          listEl,
+          h(
+            'div',
+            { class: 'gallery-player' },
+            h('canvas', { id: 'galleryCanvas', width: 288, height: 288 }),
+            scrub,
+            h(
+              'div',
+              { style: 'display:flex;align-items:center;gap:6px;width:100%' },
+              playBtn,
+              h('button', { type: 'button', class: 'btn btn-quiet', onClick: () => stepFrame(-1) }, '上一帧'),
+              h('button', { type: 'button', class: 'btn btn-quiet', onClick: () => stepFrame(1) }, '下一帧'),
+              rateSel,
+              h('span', { id: 'galleryCounter', style: 'margin-left:auto;font-variant-numeric:tabular-nums;color:var(--text-secondary)' }, `${String(state.gallery.frame + 1).padStart(2, '0')} / ${String(clipFrames).padStart(2, '0')}`)
+            ),
+            h(
+              'div',
+              { style: 'width:100%;padding-top:6px;border-top:1px solid var(--line-subtle)' },
+              h('div', { style: 'font-weight:620;font-size:13.5px' }, `${actTitle}（${clipFrames} 帧 · ${clipSec} 秒）`),
+              h('div', { style: 'font-size:12px;color:var(--text-secondary);margin-top:2px' }, actDesc)
+            )
+          )
+        )
+      )
+    );
+
+    // 2. 12-Cursor + Text Selection + Drag-and-Drop Live Test Bench
+    let curMark = 0;
+    const stateOut = h('span', { style: 'position:absolute;left:14px;top:10px;font-size:12px;color:var(--text-primary);font-weight:600' }, '01 / 12 · 普通');
+    const eventOut = h('span', { style: 'position:absolute;right:14px;bottom:10px;font-size:12px;color:var(--text-secondary);font-variant-numeric:tabular-nums' }, '在此区域移动、按住、拖动或滚动测试桌面猫反应');
+    const pStage = h('div', { class: 'pg-pointer-stage' }, stateOut, h('span', { style: 'color:var(--text-secondary)' }, '把鼠标停在此测试区观察桌面猫与指针衔接'), eventOut);
+
+    let heldStart = null;
+    pStage.addEventListener('pointerdown', (e) => {
+      pStage.setPointerCapture(e.pointerId);
+      heldStart = [e.clientX, e.clientY, e.timeStamp];
+      eventOut.textContent = '按下保持中…';
+    });
+    pStage.addEventListener('pointermove', (e) => {
+      if (heldStart) {
+        const d = Math.round(Math.hypot(e.clientX - heldStart[0], e.clientY - heldStart[1]));
+        eventOut.textContent = `按住拖动 ${d} px`;
+      }
+    });
+    pStage.addEventListener('pointerup', (e) => {
+      if (heldStart) {
+        eventOut.textContent = `松开（按住 ${Math.round(e.timeStamp - heldStart[2])} ms）`;
+        heldStart = null;
+      }
+    });
+    pStage.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      eventOut.textContent = `${e.deltaY < 0 ? '向上滚动' : '向下滚动'} ${Math.round(Math.abs(e.deltaY || e.deltaX))}`;
+    }, { passive: false });
+
+    const pGrid = h('div', { class: 'pg-pointer-grid' });
+    const selectMark = (idx) => {
+      curMark = idx;
+      pStage.style.cursor = POINTER_MARKS[idx][1];
+      stateOut.textContent = `${String(idx + 1).padStart(2, '0')} / 12 · ${POINTER_MARKS[idx][0]}`;
+      Array.from(pGrid.children).forEach((b, i) => b.classList.toggle('btn-ink', i === idx));
+    };
+    POINTER_MARKS.forEach(([name, css], i) => {
+      pGrid.append(
+        h('button', {
+          type: 'button',
+          class: 'btn' + (i === 0 ? ' btn-ink' : ''),
+          style: `cursor:${css};padding:5px 4px;font-size:12px`,
+          onClick: () => {
+            if (pointerCycleTimer) {
+              clearInterval(pointerCycleTimer);
+              pointerCycleTimer = 0;
+              cycleBtn.textContent = '自动轮播 12 种指针';
+            }
+            selectMark(i);
+          },
+        }, name)
+      );
+    });
+
+    const cycleBtn = h('button', {
+      type: 'button',
+      class: 'btn btn-quiet btn-sm',
+      onClick: () => {
+        if (pointerCycleTimer) {
+          clearInterval(pointerCycleTimer);
+          pointerCycleTimer = 0;
+          cycleBtn.textContent = '自动轮播 12 种指针';
+          return;
+        }
+        selectMark(0);
+        cycleBtn.textContent = '停止轮播';
+        pointerCycleTimer = setInterval(() => {
+          if (curMark >= POINTER_MARKS.length - 1) {
+            clearInterval(pointerCycleTimer);
+            pointerCycleTimer = 0;
+            cycleBtn.textContent = '自动轮播 12 种指针';
+            selectMark(0);
+          } else {
+            selectMark(curMark + 1);
+          }
+        }, 2000);
+      },
+    }, '自动轮播 12 种指针');
+
+    const dragCard = h('div', { class: 'pg-drag-card' }, '按住拖动卡片');
+    const dropZone = h('div', { class: 'pg-drop-zone' }, '拖入右侧虚线框，或从系统文件管理器拖入文件测试避让');
+    let cardDrag = null;
+    const insideDrop = (e) => {
+      const r = dropZone.getBoundingClientRect();
+      return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+    };
+    dragCard.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      cardDrag = { x: e.clientX, y: e.clientY, id: e.pointerId };
+      dragCard.setPointerCapture(e.pointerId);
+      dropZone.textContent = '松手放到这里…';
+    });
+    dragCard.addEventListener('pointermove', (e) => {
+      if (!cardDrag || e.pointerId !== cardDrag.id) return;
+      dragCard.style.transform = `translate(${e.clientX - cardDrag.x}px, ${e.clientY - cardDrag.y}px)`;
+      dropZone.classList.toggle('over', insideDrop(e));
+    });
+    dragCard.addEventListener('pointerup', (e) => {
+      if (cardDrag && insideDrop(e)) dropZone.textContent = '已放入卡片，观察松手回弹与停留';
+      dragCard.style.transform = '';
+      dropZone.classList.remove('over');
+      cardDrag = null;
+    });
+    dragCard.addEventListener('lostpointercapture', () => {
+      dragCard.style.transform = '';
+      dropZone.classList.remove('over');
+      cardDrag = null;
+    });
+    dropZone.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+      dropZone.classList.add('over');
+    });
+    dropZone.addEventListener('dragleave', () => dropZone.classList.remove('over'));
+    dropZone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dropZone.classList.remove('over');
+      const n = e.dataTransfer.files.length;
+      dropZone.textContent = n ? `已识别 ${n} 个拖入文件（仅本地计数，不读取文件）` : '已收到拖放内容';
+    });
+
+    const pointerBlock = h(
+      'div',
+      { class: 'section-block' },
+      h('div', { class: 'section-title' }, h('span', {}, '12 种桌面指针、文本划词与拖放实测'), cycleBtn),
+      h(
+        'div',
+        { class: 'surface-panel' },
+        pStage,
+        pGrid,
+        h(
+          'div',
+          { style: 'border-top:1px solid var(--line-subtle);padding:12px 14px 4px;display:flex;flex-direction:column;gap:7px' },
+          h('span', { class: 'row-title' }, '中文输入与跨框划词测试（按住左键选字并拖出输入框观察避让）'),
+          h('input', {
+            type: 'text',
+            class: 'text-box',
+            style: 'width:100%;padding:8px 10px;background:var(--bg-pane)',
+            spellcheck: 'false',
+            value: '小猫正在打盹，试着用鼠标左键从这句话里划选几个字并拖出输入框边界。',
+          })
+        ),
+        h('div', { class: 'pg-drop-row' }, dragCard, dropZone)
+      )
+    );
+
+    setTimeout(renderGalleryFrame, 0);
+    return [h('div', { class: 'playground-wrap' }, galleryBlock, pointerBlock)];
+  }
+
+  // Exact integer-frame + sub-frame remainder playback loop (never jumps backward by 1 frame after seek!)
+  function galleryAnimationLoop(now) {
+    if (state.page === 'playground' && state.gallery.playing && !document.hidden && state.clips.length) {
+      const [count, duration] = state.clips[state.gallery.clip] || [32, 2.0];
+      const frameDur = duration / Math.max(1, count);
+      if (state.gallery.lastTick > 0 && !state.gallery.loadingFrame) {
+        const dt = Math.min(0.08, (now - state.gallery.lastTick) / 1000) * state.gallery.rate;
+        state.gallery.subClock += dt;
+        if (state.gallery.subClock >= frameDur) {
+          const steps = Math.floor(state.gallery.subClock / frameDur);
+          state.gallery.subClock -= steps * frameDur;
+          state.gallery.frame = (state.gallery.frame + steps) % count;
+          renderGalleryFrame();
+        }
+      }
+      state.gallery.lastTick = now;
+    } else {
+      state.gallery.lastTick = 0;
+    }
+    requestAnimationFrame(galleryAnimationLoop);
+  }
+
+  // --- Page Router & Global Shortcuts ---
+  function switchPage(page) {
+    state.page = page;
+    if (page === 'shortcuts') syncDesktop();
+    $('pageContainer').scrollTop = 0;
+    rpc('set_live_preview', { enabled: page === 'playground' }).catch(() => {});
+    document.querySelectorAll('.nav-item').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.page === page);
+    });
+    renderCurrentPage();
+  }
+
+  function renderCurrentPage() {
+    finishRecording();
+    if (!state.settings) return;
+    const q = state.search.trim();
+    const [title, sub] = q
+      ? [`搜索：${q}`, '搜索桌面控制、动作、跟随、气泡与快捷键']
+      : PAGE_META[state.page] || PAGE_META.general;
+    const topEl = $('topbarTitle');
+    if (topEl) topEl.textContent = title;
+
+    const container = $('pageContainer');
+    const isWide = !q && (state.page === 'workshop' || state.page === 'playground');
+    container.classList.toggle('wide-mode', isWide);
+    container.replaceChildren();
+
+    let blocks = [];
+    if (q) {
+      const found = new Set();
+      blocks = [
+        ...buildMotionPage(), ...buildFollowPage(), ...buildClickPage(),
+        ...buildRestPage(), ...buildGeneralPage(), ...buildBubblePage(),
+        ...buildActionsPage(), ...buildShortcutPage(),
+      ].filter((block) => {
+        // Prefer the control next to its parameters over a repeated switch.
+        for (const el of block.querySelectorAll('input[data-setting]')) {
+          if (found.has(el.dataset.setting)) el.closest('.setting-row')?.remove();
+          else found.add(el.dataset.setting);
+        }
+        return block.querySelector('.section-rows')?.children.length;
+      });
+      if (!blocks.length) {
+        blocks = [h('p', { class: 'section-foot', style: 'padding:32px 0;text-align:center' }, '没有找到匹配的设置项')];
+      }
+      container.append(
+        h(
+          'div',
+          { class: 'content-column' },
+          h('div', { class: 'page-intro' }, h('div', {}, h('h2', {}, title), h('p', {}, sub))),
+          ...blocks
+        )
+      );
+      return;
+    }
+
+    if (state.page === 'general') {
+      blocks = buildGeneralPage();
+      container.append(h('div', { class: 'content-column' }, ...blocks));
+    } else if (state.page === 'actions') {
+      container.append(h('div', { class: 'content-column' },
+        h('div', { class: 'page-intro' }, h('div', {}, h('h2', {}, title), h('p', {}, sub))),
+        ...buildActionsPage()
+      ));
+    } else if (state.page === 'shortcuts') {
+      const presets = h('button', { type:'button', class:'link-btn', onClick: usePresetKeys }, '使用推荐组合');
+      container.append(h('div', { class:'content-column' },
+        h('div', {class:'page-intro'}, h('div', {}, h('h2', {}, title), h('p', {}, sub)), presets),
+        ...buildShortcutPage()));
+    } else if (['follow', 'click', 'rest', 'bubbles', 'motion'].includes(state.page)) {
+      if (state.page === 'follow') blocks = buildFollowPage();
+      else if (state.page === 'click') blocks = buildClickPage();
+      else if (state.page === 'bubbles') blocks = buildBubblePage();
+      else if (state.page === 'motion') blocks = buildMotionPage();
+      else blocks = buildRestPage();
+      const resetLink = h('button', { type: 'button', class: 'link-btn', onClick: resetAllToDefault }, '恢复默认设置');
+      container.append(
+        h(
+          'div',
+          { class: 'content-column' },
+          h('div', { class: 'page-intro' }, h('div', {}, h('h2', {}, title), h('p', {}, sub)), resetLink),
+          ...blocks
+        )
+      );
+    } else if (state.page === 'workshop') {
+      container.append(...buildWorkshopPage());
+    } else if (state.page === 'playground') {
+      container.append(...buildPlaygroundPage());
+    }
+  }
+
+  // Global bindings
+  document.querySelectorAll('.nav-item').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (state.search) {
+        state.search = '';
+        $('searchInput').value = '';
+      }
+      switchPage(btn.dataset.page);
+    });
+  });
+
+  $('searchInput').addEventListener('input', (e) => {
+    state.search = e.target.value;
+    $('pageContainer').scrollTop = 0;
+    renderCurrentPage();
+  });
+
+  $('btnOpenDir').addEventListener('click', async () => {
+    try { await rpc('open_cats_dir'); } catch (e) { toast(e.message); }
+  });
+
+  $('btnWinPlay').addEventListener('click', async () => {
+    try { await rpc('launch_playground'); } catch (e) { toast(e.message); }
+  });
+
+  $('btnWinDesktop').addEventListener('click', async () => {
+    try { await rpc('launch_desktop'); toast('已启动桌面模式'); } catch (e) { toast(e.message); }
+  });
+
+  $('fileImportCat').addEventListener('change', async (e) => {
+    const f = e.target.files[0];
+    e.target.value = '';
+    if (!f) return;
+    try {
+      if (f.size > 4 * 1024 * 1024) throw new Error('角色文件不能超过 4 MB');
+      const text = await f.text();
+      const res = await rpc('skin_import_json', { json: text, overwrite: false });
+      state.skins = res.skins;
+      state.skinRev = res.skin_rev;
+      state.settings = res.settings;
+      state.workshop = res.workshop;
+      updateSidebarHeader();
+      renderCurrentPage();
+      toast(`已导入并切换至「${state.settings.skin}」`);
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+
+  $('fileRefPhoto').addEventListener('change', async (e) => {
+    const f = e.target.files[0];
+    e.target.value = '';
+    if (!f) return;
+    const url = URL.createObjectURL(f);
+    const img = new Image();
+    img.src = url;
+    try {
+      await img.decode();
+      state.refPhoto.img = img;
+      state.refPhoto.zoom = 100;
+      state.refPhoto.panX = 0;
+      state.refPhoto.panY = 0;
+      renderCurrentPage();
+      toast('已载入参考图，可调节透明度在模型上直接吸色描摹');
+    } catch {
+      toast('无法读取该图片，请使用 PNG / JPG / WebP');
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  });
+
+  window.addEventListener('keydown', async (e) => {
+    if (state.page !== 'workshop') return;
+    const tag = document.activeElement?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+      e.preventDefault();
+      state.workshop = await rpc(e.shiftKey ? 'workshop_redo' : 'workshop_undo');
+      renderCurrentPage();
+    } else if (e.key === '[') {
+      state.brush.radius = clampVal(state.brush.radius - 1, 0.5, 32);
+      if (state.wsTab === 'paint') renderWorkshopInspector();
+    } else if (e.key === ']') {
+      state.brush.radius = clampVal(state.brush.radius + 1, 0.5, 32);
+      if (state.wsTab === 'paint') renderWorkshopInspector();
+    } else if (e.key.toLowerCase() === 'b') {
+      state.wsTool = 'brush';
+      renderCurrentPage();
+    } else if (e.key.toLowerCase() === 'e') {
+      state.wsTool = 'erase';
+      renderCurrentPage();
+    } else if (e.key.toLowerCase() === 'i') {
+      state.wsTool = 'eyedrop';
+      renderCurrentPage();
+    }
+  });
+
+  // Initialize
+  (async () => {
+    try {
+      const init = await rpc('init');
+      state.platform = init.platform;
+      state.version = init.version;
+      state.settings = init.settings;
+      state.defaults = init.defaults;
+      state.skins = init.skins;
+      state.skinRev = init.skin_rev;
+      state.clips = init.clips;
+      state.workshop = init.workshop;
+      document.documentElement.classList.toggle('is-macos', state.platform === 'macos');
+      $('winQuickBar').hidden = state.platform !== 'windows';
+      updateSidebarHeader();
+      renderCurrentPage();
+      if (init.errors && init.errors.length) {
+        toast(`已忽略 ${init.errors.length} 个损坏的角色文件`);
+      }
+      if (TOKEN) {
+        setInterval(() => {
+          fetch(`/api/ping?token=${encodeURIComponent(TOKEN)}`).catch(() => {});
+        }, 3500);
+        window.addEventListener('pagehide', () => {
+          if (navigator.sendBeacon) {
+            navigator.sendBeacon(`/api/close?token=${encodeURIComponent(TOKEN)}`);
+          }
+        });
+      }
+      requestAnimationFrame(galleryAnimationLoop);
+    } catch (e) {
+      $('pageContainer').textContent = '面板初始化失败：' + e.message;
+    }
+  })();
+})();

@@ -13,7 +13,7 @@
 # Local profile and generated previews
 /settings.json
 /settings.*.tmp
-/MiaoStep-Actions.html
+/settings-*.tmp
 *.preview.bmp
 /*.bmp
 *.mp4

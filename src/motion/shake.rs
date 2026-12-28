@@ -70,8 +70,7 @@ impl Shake {
         }
         let min = cfg.spin_px;
         if cfg.hard_shake
-            && age <= 0.68
-            && age >= 0.10
+            && (0.10..=0.68).contains(&age)
             && self
                 .legs
                 .iter()

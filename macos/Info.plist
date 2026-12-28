@@ -1,15 +1,17 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>app.miaostep.preview</string>
-<key>CFBundleName</key><string>MiaoStep</string>
-<key>CFBundleDisplayName</key><string>MiaoStep</string>
-<key>CFBundleExecutable</key><string>MiaoStep</string>
-<key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleIconFile</key><string>MiaoStep.icns</string>
-<key>CFBundleShortVersionString</key><string>0.4.26</string>
-<key>CFBundleVersion</key><string>1</string>
-<key>LSMinimumSystemVersion</key><string>14.0</string>
-<key>LSUIElement</key><true/>
-<key>NSHighResolutionCapable</key><true/>
-</dict></plist>
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key><string>MiaoStep</string>
+	<key>CFBundleIconFile</key><string>MiaoStep</string>
+	<key>CFBundleIdentifier</key><string>app.miaostep.desktop</string>
+	<key>CFBundleName</key><string>喵步 MiaoStep</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleShortVersionString</key><string>0.5.0</string>
+	<key>CFBundleVersion</key><string>0.5.0</string>
+	<key>LSMinimumSystemVersion</key><string>14.0</string>
+	<key>LSMultipleInstancesProhibited</key><true/>
+	<key>LSUIElement</key><true/>
+	<key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>

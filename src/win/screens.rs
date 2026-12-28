@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! The refresh rate belongs to the active monitor. Containment can extend
-//! across a shared edge when both monitors use the same pixel density.
+//! Refresh rate and native drag feedback belong to the active monitor.
+//! The shared desktop controller receives the entire display layout.
 use super::*;
 
 unsafe extern "system" fn collect(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> i32 {
@@ -14,16 +14,14 @@ impl Displays {
         &mut self,
         monitor: HMONITOR,
         now: Instant,
-        pt: POINT,
-        scale: usize,
-    ) -> Result<(Display, Screen), String> {
+    ) -> Result<(Display, bool), String> {
         // Cache the neighbors before the *first* crossing. A lazy lookup
         // only after crossing would still pin the cat at the old edge.
-        if !self
+        let refresh = !self
             .0
             .iter()
-            .any(|d| d.monitor == monitor && d.expires > now)
-        {
+            .any(|d| d.monitor == monitor && d.expires > now);
+        if refresh {
             let mut monitors = Vec::<HMONITOR>::new();
             unsafe {
                 EnumDisplayMonitors(
@@ -40,11 +38,25 @@ impl Displays {
             }
         }
         let active = *self.get(monitor, now)?;
-        Ok((active, self.connected(active, pt, scale)))
+        Ok((active, refresh))
     }
 
-    fn connected(&self, active: Display, pt: POINT, scale: usize) -> Screen {
-        let mut screen = active.screen(scale);
+    pub(super) fn sync_desktop(&self, engine: &mut crate::desktop::Pet, dpi: usize) {
+        let scale = dpi as f32 / 96.;
+        engine
+            .displays
+            .update(self.0.iter().map(|d| crate::desktop::layout::DisplayRect {
+                left: d.rect.left as f32 / scale,
+                top: d.rect.top as f32 / scale,
+                right: d.rect.right as f32 / scale,
+                bottom: d.rect.bottom as f32 / scale,
+            }));
+    }
+
+    // Keep native OLE badge measurements on their original DPI. These
+    // bounds no longer limit the position of the animated pet.
+    pub(super) fn connected(&self, active: Display, pt: POINT, points: usize) -> Screen {
+        let mut screen = active.screen(points);
         for other in &self.0 {
             if other.dpi == active.dpi {
                 screen.extend(other.rect, pt);
@@ -55,6 +67,7 @@ impl Displays {
 }
 
 impl Screen {
+    #[cfg(test)]
     pub(super) fn contains(&self, pt: POINT) -> bool {
         let r = self.rect;
         pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
@@ -149,8 +162,20 @@ mod tests {
     }
 
     #[test]
+    fn each_monitor_scales_the_logical_canvas_only_once() {
+        for dpi in [96, 120, 144, 192, 288, 384] {
+            let mut monitor = display(0, 0, dpi);
+            monitor.rect.bottom = 1080 * dpi as i32 / 96;
+            monitor.rect.right = 1920 * dpi as i32 / 96;
+            assert_eq!(monitor.short_edge(), 1080.);
+            assert_eq!(monitor.screen(256).n, 256 * dpi / 96);
+            assert_eq!(monitor.screen(48).n, 48 * dpi / 96);
+        }
+    }
+
+    #[test]
     fn upward_selection_keeps_a_continuous_detour_when_the_top_leg_is_clipped() {
-        let screen = display(0, 0, 96).screen(1);
+        let screen = display(0, 0, 96).screen(152);
         for hz in [30, 60, 120, 144] {
             for speed in [1, 2, 4, 8] {
                 let mut place = Placement::default();
@@ -191,7 +216,7 @@ mod tests {
                         POINT { x: 600, y: p }
                     };
                     let active = if p < 0 { other } else { main };
-                    let screen = screens.connected(active, pt, 1);
+                    let screen = screens.connected(active, pt, 152);
                     assert_eq!(screen.edges(pt), (0., 0.));
                     let at = sample(&mut place, &screen, pt, text, 60);
                     if let Some((old_pt, old_at)) = previous {
@@ -207,7 +232,7 @@ mod tests {
                     x: other.rect.left,
                     y: other.rect.top,
                 };
-                let screen = screens.connected(other, pt, 1);
+                let screen = screens.connected(other, pt, 152);
                 assert_eq!(screen.edges(pt), (-1., -1.));
                 sample(&mut place, &screen, pt, text, 60);
             }
@@ -220,14 +245,14 @@ mod tests {
         let left = display(-1920, 300, 96);
         let screens = Displays(vec![main, left]);
         let pt = POINT { x: 0, y: 560 };
-        let shared = screens.connected(main, pt, 1);
+        let shared = screens.connected(main, pt, 152);
         assert!(shared.contains(POINT { x: -1, y: 560 }));
         assert_eq!((shared.rect.top, shared.rect.bottom), (300, 1080));
         let hole = POINT { x: 0, y: 200 };
-        assert_eq!(screens.connected(main, hole, 1).rect.left, 0);
+        assert_eq!(screens.connected(main, hole, 152).rect.left, 0);
         for neighbor in [display(-1921, 0, 96), display(-1920, 0, 144)] {
             let monitors = Displays(vec![main, neighbor]);
-            assert_eq!(monitors.connected(main, pt, 1).rect.left, 0);
+            assert_eq!(monitors.connected(main, pt, 152).rect.left, 0);
         }
     }
 }

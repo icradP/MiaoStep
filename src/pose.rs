@@ -614,6 +614,32 @@ pub fn stretch() -> Pose {
     }
 }
 
+/// Shift weight onto the extended front legs while the hind feet stay
+/// under the raised pelvis. Keep the strike's contact, gaze and eyelids.
+pub(crate) fn press_stretch(hit: &mut Pose, target: Vec3, extension: f32) {
+    let mut bow = stretch();
+    // Leave enough space for the pads under the round cheeks.
+    bow.head.y += 4.5;
+    bow.head.z -= 9.5;
+    bow.chest.z -= 5.;
+    bow.chest.y += 2.5;
+    bow.head_pitch *= 0.62;
+    bow.pelvis.z += 1.;
+    bow.pelvis.y += 1.5;
+    // The base rises with the hips. Let the tip follow in a soft hook.
+    bow.tail_lift = deg(57.);
+    bow.tail_curl_up = deg(95.);
+    bow.paws[2..].copy_from_slice(&hit.paws[2..]);
+    let reach = target.z.clamp(22., 46.);
+    for (i, side) in [1., -1.].into_iter().enumerate() {
+        bow.paws[i] = vec3(target.x.clamp(-24., 24.) + side * 5.5, 0., reach);
+    }
+    bow.look = hit.look;
+    bow.eye_open = hit.eye_open;
+    bow.eye_happy = hit.eye_happy;
+    *hit = hit.lerp(&bow, extension);
+}
+
 /// Compact furball tucked tight for scroll-wheel rolling.
 pub fn ball() -> Pose {
     Pose {

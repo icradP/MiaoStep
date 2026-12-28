@@ -57,6 +57,19 @@ impl Screen {
     }
 }
 
+pub(crate) fn portal_layer<'a>(
+    engine: &'a Pet,
+    pt: POINT,
+    input: &Input,
+) -> Option<(POINT, &'a [u32])> {
+    let (pos, pixels) = engine.portal_layer()?;
+    let at = POINT {
+        x: pt.x + (pos.x * input.scale).round() as i32,
+        y: pt.y + (pos.y * input.scale).round() as i32,
+    };
+    Some((at, pixels))
+}
+
 impl Placement {
     pub(crate) fn present(
         &mut self,

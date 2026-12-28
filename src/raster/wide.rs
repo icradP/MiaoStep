@@ -32,7 +32,7 @@ pub(super) fn sweep(
     let zero = _mm_setzero_ps();
     let one = _mm_set1_ps(1.);
     let two = _mm_set1_ps(2.);
-    let limit = _mm_set1_ps(6.5);
+    let limit = _mm_set1_ps(9.6);
     let yy = _mm_set1_ps(y * y);
     let dy = _mm_set1_ps(y * delta.y);
     let dx = _mm_set1_ps(delta.x);

@@ -4,6 +4,7 @@
 use crate::{
     cat::{Bone, Cat, Ears, Layer, Style},
     ornaments,
+    paint::{PaintSurface, PickPixel, PoseGeometry, TubeChain, map_ellipsoid, unmap_ellipsoid},
     pose::{Pose, Vec3 as V, vec3 as v},
     raster::{Frame, Raster, clamp, mix, smooth},
     skins,
@@ -14,6 +15,18 @@ pub const SPAN: f32 = 160.;
 pub const GROUND: f32 = 112.;
 const CURSOR_SPAN: f32 = 190.;
 const CURSOR_GROUND: f32 = 126.;
+const BODY_PIVOT: f32 = 22.;
+
+fn scale_shift(p: &Pose, zoom: f32) -> f32 {
+    (zoom.recip() - 1.) * p.chest.y.clamp(0., 30.)
+}
+
+/// Height of the pitch pivot above the desk including the camera-space
+/// compensation for smaller skins. The linked views share this plane.
+pub(crate) fn floor_pivot(p: &Pose, zoom: f32) -> f32 {
+    BODY_PIVOT + C * scale_shift(p, zoom)
+}
+
 /// Leave one paw radius below the ground plane when the paws lift.
 pub(crate) fn landing_line(n: usize) -> i32 {
     ((CURSOR_GROUND + 5.) * n as f32 / CURSOR_SPAN).round() as i32
@@ -180,6 +193,8 @@ pub(crate) struct Strike {
     pub pad_offset: crate::pose::Vec2,
     pub clip: (f32, f32, f32, f32),
     pub mask: u8,
+    // Blend the free paw into a two-pad hold without teleporting it.
+    pub partner: f32,
     pub reach: f32,
     pub up: f32,
     pub windup: f32,
@@ -211,14 +226,28 @@ fn raised_paw(cat: &Cat, root: V, head: V, goal: V, side: f32, reach: f32, rest:
     (aim, tip, elbow)
 }
 
+/// Pose-space inputs that must agree on both sides of a ground portal.
+#[derive(Clone, Copy)]
+pub(crate) struct Passage {
+    pub pitch: f32,
+    pub lift: f32,
+    pub thread: f32,
+    pub ground_contact: f32,
+    pub release: f32,
+}
+
 pub struct Renderer {
+    pub(crate) passage: Option<Passage>,
     pub strike: Option<Strike>,
     pub lift: f32,
+    pub(crate) subpixel: crate::pose::Vec2,
     shadow: shadow::Shadow,
     pub shadow_amount: f32,
     pub ball: Option<crate::motion::Rotation>,
     pub flight: f32,
     pub drag_view: f32,
+    pub workshop_pitch: Option<f32>,
+    pub hide_parts: bool,
     buf: Raster,
     pub head_pos: (f32, f32),
     pub forepaws: [(f32, f32); 2],
@@ -233,13 +262,17 @@ pub struct Renderer {
 impl Renderer {
     pub fn new() -> Self {
         Self {
+            passage: None,
             shadow: shadow::Shadow::default(),
             strike: None,
             lift: 0.,
+            subpixel: Default::default(),
             shadow_amount: 1.,
             ball: None,
             flight: 0.,
             drag_view: 0.,
+            workshop_pitch: None,
+            hide_parts: false,
             buf: Raster::new(0, SPAN, GROUND),
             head_pos: (0., 0.),
             forepaws: [(0., 0.); 2],
@@ -252,6 +285,10 @@ impl Renderer {
             tail: Default::default(),
         }
     }
+    pub(crate) fn floor_height(&self, x: usize, y: usize, n: usize) -> f32 {
+        self.buf.floor_height(x, y, n, S, C)
+    }
+
     pub fn shade(
         &mut self,
         pix: &mut [u32],
@@ -273,6 +310,60 @@ impl Renderer {
         pointer: bool,
         mark: bool,
     ) -> Vec<u32> {
+        let mut pixels = Vec::new();
+        self.draw_into(&mut pixels, cat, p, yaw, spin, time, out, pointer, mark);
+        pixels
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_into(
+        &mut self,
+        pixels: &mut Vec<u32>,
+        cat: &Cat,
+        p: &Pose,
+        yaw: f32,
+        spin: f32,
+        time: f32,
+        out: usize,
+        pointer: bool,
+        mark: bool,
+    ) {
+        let _ = self.render_pass(pixels, cat, p, yaw, spin, time, out, pointer, mark, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_workshop(
+        &mut self,
+        pixels: &mut Vec<u32>,
+        cat: &Cat,
+        p: &Pose,
+        yaw: f32,
+        pitch_rad: f32,
+        out: usize,
+        show_parts: bool,
+    ) -> PoseGeometry {
+        self.workshop_pitch = Some(pitch_rad);
+        self.hide_parts = !show_parts;
+        let geom = self.render_pass(pixels, cat, p, yaw, 0., 1., out, false, false, true);
+        self.workshop_pitch = None;
+        self.hide_parts = false;
+        geom.unwrap()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_pass(
+        &mut self,
+        pixels: &mut Vec<u32>,
+        cat: &Cat,
+        p: &Pose,
+        yaw: f32,
+        spin: f32,
+        time: f32,
+        out: usize,
+        pointer: bool,
+        mark: bool,
+        capture_geometry: bool,
+    ) -> Option<PoseGeometry> {
         let columbia = cat.style == Style::Columbia;
         let tuck = smooth((p.ear_pitch[0].min(p.ear_pitch[1]) - 0.92) * 2.2);
         let shape = if columbia {
@@ -305,11 +396,15 @@ impl Renderer {
         } else {
             (SPAN, GROUND)
         };
-        if self.buf.n != out * samples || (self.buf.scale * span - self.buf.n as f32).abs() > 0.01 {
-            self.buf = Raster::new(out * samples, span, ground);
-        }
+        let subpixel = std::mem::take(&mut self.subpixel);
+        self.buf
+            .reconfigure(out * samples, span, ground, subpixel * samples as f32);
+        self.buf.enable_picking(capture_geometry);
+        let painted = cat.painted();
+        let need_uv = painted.is_some() || capture_geometry;
         let b = &mut self.buf;
         b.clear();
+        b.current_tag = 255;
         b.line = skins::line(cat.style);
         b.seam_width = if cat.style == Style::Columbia {
             0.48
@@ -324,7 +419,9 @@ impl Renderer {
             || (spin * 0.5).sin().abs(),
             |q| (0.5 - 0.5 * q.rotate(V::Y).y).max(0.).sqrt(),
         );
-        let (pitch_s, pitch_c) = if self.drag_view > 0. {
+        let (pitch_s, pitch_c) = if let Some(wp) = self.workshop_pitch {
+            wp.clamp(-0.85, 1.15).sin_cos()
+        } else if self.drag_view > 0. {
             let s = self.drag_view;
             (s, (1. - s * s).max(0.).sqrt())
         } else {
@@ -347,18 +444,20 @@ impl Renderer {
         // Scale around the torso so a compact character stays at the same
         // height above a line of text. Follow the chest down into a nap.
         let reduction = zoom.recip() - 1.;
-        let shift = V::Y * (reduction * p.chest.y.clamp(0., 30.));
-        let pivot = 22. + 3. * (0.5 * p.root_roll).sin().abs();
+        let shift = V::Y * scale_shift(p, zoom);
+        let pivot = BODY_PIVOT + 3. * (0.5 * p.root_roll).sin().abs();
         // A tucked cat with a large head carries more mass ahead of the
         // chest. Roll around that centre instead of orbiting the marker.
         // Keep the original vertical arc on a head-on dive out of sleep.
         let (flank, facing) = yaw.sin_cos();
         let folded = smooth(p.ear_pitch[0].min(p.ear_pitch[1]) - 0.5);
         let side = smooth((flank.abs() - 0.3) * 2.) * smooth((facing - 0.08) * 2.5);
-        // Load the pivot gradually through take-off and release it before landing.
-        let side_roll = folded * side * (0.4 + 0.6 * smooth(1.5 * somersault));
+        // Only a ball bearing weight on the ground needs a rocking pivot.
+        // The two halves of a portal must meet at exactly the same height.
+        let grounded = self.passage.map_or(1., |pass| pass.ground_contact);
+        let side_roll = grounded * folded * side * (0.4 + 0.6 * smooth(1.5 * somersault));
         let forward = (cat.head[0] - cat.body[0]).clamp(0., 12.) * 0.35 * side_roll;
-        let lift = 3. * somersault.powi(2) * (1. - 0.75 * side_roll) - 3.5 * side_roll;
+        let lift = 3. * grounded * somersault.powi(2) * (1. - 0.75 * side_roll) - 3.5 * side_roll;
         let offset = shift + v(0., pitch_c, pitch_s) * (pivot + lift + self.lift)
             - V::X * (flank * cat.body[0] * 0.2 * side_roll);
         let world =
@@ -405,13 +504,19 @@ impl Renderer {
         let ink = cat.fur.0;
         let face = stamps(cat, &rig[0..1]);
         let eyes = [0, 1].map(|i| Eye::project(head, cat, &portraits[i], i));
+        let head_radii = tr(cat.head);
+        b.current_tag = PaintSurface::Head.index() as u8;
         if columbia {
-            crate::columbia::Shape::skull(b, head, tr(cat.head));
+            crate::columbia::Shape::skull(b, head, head_radii);
         } else {
-            b.ellipsoid(head, tr(cat.head));
+            b.ellipsoid(head, head_radii);
         }
         b.layer(1., 0., |q| {
-            let c = pattern(&face, q, ink, scale);
+            let mut c = pattern(&face, q, ink, scale);
+            if let Some(p_map) = painted {
+                let (u, vc) = map_ellipsoid(head, head_radii, q);
+                c = p_map.sample(PaintSurface::Head, u, vc, c);
+            }
             let normal = if cat.style == Style::Classic {
                 eyes[1].paint(q, scale, eyes[0].paint(q, scale, c, cat), cat)
             } else {
@@ -429,7 +534,13 @@ impl Renderer {
                 normal
             }
         });
+        let mut ear_geoms = [(head, V::splat(1.)); 2];
         for (i, bone) in [Bone::EarL, Bone::EarR].into_iter().enumerate() {
+            let ear_surf = if i == 0 {
+                PaintSurface::EarL
+            } else {
+                PaintSurface::EarR
+            };
             let sx = if i == 0 { 1. } else { -1. };
             let [cx, cy, w, tx, ty, round] = cat.ear;
             let pivot = v(sx * cx, cy, -1.5);
@@ -445,11 +556,22 @@ impl Renderer {
             if cat.ear_shape == Ears::Folded {
                 tip = v(tip.x + sx * w * 0.84, h * 0.58, w * 1.05);
             }
+            let ear_map_frame = Frame {
+                o: ear.pos(tip * 0.45),
+                ..ear
+            };
+            let ear_map_radii = v(
+                (w + round * 0.45).max(1.5),
+                (h.abs() * 0.55 + round).max(1.5),
+                (0.65 * w + round).max(1.5),
+            );
+            ear_geoms[i] = (ear_map_frame, ear_map_radii);
             let end = ear.pos(tip);
             if cat.style == Style::Columbia {
                 rig.push((bone, ear));
                 continue;
             }
+            b.current_tag = ear_surf.index() as u8;
             // Two intersecting, rounded wedges. Cross-sections narrow towards
             // the apex independently in profile and in front elevation.
             if cat.ear_shape == Ears::Round {
@@ -520,7 +642,13 @@ impl Renderer {
                             };
                         }
                     }
-                    pattern(&patches, q, color, scale)
+                    let c = pattern(&patches, q, color, scale);
+                    if let Some(p_map) = painted {
+                        let (u, vc) = map_ellipsoid(ear_map_frame, ear_map_radii, q);
+                        p_map.sample(ear_surf, u, vc, c)
+                    } else {
+                        c
+                    }
                 },
             );
         }
@@ -531,8 +659,10 @@ impl Renderer {
             .powf(0.25)
             .clamp(0.93, 1.13);
         let [rh, rc] = cat.body;
+        let passage = self.passage.take();
+        let lift = passage.map_or(self.lift, |pass| pass.lift);
         let airborne = if cat.style == Style::Black {
-            smooth(self.lift / 18.)
+            smooth(lift / 18.)
         } else {
             0.
         };
@@ -553,6 +683,7 @@ impl Renderer {
         let rm = (rh + rc) * 0.49 * bulk * (1. + 0.32 * up) * (1. + 0.15 * load);
         let at = |t: f32| world(hip.lerp(mid, t).lerp(mid.lerp(chest, t), t));
         let rad = |t: f32| ra * (1. - t).powi(2) + rm * 2. * t * (1. - t) + rb * t * t;
+        b.current_tag = PaintSurface::Torso.index() as u8;
         for j in 0..4 {
             let t = j as f32 * 0.25;
             b.sweep(at(t), rad(t), at(t + 0.25), rad(t + 0.25), 1.35);
@@ -572,25 +703,63 @@ impl Renderer {
         let rn = (rc * (0.725 + vertical * 0.137) * bulk).min(cat.head[2] * 0.76);
         b.sweep(world(chest), rb, world(neck), 0.3 * rb + 0.7 * rn, 1.5);
         b.sweep(world(neck), 0.3 * rb + 0.7 * rn, head.o, rn, 1.5);
+        let torso_chain = need_uv.then(|| {
+            TubeChain::build(
+                [at(0.), at(0.333), at(0.667), world(chest), world(neck)],
+                [
+                    ra + rh * 0.25 * shape.loaf,
+                    rad(0.333) + rh * 0.35 * shape.loaf,
+                    rad(0.667) + rh * 0.22 * shape.loaf,
+                    rb,
+                    0.3 * rb + 0.7 * rn,
+                ],
+                pelvis.x,
+                Some([0., 0.28, 0.56, 0.82, 1.]),
+            )
+        });
         let patches = stamps(cat, &rig[1..3]);
         let neck_seam = match cat.style {
             Style::Columbia => 0.,
             Style::Classic => 0.34,
             _ => 0.87,
         };
-        b.layer(4., neck_seam, |q| pattern(&patches, q, ink, scale));
+        b.layer(4., neck_seam, |q| {
+            let c = pattern(&patches, q, ink, scale);
+            if let (Some(p_map), Some(chain)) = (painted, &torso_chain) {
+                let (u, vc) = chain.map(q);
+                p_map.sample(PaintSurface::Torso, u, vc, c)
+            } else {
+                c
+            }
+        });
         if cat.style == Style::Columbia {
             ornaments::hair(
                 b, head, breast, pelvis, cat, p, time, tuck, shape, &self.flow,
             );
         }
         if cat.style == Style::Sesame && self.signature > 0.04 {
+            b.current_tag = 255;
             ornaments::bowl(b, breast, self.signature);
         }
+        let dummy_limb = || {
+            TubeChain::build(
+                [V::ZERO, V::Y, V::Y * 2., V::Y * 3.],
+                [1.; 4],
+                V::X,
+                Some([0., 0.44, 0.84, 1.]),
+            )
+        };
+        let mut limb_chains = [dummy_limb(), dummy_limb(), dummy_limb(), dummy_limb()];
         for (i, bone) in [Bone::Fl, Bone::Fr, Bone::Bl, Bone::Br]
             .into_iter()
             .enumerate()
         {
+            let limb_surf = match i {
+                0 => PaintSurface::Fl,
+                1 => PaintSurface::Fr,
+                2 => PaintSurface::Bl,
+                _ => PaintSurface::Br,
+            };
             let front = i < 2;
             let sx = if i % 2 == 0 { 1. } else { -1. };
             let gather = if front {
@@ -676,17 +845,31 @@ impl Renderer {
                     let side = (sx * cs / 0.53).clamp(-1., 1.) * (1. - profile) + sn * profile;
                     let root = world(root);
                     let extent = cat.head[0] * (1.76 - 0.35 * profile);
-                    let x = (head.o.x + side * extent).clamp(root.x - 42., root.x + 42.);
-                    let y = head.o.y + 4. - 19. * profile;
+                    // In profile the airborne shoulder is hidden by the
+                    // cheek. Let the elbow sweep underneath it, with the
+                    // wrist curling up beyond the muzzle.
+                    let bound = profile * smooth(self.lift / 17.);
+                    let span = 42. + 6. * bound;
+                    let x = (head.o.x + side * (extent + 5. * bound))
+                        .clamp(root.x - span, root.x + span);
+                    let y = head.o.y + 4. - 19. * profile - 4. * bound;
                     let arc = 4. * hit.reach * (1. - hit.reach);
                     let tip = v(x + 7. * side * arc, y, head.o.z - 6.);
                     let raised = tip - paw.z * toe.z;
-                    let bend = root.lerp(raised, 0.52) + v(side * 3., -5., 2.);
+                    let bend = root.lerp(raised, 0.52) + v(side * 3., -5. - 11. * bound, 2.);
                     paw.o = paw.o.lerp(raised, hit.windup);
                     joint = joint.lerp(bend, hit.windup);
                 }
-                if let Some(hit) = self.strike
-                    && hit.mask & (1 << i) != 0
+                let contact = self.strike.map(|mut hit| {
+                    if hit.mask & (1 << i) == 0 {
+                        hit.reach *= hit.partner;
+                    }
+                    if hit.partner > 0. {
+                        hit.mask = 3;
+                    }
+                    hit
+                });
+                if let Some(hit) = contact
                     && hit.reach > 0.
                 {
                     let root = world(root);
@@ -732,11 +915,23 @@ impl Renderer {
                             None,
                         )
                     };
-                    let z = paw
+                    let mut z = paw
                         .z
                         .lerp(toward, 0.89 * hit.reach * hit.up)
                         .normalize_or_zero();
-                    let x = (paw.x - z * paw.x.dot(z)).normalize_or_zero();
+                    if z.length_squared() < 0.5 {
+                        z = paw.z;
+                    }
+                    let ref_x = if paw.x.dot(z).abs() > 0.96 {
+                        paw.y
+                    } else {
+                        paw.x
+                    };
+                    let mut x = (ref_x - z * ref_x.dot(z)).normalize_or_zero();
+                    if x.length_squared() < 0.5 {
+                        let fallback = if z.x.abs() < 0.9 { V::X } else { V::Y };
+                        x = (fallback - z * fallback.dot(z)).normalize_or_zero();
+                    }
                     paw = Frame {
                         o: aim - z * toe.z,
                         x,
@@ -757,7 +952,7 @@ impl Renderer {
                 }
                 // Keep the outer pad in view without moving the body. At
                 // impact the ground paw uses the original pointer inset.
-                if let Some(hit) = self.strike
+                if let Some(hit) = contact
                     && hit.mask & (1 << i) != 0
                 {
                     let pad = if hit.raised.is_some() {
@@ -801,10 +996,22 @@ impl Renderer {
                 };
             let rp =
                 (5.1 + 0.20 * pads + 0.19 * gather - 0.53 * stride + 0.32 * shape.loaf) * cat.paw;
+            let rp_tip = (4.7 - 0.36 * stride) * cat.paw;
+            b.current_tag = limb_surf.index() as u8;
             b.sweep(world(root), rt, joint, rj, 1.5);
             b.sweep(joint, rj, paw.o, rp, 1.5);
             let tip = paw.pos(v(0., -0.5, 4.4 - 1.55 * stride - 0.86 * shape.loaf) * cat.paw);
-            b.sweep(paw.o, rp, tip, (4.7 - 0.36 * stride) * cat.paw, 1.5);
+            b.sweep(paw.o, rp, tip, rp_tip, 1.5);
+            let limb_chain = need_uv.then(|| {
+                let chain = TubeChain::build(
+                    [world(root), joint, paw.o, tip],
+                    [rt, rj, rp, rp_tip],
+                    rotation(V::X),
+                    Some([0., 0.44, 0.84, 1.]),
+                );
+                limb_chains[i] = chain.clone();
+                chain
+            });
             let patches = stamps(cat, &[(bone, paw)]);
             let wrist = Frame { o: tip, ..breast };
             let wrap = if cat.style == Style::Sesame && i == 0 {
@@ -824,6 +1031,14 @@ impl Renderer {
                         mix(ink, s.0, 0.5 + (4.25 * cat.paw - paw.local(q).y) * scale)
                     } else {
                         ink
+                    };
+                    let apply_limb_paint = |col: u32| -> u32 {
+                        if let (Some(p_map), Some(chain)) = (painted, &limb_chain) {
+                            let (u, vc) = chain.map(q);
+                            p_map.sample(limb_surf, u, vc, col)
+                        } else {
+                            col
+                        }
                     };
                     if cat.style == Style::Columbia {
                         let far = smooth(-sx * rotation(V::X).z * 1.5);
@@ -854,13 +1069,13 @@ impl Renderer {
                         }
                         return crate::columbia::toes(
                             paw.local(q),
-                            pattern(&patches, q, fur, scale),
+                            apply_limb_paint(pattern(&patches, q, fur, scale)),
                             cat.paw,
                             pads,
                             scale,
                         );
                     }
-                    let fur = pattern(&patches, q, base, scale);
+                    let fur = apply_limb_paint(pattern(&patches, q, base, scale));
                     wrap.as_ref().map_or(fur, |band| band.paint(q, fur, scale))
                 },
             );
@@ -903,7 +1118,7 @@ impl Renderer {
             .normalize_or_zero();
             let next = start + tangent * (length * (1. - 0.58 * tuck) / 16.);
             let mut next = next;
-            next.y = next.y.max(tail_radius(u).max(2.6) - 40. * tuck - self.lift);
+            next.y = next.y.max(tail_radius(u).max(2.6) - 40. * tuck - lift.max(0.));
             let mut placed = next;
             if columbia {
                 let profile = smooth((flank.abs() - 0.26) / 0.67);
@@ -979,13 +1194,29 @@ impl Renderer {
         }
         let rest = resting.max(shape.loaf).max(smooth((20. - hip.y) / 7.));
         self.tail.follow(&mut curve, yaw, tuck, rest, [root, tip]);
+        if let Some(pass) = passage
+            && pass.thread > 0.
+        {
+            tail::thread(&mut curve, pass.pitch, pass.thread, pass.release);
+        }
         let knots = curve.map(world);
+        b.current_tag = PaintSurface::Tail.index() as u8;
         if length > 0.1 {
             for (j, pair) in knots.windows(2).enumerate() {
                 let t = j as f32 * step;
                 b.sweep(pair[0], tail_radius(t), pair[1], tail_radius(t + step), 0.2);
             }
         }
+        let tail_chain = need_uv.then(|| {
+            let mut radii = [0.; tail::SEGMENTS + 1];
+            let mut marks = [0.; tail::SEGMENTS + 1];
+            for j in 0..=tail::SEGMENTS {
+                let u = j as f32 * step;
+                radii[j] = tail_radius(u);
+                marks[j] = u;
+            }
+            TubeChain::build(knots, radii, pelvis.x, Some(marks))
+        });
         let end = knots[tail::SEGMENTS];
         let join = knots[12];
         let mut axis = (end - knots[tail::SEGMENTS - 1]).normalize_or_zero();
@@ -1051,13 +1282,22 @@ impl Renderer {
                     }
                 }
                 let base = mix(base, 0xe7bca7, shape.loaf * 0.12);
-                skins::tail(cat, local, pattern(&patches, q, base, scale), scale)
+                let ringed = skins::tail(cat, local, pattern(&patches, q, base, scale), scale);
+                if let (Some(p_map), Some(chain)) = (painted, &tail_chain) {
+                    let (u, vc) = chain.map(q);
+                    p_map.sample(PaintSurface::Tail, u, vc, ringed)
+                } else {
+                    ringed
+                }
             },
         );
-        for part in &cat.parts {
-            if let Some((_, f)) = rig.iter().find(|(bone, _)| *bone == part.bone) {
-                b.ellipsoid(attach(*f, part), tr(part.r));
-                b.layer(0.42, 0., |_| part.color.0);
+        b.current_tag = 255;
+        if !self.hide_parts {
+            for part in &cat.parts {
+                if let Some((_, f)) = rig.iter().find(|(bone, _)| *bone == part.bone) {
+                    b.ellipsoid(attach(*f, part), tr(part.r));
+                    b.layer(0.42, 0., |_| part.color.0);
+                }
             }
         }
         // Keep a small contact shadow under Columbia, with no cast shadow
@@ -1075,7 +1315,7 @@ impl Renderer {
             shadow.reset(
                 out,
                 s,
-                (ground + drop) * s,
+                (out as f32 * 0.5 + subpixel.x, (ground + drop) * s + subpixel.y),
                 shift.y,
                 (pitch_s, pitch_c),
                 size,
@@ -1099,7 +1339,8 @@ impl Renderer {
             }
         }
         let wide = 29. * p.shadow_scale * (1. + 0.36 * yaw.sin().abs());
-        b.finish(
+        b.finish_into(
+            pixels,
             out,
             cat.edge.0,
             [
@@ -1109,7 +1350,92 @@ impl Renderer {
             ],
             mark.then(|| hotspot(out, marker_yaw)),
             shift,
-        )
+        );
+        if !capture_geometry {
+            return None;
+        }
+        let torso = torso_chain.unwrap();
+        let tail = tail_chain.unwrap();
+        let hair = columbia.then(|| {
+            (
+                Frame {
+                    o: head.pos(v(0., -6., -4.)),
+                    ..head
+                },
+                v(cat.head[0] * 1.55, cat.head[1] * 1.75, cat.head[2] * 1.55),
+            )
+        });
+        let mirror_plane = (world(V::ZERO), rotation(V::X).normalize_or_zero());
+        let mut picks = vec![PickPixel::default(); out * out];
+        for oy in 0..out {
+            for ox in 0..out {
+                if let Some((tag, pos)) = b.sample_pick(out, ox, oy)
+                    && let Some(surface) = PaintSurface::from_index(tag as usize)
+                {
+                    let ((u, vc), normal) = match surface {
+                        PaintSurface::Head => {
+                            let uv = map_ellipsoid(head, head_radii, pos);
+                            (uv, unmap_ellipsoid(head, head_radii, uv.0, uv.1).1)
+                        }
+                        PaintSurface::EarL => {
+                            let uv = map_ellipsoid(ear_geoms[0].0, ear_geoms[0].1, pos);
+                            (uv, unmap_ellipsoid(ear_geoms[0].0, ear_geoms[0].1, uv.0, uv.1).1)
+                        }
+                        PaintSurface::EarR => {
+                            let uv = map_ellipsoid(ear_geoms[1].0, ear_geoms[1].1, pos);
+                            (uv, unmap_ellipsoid(ear_geoms[1].0, ear_geoms[1].1, uv.0, uv.1).1)
+                        }
+                        PaintSurface::Hair => {
+                            let (hf, hr) = hair.unwrap_or((head, head_radii));
+                            let uv = map_ellipsoid(hf, hr, pos);
+                            (uv, unmap_ellipsoid(hf, hr, uv.0, uv.1).1)
+                        }
+                        PaintSurface::Torso => {
+                            let uv = torso.map(pos);
+                            (uv, torso.unmap(uv.0, uv.1).1)
+                        }
+                        PaintSurface::Fl => {
+                            let uv = limb_chains[0].map(pos);
+                            (uv, limb_chains[0].unmap(uv.0, uv.1).1)
+                        }
+                        PaintSurface::Fr => {
+                            let uv = limb_chains[1].map(pos);
+                            (uv, limb_chains[1].unmap(uv.0, uv.1).1)
+                        }
+                        PaintSurface::Bl => {
+                            let uv = limb_chains[2].map(pos);
+                            (uv, limb_chains[2].unmap(uv.0, uv.1).1)
+                        }
+                        PaintSurface::Br => {
+                            let uv = limb_chains[3].map(pos);
+                            (uv, limb_chains[3].unmap(uv.0, uv.1).1)
+                        }
+                        PaintSurface::Tail => {
+                            let uv = tail.map(pos);
+                            (uv, tail.unmap(uv.0, uv.1).1)
+                        }
+                    };
+                    picks[oy * out + ox] = PickPixel {
+                        surface: Some(surface),
+                        u,
+                        v: vc,
+                        pos,
+                        normal,
+                    };
+                }
+            }
+        }
+        Some(PoseGeometry {
+            out,
+            head: (head, head_radii),
+            ears: ear_geoms,
+            hair,
+            torso,
+            limbs: limb_chains,
+            tail,
+            mirror_plane,
+            picks,
+        })
     }
 }
 

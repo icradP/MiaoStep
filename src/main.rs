@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+#![cfg_attr(not(windows), allow(dead_code))]
 mod atlas;
 mod cat;
 #[cfg(test)]
 mod checks;
 mod columbia;
+mod controls;
 mod desktop;
 mod follow;
 mod fx;
@@ -13,6 +15,8 @@ mod macos;
 mod model;
 mod motion;
 mod ornaments;
+mod paint;
+mod panel;
 #[cfg(windows)]
 mod playground;
 mod pose;
@@ -87,11 +91,11 @@ impl Scene {
                 match cat::read(path) {
                     Ok(fresh) if fresh.name == s.skin => *active = fresh,
                     Err(_) if path.exists() => (),
-                    _ => self.reload(),
+                    _ => self.reload_with_alert(false),
                 }
             }
         } else {
-            self.reload();
+            self.reload_with_alert(false);
         }
         self.motion.apply_settings(s);
         self.select_configured();
@@ -116,6 +120,9 @@ impl Scene {
         self.index
     }
     fn reload(&mut self) {
+        self.reload_with_alert(true);
+    }
+    fn reload_with_alert(&mut self, notify_errors: bool) {
         let (cats, err) = cat::load(&cat::dir());
         self.index = cats
             .iter()
@@ -126,7 +133,7 @@ impl Scene {
             .settings
             .skin
             .clone_from(&self.cats[self.index].name);
-        if !err.is_empty() {
+        if notify_errors && !err.is_empty() {
             alert(&err.join("\n"))
         }
     }
@@ -141,8 +148,16 @@ impl Scene {
         buttons: u8,
         wheel: i32,
     ) -> (pose::Pose, f32, f32) {
-        self.time += f64::from(dt);
-        self.motion.directional_sit = self.cats[self.index].style == cat::Style::Columbia;
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0001, 0.25)
+        } else {
+            1. / 60.
+        };
+        // Wrap at an exact common period of all visual harmonics (2000 * TAU ≈ 3.5h)
+        // so `self.time as f32` keeps sub-millisecond precision indefinitely.
+        self.time = (self.time + f64::from(dt)).rem_euclid(std::f64::consts::TAU * 2000.);
+        self.motion.directional_sit = self.cats[self.index].style == cat::Style::Columbia
+            && self.motion.settings.columbia_sit;
         let skin = &self.cats[self.index];
         self.motion.cursor_zoom = skin.cursor_scale;
         let (mut p, yaw, spin) = self.motion.advance(dt, dx, dy, buttons, wheel);
@@ -174,7 +189,8 @@ impl Scene {
             // Change only her joints. Steering and the planted paws keep the
             // same heading through the approach, sit and next movement.
             let age = rest - sit_at;
-            if can_sit
+            if cfg.columbia_sit
+                && can_sit
                 && fx.dizzy < 0.01
                 && fx.meow < 0.01
                 && until - sit_at >= 1.35
@@ -189,7 +205,10 @@ impl Scene {
                 self.signature *= (-dt * 22.).exp();
             }
             if self.signature > 0.001 {
-                let pose = columbia::sit(self.seat_age, self.time as f32);
+                let pose = columbia::sit(
+                    self.seat_age,
+                    if cfg.breathing { self.time as f32 } else { 0. },
+                );
                 p = p.lerp(&pose, self.signature);
             }
             self.render.signature = self.signature * raster::smooth(self.seat_age / 0.46);
@@ -197,7 +216,7 @@ impl Scene {
             let signature_end = (sit_at + 2.05).min(until);
             let target = if cfg.signature
                 && can_sit
-                && !self.motion.over_text()
+                && !self.motion.caret_clearance()
                 && (sit_at + 0.45..signature_end).contains(&rest)
                 && cat.style != cat::Style::Classic
             {
@@ -220,9 +239,14 @@ impl Scene {
                 .flow
                 .advance(&p, yaw, self.motion.travel_speed(), dt);
         }
-        self.render
-            .tail
-            .advance(dt, self.motion.travel_velocity(), cfg.tail_sway);
+        if cfg.idle_tail && cfg.idle_fx {
+            self.render
+                .tail
+                .advance(dt, self.motion.travel_velocity(), cfg.tail_sway);
+        } else {
+            p.tail_wave = 0.;
+            self.render.tail = Default::default();
+        }
         self.render.ball = self.motion.ball_rotation();
         self.render.meow = fx.meow;
         self.render.dizzy = fx.dizzy;
@@ -234,14 +258,19 @@ impl Scene {
         self.paint_frame(state, n)
     }
     fn paint_frame(&mut self, state: (pose::Pose, f32, f32), n: usize) -> Vec<u32> {
-        let mut pix = self.paint_body(state, n);
+        let mut pix = Vec::new();
+        self.paint_frame_into(&mut pix, state, n);
+        pix
+    }
+    fn paint_frame_into(&mut self, pix: &mut Vec<u32>, state: (pose::Pose, f32, f32), n: usize) {
+        self.paint_body_into(pix, state, n);
         let (amount, time) = self.dream();
         if amount > 0.01 {
             let (x, y) = self.render.head_pos;
             let s = n as f32 / 190.;
             let side = if x < 148. * s { 1. } else { -1. };
             fx::letters(
-                &mut pix,
+                pix,
                 n,
                 time,
                 amount,
@@ -252,10 +281,10 @@ impl Scene {
         }
         if let Some(impact) = self.motion.contact() {
             if let Some(hit) = self.render.strike {
-                fx::paw_contact(&mut pix, n, hit, self.render.forepaws, impact);
+                fx::paw_contact(pix, n, hit, self.render.forepaws, impact);
             } else {
                 fx::contact(
-                    &mut pix,
+                    pix,
                     n,
                     (self.hot.0 as i32, self.hot.1 as i32),
                     impact,
@@ -264,10 +293,9 @@ impl Scene {
             }
         }
         if let Some(voice) = self.message() {
-            voice.paint(&mut pix, n, false);
+            voice.paint(pix, n, false);
         }
-        self.render.shade(&mut pix, (0, 0), |_, _| true);
-        pix
+        self.render.shade(pix, (0, 0), |_, _| true);
     }
     fn dream(&self) -> (f32, f32) {
         let opacity = if self.sleep_letters > 0.01 {
@@ -333,9 +361,20 @@ impl Scene {
         self.hot = self.motion.hotspot(n);
         state
     }
-    fn paint_body(&mut self, (p, yaw, spin): (pose::Pose, f32, f32), n: usize) -> Vec<u32> {
+    fn paint_body(&mut self, state: (pose::Pose, f32, f32), n: usize) -> Vec<u32> {
+        let mut pix = Vec::new();
+        self.paint_body_into(&mut pix, state, n);
+        pix
+    }
+    fn paint_body_into(
+        &mut self,
+        pix: &mut Vec<u32>,
+        (p, yaw, spin): (pose::Pose, f32, f32),
+        n: usize,
+    ) {
         let fx = self.motion.effects;
-        let mut pix = self.render.draw(
+        self.render.draw_into(
+            pix,
             &self.cats[self.index],
             &p,
             yaw,
@@ -353,7 +392,7 @@ impl Scene {
         }
         overlay.meow = 0.;
         fx::decorate(
-            &mut pix,
+            pix,
             n,
             fx::Head::new(self.render.head_pos, &self.cats[self.index], &p, yaw),
             self.time as f32,
@@ -361,7 +400,6 @@ impl Scene {
             "",
             false,
         );
-        pix
     }
 }
 fn alert(s: &str) {
@@ -382,9 +420,6 @@ fn alert(s: &str) {
 fn run() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("--atlas") if args.len() == 3 => {
-            atlas::write(Path::new(&args[1]), Path::new(&args[2]))
-        }
         #[cfg(windows)]
         Some("--guard") => {
             if let Some(pid) = args.get(1).and_then(|s| s.parse().ok()) {
@@ -397,7 +432,17 @@ fn run() -> Result<(), String> {
         #[cfg(windows)]
         Some("--replay") if args.len() == 2 => win::replay(Path::new(&args[1])),
         #[cfg(windows)]
+        Some("--panel" | "--settings") => win::run_panel(),
+        #[cfg(windows)]
         Some("--play") => playground::run(),
+        #[cfg(not(any(windows, all(target_os = "macos", feature = "macos-app"))))]
+        Some("--panel" | "--settings") => {
+            let ep = panel::ensure_loopback()?;
+            println!("喵步统一控制面板已启动: {}", ep.url());
+            panel::wait_for_standalone_close();
+            Ok(())
+        }
+        Some("--panel-check" | "--check") => panel::self_check(),
         Some("--demo" | "--poses" | "--icon" | "--test-motion") => preview::export(&args),
         Some("--sheet") if args.len() == 3 => {
             preview::sheet(&cat::read(Path::new(&args[1]))?, Path::new(&args[2]))
@@ -423,11 +468,23 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         #[cfg(all(target_os = "macos", feature = "macos-app"))]
-        // Let AppKit preview a skin through its argument domain without
-        // overwriting the selection saved from the menu.
-        Some("-selectedSkin") if args.len() == 2 => macos::run(),
+        None | Some("--settings" | "--panel") => macos::run(),
         #[cfg(all(target_os = "macos", feature = "macos-app"))]
-        None | Some("--settings") => macos::run(),
+        Some(flag)
+            if flag.starts_with('-')
+                && !matches!(
+                    flag,
+                    "--sheet"
+                        | "--demo"
+                        | "--poses"
+                        | "--icon"
+                        | "--test-motion"
+                        | "--panel-check"
+                        | "--check"
+                ) =>
+        {
+            macos::run()
+        }
         #[cfg(windows)]
         None => win::run(false),
         #[cfg(not(windows))]
@@ -439,7 +496,8 @@ fn run() -> Result<(), String> {
 fn main() {
     if let Err(e) = run() {
         #[cfg(windows)]
-        if !std::env::args().nth(1).is_some_and(|a| a.starts_with("--")) {
+        if !win::cursor_stranded() && !std::env::args().nth(1).is_some_and(|a| a.starts_with("--"))
+        {
             alert(&e)
         }
         eprintln!("{e}");

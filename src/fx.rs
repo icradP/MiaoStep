@@ -76,9 +76,12 @@ fn over(dst: &mut u32, rgb: u32, a: f32) {
     *dst = mix(0) | mix(8) | mix(16) | mix(24);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "macos", feature = "macos-app")))]
 mod lettering {
-    use std::{cell::RefCell, ptr::null_mut, rc::Rc};
+    use std::{cell::RefCell, rc::Rc};
+    #[cfg(windows)]
+    use std::ptr::null_mut;
+    #[cfg(windows)]
     use windows_sys::{
         Win32::{Foundation::RECT, Graphics::Gdi::*},
         w,
@@ -118,11 +121,13 @@ mod lettering {
         })
     }
 
+    #[cfg(windows)]
     struct Scratch {
         dc: HDC,
         bitmap: HBITMAP,
         font: HFONT,
     }
+    #[cfg(windows)]
     impl Drop for Scratch {
         fn drop(&mut self) {
             unsafe {
@@ -139,6 +144,61 @@ mod lettering {
         }
     }
 
+    #[cfg(all(target_os = "macos", feature = "macos-app"))]
+    fn raster(text: &str, n: usize, loud: bool) -> Option<Mask> {
+        unsafe extern "C" {
+            fn miaostep_raster_label(
+                text: *const std::ffi::c_char,
+                px: u32,
+                max_w: u32,
+                max_h: u32,
+                out_buf: *mut u8,
+                out_w: *mut u32,
+                out_h: *mut u32,
+            ) -> u8;
+        }
+        let max_w = (n * 4 / 5).clamp(32, 512);
+        let lines = text.contains('\n');
+        let letters = text
+            .lines()
+            .map(|s| s.chars().count())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let target = (n as f32 * if loud { 0.096 } else { 0.081 }).round() as usize;
+        let px = target
+            .clamp(if loud { 13 } else { 11 }, 64)
+            .min((max_w / letters).max(8));
+        let max_h = (px * if lines { 4 } else { 2 }).clamp(16, 256);
+        let c_text = std::ffi::CString::new(text).ok()?;
+        let mut buf = vec![0u8; max_w * max_h];
+        let mut out_w = 0u32;
+        let mut out_h = 0u32;
+        let ok = unsafe {
+            miaostep_raster_label(
+                c_text.as_ptr(),
+                px as u32,
+                max_w as u32,
+                max_h as u32,
+                buf.as_mut_ptr(),
+                &mut out_w,
+                &mut out_h,
+            )
+        };
+        if ok == 0 || out_w == 0 || out_h == 0 {
+            return None;
+        }
+        let w = (out_w as usize).min(max_w);
+        let h = (out_h as usize).min(max_h);
+        buf.truncate(w * h);
+        Some(Mask {
+            width: w,
+            height: h,
+            coverage: buf,
+        })
+    }
+
+    #[cfg(windows)]
     fn raster(text: &str, n: usize, loud: bool) -> Option<Mask> {
         let width = (n * 4 / 5).min(512);
         let lines = text.contains('\n');
@@ -432,7 +492,7 @@ impl Canvas<'_> {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "macos", feature = "macos-app")))]
     fn label_bubble(&mut self, h: P, radius: P, amount: f32) -> P {
         let drift = (self.t * 9.).sin() * 1.1;
         let c = inset(
@@ -469,25 +529,29 @@ impl Canvas<'_> {
     }
 
     fn speak(&mut self, h: P, amount: f32, message: &str, loud: bool) {
-        #[cfg(windows)]
+        #[cfg(any(windows, all(target_os = "macos", feature = "macos-app")))]
         {
             if let Some(mask) = lettering::label(message.trim(), self.n, loud) {
                 let half = p(mask.width as f32, mask.height as f32) / (2. * self.scale);
                 let pad = if loud { p(9., 5.) } else { p(7., 4.) };
                 let r = p((half.x + pad.x).max(16.), (half.y + pad.y).max(11.));
                 let c = self.label_bubble(h, r, amount);
-                let x = ((c.x - half.x) * self.scale).round() as usize;
-                let y = ((c.y - half.y) * self.scale).round() as usize;
+                let x = ((c.x - half.x) * self.scale).round().max(0.) as usize;
+                let y = ((c.y - half.y) * self.scale).round().max(0.) as usize;
                 for (dy, row) in mask.coverage.chunks_exact(mask.width).enumerate() {
-                    let start = (y + dy) * self.n + x;
-                    for (dst, &v) in self.buf[start..start + row.len()].iter_mut().zip(row) {
+                    if y + dy >= self.n {
+                        break;
+                    }
+                    let start = (y + dy) * self.n + x.min(self.n);
+                    let avail = self.n.saturating_sub(x).min(row.len());
+                    for (dst, &v) in self.buf[start..start + avail].iter_mut().zip(&row[..avail]) {
                         over(dst, INK, amount * f32::from(v) / 255.);
                     }
                 }
                 return;
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, all(target_os = "macos", feature = "macos-app"))))]
         let _ = message;
         // The original automatic voice opens from its center. Scale both
         // the tail and text with it; only enlarge for tiny cursor surfaces.
@@ -718,6 +782,9 @@ pub(crate) fn letters(
     to: P,
     near_top: f32,
 ) {
+    if n < 16 || n > pixels.len() / n {
+        return;
+    }
     let scale = n as f32 / 190.;
     let mut canvas = Canvas {
         buf: pixels,

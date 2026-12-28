@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Live profile transitions shared by the desktop and playground.
 use super::{Landing, Motion, Scroll, TAU};
-use crate::settings::Settings;
+use crate::{pose::Vec2, settings::Settings};
 
 impl Settings {
     pub(super) fn accepts_key(&self, source: u8) -> bool {
+        if !self.actions_enabled || !self.strike_enabled {
+            return false;
+        }
         match source {
             1 => self.left_click,
             2 => self.right_click,
@@ -14,12 +17,19 @@ impl Settings {
         }
     }
 
+    pub(crate) fn accepts_buttons(&self, buttons: u8) -> bool {
+        [1, 2, 3, 4]
+            .into_iter()
+            .any(|key| buttons & key == key && self.accepts_key(key))
+    }
+
     fn accepts_drag(&self, text: bool) -> bool {
         if text { self.text } else { self.drag }
     }
 
     pub(crate) fn accepts_scroll(&self, direction: i32) -> bool {
-        self.scroll
+        self.actions_enabled
+            && self.scroll
             && match direction.signum() {
                 1 => self.scroll_up,
                 -1 => self.scroll_down,
@@ -33,12 +43,13 @@ impl Scroll {
     // visible angle and velocity, then settle on the closest upright pose
     // within braking distance. An allowed wheel packet can take over again.
     fn finish_turn(&mut self, tempo: f32) {
-        if !self.active || self.landing.is_some() {
+        if !self.active || self.landing.is_some() && (self.goal - self.angle).abs() < TAU {
             return;
         }
         let predicted = self.angle + self.speed * (0.09 / tempo);
         let distance = (predicted / TAU).round() * TAU - self.angle;
         let duration = (0.12 + 0.046 * distance.abs()) / tempo;
+        self.goal = self.angle + distance;
         self.landing = Some(Landing {
             start: self.angle,
             initial: self.speed,
@@ -50,9 +61,87 @@ impl Scroll {
 }
 
 impl Motion {
+    // Decide before pursuit spends a frame pulling a clicking paw to
+    // the new pointer. Use the raw desktop point, not the cat's delayed
+    // displacement: a click on a distant but stationary target must land.
+    pub(crate) fn prioritize_travel(&mut self, point: Vec2, buttons: u8, text: bool) -> bool {
+        if self.buttons == 0 {
+            self.moving_press = false;
+        }
+        if self.moving_press {
+            return true;
+        }
+        let fresh = buttons & !self.buttons != 0;
+        let first = self.buttons == 0 && buttons != 0;
+        let active = self.tap < 1. || !self.pending.is_empty() || self.effects.impact > 0.;
+        let selecting = self.settings.text
+            && if first {
+                text && buttons & 1 != 0
+            } else {
+                self.text_press
+            };
+        let long = !first && (self.press_time >= self.settings.hold_delay || self.held_anchor);
+        let deliberate = buttons != 0 && (selecting || long && self.settings.drag);
+        let mut threshold = self.settings.move_px.max(1.);
+        if buttons != 0 && self.settings.drag {
+            threshold = threshold.min(self.settings.drag_px);
+        }
+        // On Windows both edges can arrive before the first paint. Only
+        // use native offsets after the down edge, never the approach.
+        let span = self
+            .from_press
+            .map_or(0., Vec2::length)
+            .max(self.press_peak);
+        let departed = self
+            .strike_origin
+            .is_some_and(|at| (point - at).length() > threshold)
+            || self.from_release.is_some_and(|d| d.length() > threshold);
+        let fast_start = first && self.settings.accepts_buttons(buttons) && span > threshold;
+        let interrupt = !deliberate && (fast_start || active && (departed || span > threshold));
+        if interrupt {
+            self.cancel_strike();
+            self.speech.interrupt_click();
+            // Continue the gait even if this button later passes the
+            // hold delay. Preserve native drag events and text selection.
+            self.moving_press = fast_start || self.buttons != 0 && !fresh;
+        }
+        if fresh && !self.moving_press {
+            self.strike_origin = Some(point);
+        } else if !active || interrupt {
+            self.strike_origin = None;
+        }
+        interrupt && (!fresh || fast_start)
+    }
+
     // Do not cancel the entire input stream. The actual held mask, initial
     // text role and unrelated gesture progress must survive a profile edit.
     pub(crate) fn apply_settings(&mut self, cfg: Settings) {
+        if self.settings.actions_enabled != cfg.actions_enabled {
+            let desktop = self.desktop_overlay;
+            *self = Motion::new();
+            self.settings = cfg;
+            if desktop {
+                self.start_desktop();
+            }
+            return;
+        }
+        if !cfg.dash {
+            self.ground.rush = Default::default();
+        }
+        if !cfg.dash && !cfg.portal {
+            self.pouncing = false;
+        }
+        if !cfg.sleep {
+            self.drowsy = false;
+            self.effects.sleep = 0.;
+        }
+        if !cfg.loading {
+            self.loading = false;
+            self.effects.loading = 0.;
+        }
+        if !cfg.wake {
+            self.wake = 0.;
+        }
         let cancel_drag = self.dragging && !cfg.accepts_drag(self.text_press);
         if cancel_drag || (!self.dragging && !cfg.accepts_drag(self.released_text)) {
             self.drag_mix = 0.;
@@ -72,16 +161,18 @@ impl Motion {
         if !cfg.accepts_drag(self.released_text) {
             self.clearance_left = 0.;
         }
-        self.pending.retain(|&key| cfg.accepts_key(key));
+        self.pending.retain(|press| cfg.accepts_key(press.source));
         if self.source != 0 && !cfg.accepts_key(self.source) {
             self.tap = 1.;
             self.source = 0;
+            self.repeat_tap = false;
             self.paw = 0;
             self.strike_aim = None;
             self.effects.impact = 0.;
         }
         if !cfg.hold || self.source == 0 {
             self.held_anchor = false;
+            self.hold_stretch = 0.;
             self.effects.hold = 0.;
             self.release = 0.;
         }

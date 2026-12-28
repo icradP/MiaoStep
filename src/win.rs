@@ -11,7 +11,9 @@ mod caption;
 mod composite;
 pub(crate) mod desktop;
 mod glyph;
+mod hotkeys;
 mod output;
+pub(crate) mod panel_host;
 mod recovery;
 mod replay;
 #[cfg(test)]
@@ -24,6 +26,16 @@ pub(crate) use glyph::{BusyClock, marker_side};
 pub(crate) use rim::Pointer;
 pub(crate) fn replay(dir: &std::path::Path) -> Result<(), String> {
     replay::write(dir)
+}
+pub fn run_panel() -> Result<(), String> {
+    panel_host::run_standalone()
+}
+
+static CURSOR_STRANDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PANEL_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn cursor_stranded() -> bool {
+    CURSOR_STRANDED.load(std::sync::atomic::Ordering::Acquire)
 }
 
 #[cfg(test)]
@@ -52,6 +64,8 @@ use windows_sys::{
 const TRAY: u32 = WM_APP + 16;
 const CMD: u32 = WM_APP + 17;
 const CURSOR_REFRESH: u32 = WM_APP + 18;
+const RECORD_SHORTCUT: u32 = WM_APP + 19;
+const SHORTCUT_FAILURE: u32 = WM_APP + 20;
 const CAT: usize = 100;
 const CLASS: *const u16 = w!("MiaoStep_NativeCursor_2");
 const PET_CLASS: *const u16 = w!("MiaoStep_TransparentPet");
@@ -102,12 +116,24 @@ pub fn guard(pid: u32) {
         if QueryFullProcessImageNameW(parent.0, 0, path.as_mut_ptr(), &mut n) == 0 {
             return;
         }
-        let Ok(exe) = std::env::current_exe() else {
-            return;
-        };
-        if !String::from_utf16_lossy(&path[..n as usize])
-            .eq_ignore_ascii_case(&exe.to_string_lossy())
+        let mut self_path = [0u16; 32768];
+        let mut sn = self_path.len() as u32;
+        let same = if QueryFullProcessImageNameW(
+            GetCurrentProcess(),
+            0,
+            self_path.as_mut_ptr(),
+            &mut sn,
+        ) != 0
         {
+            String::from_utf16_lossy(&path[..n as usize])
+                .eq_ignore_ascii_case(&String::from_utf16_lossy(&self_path[..sn as usize]))
+        } else if let Ok(exe) = std::env::current_exe() {
+            String::from_utf16_lossy(&path[..n as usize])
+                .eq_ignore_ascii_case(&exe.to_string_lossy())
+        } else {
+            false
+        };
+        if !same {
             return;
         }
         if SetEvent(ready.0) == 0 {
@@ -130,12 +156,14 @@ impl Arrow {
         let pid = std::process::id();
         let (ready, active) = session.prepare(pid, desktop)?;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let child = Command::new(exe)
+        let mut child = Command::new(exe)
             .arg("--guard")
             .arg(pid.to_string())
             .spawn()
             .map_err(|e| e.to_string())?;
         if unsafe { WaitForSingleObject(ready.0, 5000) } != WAIT_OBJECT_0 {
+            let _ = child.kill();
+            let _ = child.wait();
             return Err("未能启动光标恢复助手，已取消替换。".into());
         }
         Ok(Self {
@@ -181,9 +209,11 @@ impl CursorSink for Arrow {
                 }
                 self.changed = true;
             }
-            // SetSystemCursor consumes this non-shared private cursor.
+            // SetSystemCursor consumes this non-shared private cursor on success.
             if SetSystemCursor(frame, id) == 0 {
-                return Err(error());
+                let err_msg = error();
+                DestroyCursor(frame);
+                return Err(err_msg);
             }
         }
         Ok(())
@@ -191,7 +221,9 @@ impl CursorSink for Arrow {
 }
 impl Drop for Arrow {
     fn drop(&mut self) {
-        let _ = self.restore();
+        if self.restore().is_err() && self.changed {
+            CURSOR_STRANDED.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
@@ -268,6 +300,37 @@ impl Drop for Surface {
     }
 }
 
+// A separately launched --panel has a different address space. The
+// tray keeps ownership of all hotkeys. Only scalar status codes cross.
+pub(crate) fn tray_recording(active: bool) {
+    unsafe {
+        let h = FindWindowW(CLASS, null());
+        if !h.is_null() {
+            PostMessageW(h, RECORD_SHORTCUT, usize::from(active), 0);
+        }
+    }
+}
+
+pub(crate) fn tray_key_failures() -> Vec<u32> {
+    let mut result = Vec::new();
+    unsafe {
+        let h = FindWindowW(CLASS, null());
+        if h.is_null() {
+            return result;
+        }
+        for i in 0..68 {
+            let mut id = 0;
+            if SendMessageTimeoutW(h, SHORTCUT_FAILURE, i, 0, SMTO_ABORTIFHUNG, 60, &mut id) == 0
+                || id == 0
+            {
+                break;
+            }
+            result.push(id as u32);
+        }
+    }
+    result
+}
+
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         let suspend = |flag: usize, on: bool| {
@@ -282,6 +345,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             PostMessageW(h, CMD, 7, isize::from(on));
         };
         match m {
+            SHORTCUT_FAILURE => crate::controls::failures().get(w).copied().unwrap_or(0) as isize,
             WM_NCHITTEST => HTTRANSPARENT as isize,
             WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
             WM_CLOSE => {
@@ -344,7 +408,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
         }
     }
 }
-fn menu(h: HWND, paused: bool, scale: usize, scene: &Scene, auto: bool) -> usize {
+const AUTO_SIZE: usize = 13;
+const SIZE_CHOICES: [(usize, u32); 6] =
+    [(14, 64), (15, 88), (2, 112), (3, 152), (4, 192), (16, 224)];
+
+fn menu(h: HWND, scene: &Scene, auto: bool) -> usize {
     unsafe {
         let mut p = POINT::default();
         GetCursorPos(&mut p);
@@ -367,12 +435,22 @@ fn menu(h: HWND, paused: bool, scale: usize, scene: &Scene, auto: bool) -> usize
             };
             AppendMenuW(m, flag, id, text.as_ptr());
         };
+        let cfg = &scene.motion.settings;
         add(
             1,
-            if paused {
-                "继续使用猫咪光标"
+            if cfg.follow_enabled {
+                "暂停跟随"
             } else {
-                "暂停并恢复系统光标"
+                "恢复跟随"
+            },
+            false,
+        );
+        add(
+            17,
+            if cfg.pet_visible {
+                "隐藏小猫"
+            } else {
+                "显示小猫"
             },
             false,
         );
@@ -384,8 +462,13 @@ fn menu(h: HWND, paused: bool, scale: usize, scene: &Scene, auto: bool) -> usize
         }
         add(5, "重新载入角色", false);
         add(0, "", false);
-        for (i, name) in ["小号", "中号", "大号"].iter().enumerate() {
-            add(2 + i, name, scale == i);
+        add(AUTO_SIZE, "随屏幕自动缩放", cfg.auto_size);
+        for (id, points) in SIZE_CHOICES {
+            add(
+                id,
+                &format!("角色大小 · {points} 点"),
+                !cfg.auto_size && cfg.base_points() == points,
+            );
         }
         for (key, label, mode) in [
             (6, "空心定位环", "ring"),
@@ -528,15 +611,19 @@ fn cursor_retry(last: &mut Instant, now: Instant, suspended: bool) -> Instant {
 }
 impl Display {
     fn render_dpi(&self) -> usize {
-        self.dpi.clamp(96, 192)
+        self.dpi.clamp(96, 384)
     }
-    fn screen(&self, scale: usize) -> Screen {
+    pub(crate) fn short_edge(&self) -> f32 {
+        let r = self.rect;
+        (r.right - r.left).min(r.bottom - r.top) as f32 * 96. / self.dpi.max(96) as f32
+    }
+    fn screen(&self, points: usize) -> Screen {
         let rect = self.rect;
         let max_n = (rect.right - rect.left)
             .min(rect.bottom - rect.top)
             .saturating_sub(16)
-            .clamp(16, 320) as usize;
-        let n = ([112, 152, 192][scale] * self.render_dpi() / 96).min(max_n);
+            .clamp(16, crate::desktop::MAX_BITMAP as i32) as usize;
+        let n = ((points * self.render_dpi() + 48) / 96).clamp(16, max_n);
         Screen { rect, n }
     }
 }
@@ -1055,6 +1142,41 @@ unsafe extern "system" fn pet_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
         _ => unsafe { DefWindowProcW(h, m, w, l) },
     }
 }
+// Each opening owns a small click-through window. Never allocate a
+// desktop-wide bitmap spanning the gap between distant displays.
+struct Overlays {
+    main: Pet,
+    entry: Option<Pet>,
+}
+
+impl Overlays {
+    fn hide(&mut self) {
+        self.main.hide();
+        if let Some(entry) = &mut self.entry {
+            entry.hide();
+        }
+    }
+
+    fn draw(
+        &mut self,
+        at: POINT,
+        pixels: &[u32],
+        n: usize,
+        trail: Option<(POINT, &[u32])>,
+    ) -> Result<(), String> {
+        if let Some((point, tail)) = trail {
+            let entry = match &mut self.entry {
+                Some(entry) => entry,
+                slot => slot.insert(Pet::new(n)?),
+            };
+            entry.draw(point, tail, n, true)?;
+        } else if let Some(entry) = &mut self.entry {
+            entry.hide();
+        }
+        self.main.draw(at, pixels, n, true)
+    }
+}
+
 struct Pet {
     h: HWND,
     canvas: Canvas,
@@ -1887,11 +2009,13 @@ pub fn run(smoke: bool) -> Result<(), String> {
         }
         let result = (|| -> Result<(), String> {
             let mut engine = desktop::live();
-            let mut scale = engine.scene.motion.settings.size;
             let mut frames = CursorFrames::default();
-            let mut monitor: HMONITOR = null_mut();
+            let mut coordinate_dpi = 0;
             let mut cursor_mode = engine.scene.motion.settings.cursor.clone();
-            let mut pet = Pet::new(152)?;
+            let mut pet = Overlays {
+                main: Pet::new(152)?,
+                entry: None,
+            };
             let mut place = Placement::default();
             let mut arrow = Arrow::begin(&session, true)?;
             let clock = Pacer::new();
@@ -1901,7 +2025,9 @@ pub fn run(smoke: bool) -> Result<(), String> {
             let mut prev = None::<POINT>;
             let mut last_text = false;
             let mut displays = Displays::default();
-            let mut paused = false;
+            let mut shortcuts = hotkeys::Hotkeys::new(h);
+            shortcuts.refresh(&engine.scene);
+            let mut paused = !engine.scene.motion.settings.pet_visible;
             let mut auto = engine.scene.motion.settings.auto_pause;
             let mut fullscreen = false;
             let mut next_scan = last;
@@ -1918,7 +2044,12 @@ pub fn run(smoke: bool) -> Result<(), String> {
                         break;
                     }
                     match msg.message {
-                        WM_QUIT | WM_HOTKEY => break 'frames,
+                        WM_QUIT => break 'frames,
+                        WM_HOTKEY if msg.wParam == 1 => break 'frames,
+                        RECORD_SHORTCUT => {
+                            crate::panel::set_recording(msg.wParam != 0);
+                            shortcuts.refresh(&engine.scene);
+                        }
                         CURSOR_REFRESH => {
                             // Keep a live selection and its movement history.
                             frames.refresh();
@@ -1926,20 +2057,34 @@ pub fn run(smoke: bool) -> Result<(), String> {
                             next = Instant::now();
                             next_scan = next;
                         }
-                        CMD => {
-                            let action = if msg.wParam == 0 {
+                        CMD | WM_HOTKEY => {
+                            let command = if msg.message == WM_HOTKEY {
+                                let Some(id) = shortcuts.action(msg.wParam) else {
+                                    continue;
+                                };
+                                Some(id)
+                            } else {
+                                None
+                            };
+                            let action = if command.is_some() {
+                                0
+                            } else if msg.wParam == 0 {
                                 // TrackPopupMenu runs a nested message loop.
                                 // A visible pet would be frozen over the menu.
                                 pet.hide();
                                 arrow.restore()?;
                                 frames = CursorFrames::default();
-                                menu(h, paused, scale, &engine.scene, auto)
+                                menu(h, &engine.scene, auto)
                             } else {
                                 msg.wParam
                             };
+                            let command = command.or(match action {
+                                1 => Some(crate::controls::FOLLOW),
+                                17 => Some(crate::controls::VISIBLE),
+                                id if id >= CAT => Some(crate::controls::SKIN + (id - CAT) as u32),
+                                _ => None,
+                            });
                             match action {
-                                1 => paused = !paused,
-                                2..=4 => scale = action - 2,
                                 5 => {
                                     pet.hide();
                                     arrow.restore()?;
@@ -1954,10 +2099,10 @@ pub fn run(smoke: bool) -> Result<(), String> {
                                     .into();
                                 }
                                 10 => {
-                                    if let Err(e) =
-                                        Command::new(crate::settings::beside("MiaoStep-Panel.exe"))
-                                            .spawn()
-                                    {
+                                    crate::panel::set_notify_hook(|_| {
+                                        PANEL_DIRTY.store(true, std::sync::atomic::Ordering::Release);
+                                    });
+                                    if let Err(e) = panel_host::open_from_tray() {
                                         crate::alert(&format!("控制面板启动失败。{e}"));
                                     }
                                 }
@@ -1967,17 +2112,42 @@ pub fn run(smoke: bool) -> Result<(), String> {
                                 }
                                 8 => auto = !auto,
                                 9 => break 'frames,
-                                id if id >= CAT && id - CAT < engine.scene.names().len() => {
-                                    engine.scene.select(id - CAT)
-                                }
                                 _ => {}
                             }
-                            if matches!(action, 2..=6 | 8 | 11 | 12) || action >= CAT {
-                                engine.scene.motion.settings.size = scale;
-                                engine.scene.motion.settings.auto_pause = auto;
-                                if let Err(e) = engine.scene.motion.settings.save() {
+                            let size_choice = SIZE_CHOICES.iter().find(|(id, _)| *id == action);
+                            if matches!(action, 5 | 6 | 8 | 11 | 12 | AUTO_SIZE)
+                                || size_choice.is_some()
+                                || command.is_some()
+                            {
+                                let selected_skin = engine.scene.motion.settings.skin.clone();
+                                let selected_cursor = engine.scene.motion.settings.cursor.clone();
+                                let mut merged = engine
+                                    .scene
+                                    .profile
+                                    .latest_or(&engine.scene.motion.settings);
+                                if action == AUTO_SIZE {
+                                    merged.choose_size(0);
+                                } else if let Some(&(_, points)) = size_choice {
+                                    merged.choose_size(points);
+                                }
+                                merged.auto_pause = auto;
+                                if matches!(action, 6 | 11 | 12) {
+                                    merged.cursor = selected_cursor;
+                                }
+                                if action == 5 {
+                                    merged.skin = selected_skin;
+                                }
+                                if let Some(id) = command {
+                                    crate::controls::apply(&mut merged, &engine.scene.cats, id);
+                                }
+                                if let Err(e) = engine.scene.profile.save(&merged) {
                                     crate::alert(&e);
                                 }
+                                engine.scene.apply_settings(merged);
+                                engine.sync_tracking();
+                                crate::panel::refresh_from_disk();
+                                paused = !engine.scene.motion.settings.pet_visible;
+                                shortcuts.refresh(&engine.scene);
                             }
                             let interrupted = paused
                                 || GetWindowLongPtrW(h, GWLP_USERDATA) != 0
@@ -2000,7 +2170,11 @@ pub fn run(smoke: bool) -> Result<(), String> {
                             next_scan = last;
                         }
                         WM_INPUT => {
-                            if !paused && !fullscreen && GetWindowLongPtrW(h, GWLP_USERDATA) == 0 {
+                            if !paused
+                                && engine.scene.motion.settings.follow_enabled
+                                && !fullscreen
+                                && GetWindowLongPtrW(h, GWLP_USERDATA) == 0
+                            {
                                 let edge =
                                     pending.read(&msg, swapped, prev.map(|p| (p, last_text)));
                                 // An idle tick or a hidden-pointer probe can both
@@ -2015,7 +2189,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
                         }
                         m if m == taskbar && m != 0 => {
                             if Shell_NotifyIconW(NIM_ADD, &tray) == 0 {
-                                return Err("通知区域重启后无法重建菜单，已停用光标。".into());
+                                let _ = Shell_NotifyIconW(NIM_MODIFY, &tray);
                             }
                         }
                         _ => {
@@ -2024,13 +2198,26 @@ pub fn run(smoke: bool) -> Result<(), String> {
                     }
                 }
                 let now = Instant::now();
+                if PANEL_DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    let latest = engine
+                        .scene
+                        .profile
+                        .latest_or(&engine.scene.motion.settings);
+                    engine.scene.apply_settings(latest);
+                    engine.sync_tracking();
+                    auto = engine.scene.motion.settings.auto_pause;
+                    paused = !engine.scene.motion.settings.pet_visible;
+                    shortcuts.refresh(&engine.scene);
+                    next_scan = now;
+                }
                 if now < next {
                     clock.wait(next)?;
                     continue;
                 }
                 if engine.poll_settings() {
-                    scale = engine.scene.motion.settings.size;
                     auto = engine.scene.motion.settings.auto_pause;
+                    paused = !engine.scene.motion.settings.pet_visible;
+                    shortcuts.refresh(&engine.scene);
                     next_scan = now;
                 }
                 if cursor_mode != engine.scene.motion.settings.cursor {
@@ -2039,6 +2226,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
                     cursor_mode.clone_from(&engine.scene.motion.settings.cursor);
                 }
                 if now >= next_scan {
+                    shortcuts.refresh(&engine.scene);
                     let mut s = 0;
                     fullscreen = auto
                         && SHQueryUserNotificationState(&mut s) >= 0
@@ -2073,20 +2261,46 @@ pub fn run(smoke: bool) -> Result<(), String> {
                 let pt = info.ptScreenPos;
                 let active_role = role(info.hCursor);
                 let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-                let (display, screen) = displays.desktop(mon, now, pt, scale)?;
-                if prev.is_none_or(|old| monitor != mon && !screen.contains(old)) {
+                let Ok((display, refreshed)) = displays.desktop(mon, now) else {
+                    pet.hide();
+                    displays.0.clear();
+                    prev = None;
+                    next = cursor_retry(&mut last, now, true);
+                    continue;
+                };
+                let dpi = display.dpi.clamp(96, 768);
+                if prev.is_none() {
                     engine.reset_tracking();
                     place = Placement::default();
-                    prev = None;
+                } else if coordinate_dpi != dpi {
+                    // The native position is global in pixels. Re-express
+                    // both ends of the chase before measuring the next step.
+                    engine.change_pixel_scale(coordinate_dpi as f32 / dpi as f32);
+                    place = Placement::default();
                 }
-                monitor = mon;
-                frames.present_at(
-                    &mut arrow,
-                    active_role,
-                    marker_side(display.dpi),
-                    &cursor_mode,
-                    now,
-                )?;
+                if refreshed || coordinate_dpi != dpi || prev.is_none() {
+                    displays.sync_desktop(&mut engine, dpi);
+                    coordinate_dpi = dpi;
+                }
+                if !engine.scene.motion.settings.follow_enabled {
+                    arrow.restore()?;
+                    frames = CursorFrames::default();
+                    pending = Raw::default();
+                } else if frames
+                    .present_at(
+                        &mut arrow,
+                        active_role,
+                        marker_side(display.dpi),
+                        &cursor_mode,
+                        now,
+                    )
+                    .is_err()
+                {
+                    pet.hide();
+                    prev = None;
+                    next = cursor_retry(&mut last, now, true);
+                    continue;
+                }
                 let text = active_role == Some(OCR_IBEAM);
                 last_text = text;
                 let loading = matches!(active_role, Some(OCR_WAIT | OCR_APPSTARTING));
@@ -2113,6 +2327,8 @@ pub fn run(smoke: bool) -> Result<(), String> {
                 if repressed != 0 {
                     engine.scene.motion.repress(repressed);
                 }
+                let points = engine.canvas_points(display.short_edge(), dt);
+                let screen = displays.connected(display, pt, points as usize);
                 let mut input = screen.input(
                     pt,
                     display.dpi,
@@ -2133,7 +2349,13 @@ pub fn run(smoke: bool) -> Result<(), String> {
                     active_role.is_none().then_some(info.hCursor),
                 );
                 let position = place.present(&engine, &screen, pt, &input, &frame);
-                pet.draw(position, &engine.pixels, screen.n, true)?;
+                let trail = desktop::portal_layer(&engine, pt, &input);
+                if pet.draw(position, &engine.pixels, screen.n, trail).is_err() {
+                    pet.hide();
+                    prev = None;
+                    next = cursor_retry(&mut last, now, true);
+                    continue;
+                }
                 active_period = display
                     .interval
                     .max(frame_period(engine.scene.motion.settings.fps));

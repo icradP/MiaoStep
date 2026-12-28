@@ -69,14 +69,22 @@ fn appkit() {
     let swiftc = Command::new("xcrun")
         .args(["--find", "swiftc"])
         .output()
-        .expect("xcrun");
+        .expect("Failed to run xcrun --find swiftc");
+    assert!(
+        swiftc.status.success(),
+        "xcrun could not locate swiftc; please install Xcode Command Line Tools"
+    );
     let path = PathBuf::from(String::from_utf8(swiftc.stdout).unwrap().trim());
     let arch = match env::var("CARGO_CFG_TARGET_ARCH").unwrap().as_str() {
         "aarch64" => "arm64",
         "x86_64" => "x86_64",
         _ => panic!("Unsupported macOS architecture"),
     };
-    let target = format!("{arch}-apple-macosx14.0");
+    let deploy = env::var("MACOSX_DEPLOYMENT_TARGET")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "14.0".into());
+    let target = format!("{arch}-apple-macosx{deploy}");
     let status = Command::new("xcrun")
         .args(["--sdk", "macosx", "swiftc"])
         .args([
@@ -90,23 +98,24 @@ fn appkit() {
             "macos/bridge.h",
             "macos/App.swift",
             "macos/Input.swift",
-            "macos/Settings.swift",
-            "macos/Tuning.swift",
+            "macos/Hotkeys.swift",
+            "macos/Panel.swift",
             "-module-cache-path",
         ])
         .arg(out.join("swift-modules"))
         .arg("-o")
         .arg(&object)
         .status()
-        .expect("swiftc");
-    assert!(status.success(), "AppKit build failed");
+        .expect("Failed to invoke swiftc");
+    assert!(status.success(), "AppKit/WebKit Swift compilation failed");
     let lib = path
         .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
+        .and_then(|p| p.parent())
+        .expect("Invalid swiftc toolchain path")
         .join("lib/swift/macosx");
     println!("cargo:rustc-link-search=native={}", lib.display());
-    println!("cargo:rustc-link-arg={}", object.display());
-    println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
+    println!("cargo:rustc-link-arg-bin=MiaoStep={}", object.display());
+    println!("cargo:rustc-link-arg-bin=MiaoStep=-framework");
+    println!("cargo:rustc-link-arg-bin=MiaoStep=WebKit");
+    println!("cargo:rustc-link-arg-bin=MiaoStep=-Wl,-rpath,/usr/lib/swift");
 }

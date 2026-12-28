@@ -15,10 +15,11 @@ struct Joint {
     guide: V,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Tail {
     joints: [Joint; SEGMENTS],
     elapsed: f32,
+    stalled: bool,
     last_yaw: Option<f32>,
     travel: V,
     wind: V,
@@ -27,13 +28,37 @@ pub(crate) struct Tail {
     amount: f32,
 }
 
+// Rotate the trailing segments toward the normal of a linked floor
+// opening. Work in the hip frame shared by the two views, preserving both
+// the attached root and the length of each segment. The base can peel
+// away before the very tip has cleared the opening.
+pub(super) fn thread(points: &mut Curve, pitch: f32, amount: f32, release: f32) {
+    let guide = *points;
+    for i in 0..SEGMENTS {
+        let u = (i as f32 + 0.5) / SEGMENTS as f32;
+        let weight = amount * (1. - smooth((release - 0.24 * u) / 0.76));
+        let segment = guide[i + 1] - guide[i];
+        let bend = (u * TAU - amount * 2.8).sin() * 0.36 + 0.16;
+        let angle = -std::f32::consts::FRAC_PI_2 - pitch - bend;
+        let normal = v(0.14 * (u * TAU).cos(), angle.sin(), -angle.cos()).normalize_or_zero();
+        let direction = segment
+            .normalize_or_zero()
+            .lerp(normal, weight)
+            .normalize_or_zero();
+        points[i + 1] = points[i] + direction * segment.length();
+    }
+}
+
 impl Tail {
     /// Integrate every input sample, including button events between paints.
     pub fn advance(&mut self, dt: f32, speed: Vec2, sway: f32) {
         let speed = v(speed.x, 0., speed.y);
         let magnitude = speed.length();
         let drive = speed / (105. + magnitude);
-        self.elapsed += dt;
+        if dt > 0.18 {
+            self.stalled = true;
+        }
+        self.elapsed = (self.elapsed + dt).min(0.12);
         self.amount = sway;
         self.travel = self.travel.lerp(drive, 1. - (-10. * dt).exp());
         self.wind = self.wind.lerp(self.travel - drive, 1. - (-16. * dt).exp());
@@ -55,11 +80,12 @@ impl Tail {
         radii: [f32; 2],
     ) {
         let dt = std::mem::take(&mut self.elapsed);
+        let stalled = std::mem::take(&mut self.stalled);
         if dt <= 0. {
             return;
         } // One-off portrait, no active simulation.
         let previous = self.last_yaw.replace(yaw);
-        let reset = previous.is_none() || dt > 0.18;
+        let reset = previous.is_none() || stalled || dt > 0.18;
         let delta = yaw - previous.unwrap_or(yaw);
         let turn = delta.sin().atan2(delta.cos());
         let wind = ry(self.wind, -yaw);
@@ -147,6 +173,25 @@ mod tests {
 
     fn line(axis: V) -> Curve {
         std::array::from_fn(|i| v(0., 30., -24.) + axis * (3. * i as f32))
+    }
+
+    #[test]
+    fn a_threaded_tail_follows_the_rim_without_pulling_away_from_the_hip() {
+        for tick in 0..=60 {
+            let t = tick as f32 / 60.;
+            let mut chain = line(-V::Z);
+            let root = chain[0];
+            thread(
+                &mut chain,
+                -1.6 + 1.7 * t,
+                smooth(4. * t),
+                smooth(3. * t - 1.8),
+            );
+            assert_eq!(chain[0], root);
+            for pair in chain.windows(2) {
+                assert!(((pair[1] - pair[0]).length() - 3.).abs() < 0.0001);
+            }
+        }
     }
 
     #[test]

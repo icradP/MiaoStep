@@ -242,13 +242,31 @@ impl Speech {
         }
     }
 
-    fn click(&mut self, dt: f32, interval: f32) -> Option<Cue> {
+    pub(super) fn interrupt_click(&mut self) {
+        self.previous_key = 0;
+        self.state.pressed = 0;
+        if matches!(
+            self.current,
+            Some(Cue::Click(_) | Cue::Combo(_) | Cue::Multi(_) | Cue::Hold(_) | Cue::Release(_))
+        ) {
+            self.current = None;
+        }
+    }
+
+    pub(super) fn advance_click_clock(&mut self, dt: f32) {
         self.gap = (self.gap + dt).min(1.);
+    }
+
+    pub(super) fn repeated(&self, key: u8, interval: f32) -> bool {
+        self.previous_key == key && self.gap <= interval + 1e-6
+    }
+
+    fn click(&mut self, interval: f32) -> Option<Cue> {
         let key = std::mem::take(&mut self.press);
         if key == 0 {
             return None;
         }
-        let combo = self.previous_key == key && self.gap <= interval + 1e-6;
+        let combo = self.repeated(key, interval);
         self.previous_key = key;
         self.gap = 0.;
         self.count = if combo {
@@ -331,7 +349,7 @@ impl Motion {
                 && self.fall == 0.
                 // A new press during wheel coasting waits for landing.
                 // A subsequent wheel tick cancels it and clears the queue.
-                && (self.tap < 1. || self.pending.back() == Some(&pressed)),
+                && (self.tap < 1. || self.pending.back().is_some_and(|p| p.source == pressed)),
             drag: self.dragging,
             selection: self.text_press,
             scroll: self.roll.active,
@@ -360,7 +378,7 @@ impl Motion {
         if wheel != 0 && self.press_after_wheel {
             s.previous_key = 0;
         }
-        let click = s.click(dt, self.settings.combo_ms / 1000.);
+        let click = s.click(self.settings.combo_ms / 1000.);
         let old = &s.state;
         let changed = wheel != 0 && wheel != s.direction;
         s.wheel_idle = (s.wheel_idle + dt).min(1.);

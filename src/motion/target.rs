@@ -60,7 +60,7 @@ impl Motion {
         self.pointer.form = if enabled { form } else { Form::Plain };
     }
     pub(crate) fn hovering_text(&self) -> bool {
-        self.over_text() && self.buttons == 0 && !self.dragging && self.clearance_left == 0.
+        self.caret_clearance() && self.buttons == 0 && !self.dragging && self.clearance_left == 0.
     }
     // A selection continues to own the gesture after leaving the edit.
     // Only an ordinary drag should follow an ordinary ring at close range.

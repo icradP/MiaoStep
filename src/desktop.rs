@@ -3,12 +3,19 @@
 //! Hosts supply the pointer, display bounds and backing scale. A single
 //! simulation produces a premultiplied bitmap and a pointer-relative origin.
 mod actions;
+mod appearance;
+pub(crate) mod layout;
 pub(crate) mod options;
+mod portal;
+mod pounce;
 use crate::{
     Scene, cat,
     motion::{Form, GROUND_Y, desktop_turn},
     pose::{Vec2, vec2},
 };
+// 256 logical points at up to 400% display scaling.
+pub(crate) const MAX_BITMAP: usize = 1024;
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Input {
@@ -51,8 +58,6 @@ struct Tracking {
     fixed: Option<Vec2>,
     turn_rate: f32,
     reach: f32,
-    dash_min: f32,
-    dash_speed: f32,
 }
 impl Default for Tracking {
     fn default() -> Self {
@@ -62,8 +67,6 @@ impl Default for Tracking {
             fixed: None,
             turn_rate: 1.24,
             reach: 0.,
-            dash_min: 480.,
-            dash_speed: 1.,
         }
     }
 }
@@ -101,7 +104,6 @@ struct Pursuit {
     input_speed: f32,
     slow_reverse: bool,
     contact_left: f32,
-    catching_up: bool,
     previous: Option<Vec2>,
     behind: Vec2,
 }
@@ -123,10 +125,16 @@ impl Pursuit {
         if raw != Vec2::ZERO {
             self.motion_span = dt * 1.75;
             let length = raw.length();
-            self.intent = self.intent * (-length / 6.).exp() + raw;
-            if self.intent.length() >= 2. {
-                self.heading = self.intent.normalize_or_zero();
-                self.intent = self.heading * self.intent.length().min(7.);
+            // Rolling uses the ball's travel axis. A direction change
+            // must not switch the follow side on the first upright frame.
+            if self.rolling {
+                self.intent = Vec2::ZERO;
+            } else {
+                self.intent = self.intent * (-length / 6.).exp() + raw;
+                if self.intent.length() >= 2. {
+                    self.heading = self.intent.normalize_or_zero();
+                    self.intent = self.heading * self.intent.length().min(7.);
+                }
             }
         }
         self.contact_left = if contact {
@@ -161,23 +169,12 @@ impl Pursuit {
         let distance = target.length();
         self.destination = None;
         let guided = tracking.centered() > 0. && self.contact_left <= 0. && !self.rolling;
-        self.catching_up = !contact && (self.catching_up || distance > tracking.dash_min);
-        let boost = if self.catching_up {
-            tracking.dash_speed
-        } else {
-            1.
-        };
         let elapsed = dt;
-        let dt = if contact {
-            dt
-        } else {
-            dt * tracking.speed * boost
-        };
-        // Long throws get a faster opening stride, never a one-frame warp.
-        // A click shortens the approach so the paw lands at the real point.
-        let (speed, rate) = if contact { (4400., 35.) } else { (1550., 3.5) };
-        let mut budget = (speed * dt).max(distance * (1. - (-rate * dt).exp()));
-        if !contact && self.behind != Vec2::ZERO {
+        // A button may change the paw's target but never the cat's
+        // travel budget. A distant click must be allowed to outrun it.
+        let dt = dt * tracking.speed;
+        let mut budget = 1550. * dt;
+        if self.behind != Vec2::ZERO {
             // Brake on approach, without adding latency to ordinary walking.
             let approach = distance * (1. - (-17. * dt).exp());
             budget = budget.min(approach.max(136. * dt));
@@ -238,9 +235,6 @@ impl Pursuit {
         if !guided || self.behind == Vec2::ZERO {
             self.slow_reverse = false;
         }
-        if self.behind == Vec2::ZERO {
-            self.catching_up = false;
-        }
         (raw, step)
     }
 }
@@ -248,6 +242,7 @@ impl Pursuit {
 #[derive(Default)]
 struct Placement {
     offset: Vec2,
+    grip_margin: f32,
     // Available transparent margins can only shrink during one visit to
     // an edge. A disappearing Z, blinking ear or curled tail never pulls
     // the resting body back toward the wall.
@@ -299,6 +294,13 @@ impl Placement {
             let size = input.points;
             lo += Vec2::splat(2.) - start * size;
             hi += end * size - Vec2::splat(2.);
+            // A planted paw needs less space than a sleeping or rolling
+            // body. Give up only the margin on the pointer's side.
+            if input.left < input.right {
+                lo.x -= self.grip_margin * size;
+            } else {
+                hi.x += self.grip_margin * size;
+            }
         }
         if let Some((_, anchor, _)) = self.rest {
             let d = anchor - vec2(input.x, input.y) - canvas;
@@ -310,8 +312,9 @@ impl Placement {
         }
         let ease = |last: f32, low: f32, high: f32| {
             let required = 0f32.clamp(low.min(high), high);
-            let decay = if required.abs() > 1. { 3. } else { 19. };
-            (required + (last - required) * (-input.dt * decay).exp()).clamp(low.min(high), high)
+            // Use one response through the last pixel. Switching decay
+            // rates at the seam can discharge a large offset in one tick.
+            (required + (last - required) * (-input.dt * 19.).exp()).clamp(low.min(high), high)
         };
         canvas
             + vec2(
@@ -360,11 +363,20 @@ pub(crate) struct Pet {
     pub(crate) originals: Vec<cat::Cat>,
     tracking: Tracking,
     idle_settings: (u8, f32),
+    applied_skin: Option<usize>,
+    animating: bool,
+    canvas_size: f32,
+    last_short_edge: f32,
+    last_ground: Option<Vec2>,
+    parked: bool,
     pub(crate) pixels: Vec<u32>,
     pursuit: Pursuit,
-    pounce: actions::Pounce,
+    pounce: pounce::Pounce,
+    air_pat: actions::AirPat,
+    portal: Option<portal::Portal>,
     upper_rest: Option<(Vec2, Vec2, f32)>,
     placement: Placement,
+    pub(crate) displays: layout::Layout,
     fallen_at: Option<Vec2>,
     press: Option<Vec2>,
     quiet: f32,
@@ -389,20 +401,32 @@ impl Pet {
             skin,
             ..crate::settings::Settings::desktop()
         };
-        Self {
+        let mut pet = Self {
             originals: scene.cats.clone(),
             tracking: Tracking::default(),
             idle_settings: (0, 0.),
+            applied_skin: None,
+            animating: true,
+            canvas_size: 0.,
+            last_short_edge: 0.,
+            last_ground: None,
+            parked: false,
             scene,
             pixels: vec![],
             pursuit: Pursuit::default(),
-            pounce: actions::Pounce::default(),
+            pounce: pounce::Pounce::default(),
+            air_pat: actions::AirPat::default(),
+            portal: None,
             upper_rest: None,
             placement: Placement::default(),
+            displays: layout::Layout::default(),
             fallen_at: None,
             press: None,
             quiet: 0.,
-        }
+        };
+        let initial = pet.scene.current();
+        pet.select_skin(initial);
+        pet
     }
 
     pub(crate) fn poll_settings(&mut self) -> bool {
@@ -412,15 +436,45 @@ impl Pet {
         self.sync_tracking();
         self.placement = Placement::default();
         self.upper_rest = None;
+        self.applied_skin = Some(self.scene.current());
         self.originals.clone_from(&self.scene.cats);
         true
     }
 
-    // A monitor switch invalidates the coordinate history, but the native
-    // event queue may still own a physical press.
+    // A new Windows DPI changes the coordinate system, even far from the
+    // primary origin. Keep the rendered ground point in physical pixels.
+    // macOS already uses a common logical space across all backing scales.
+    #[cfg(any(windows, test))]
+    pub(crate) fn change_pixel_scale(&mut self, ratio: f32) {
+        let p = &mut self.pursuit;
+        if let Some(cursor) = &mut p.previous {
+            *cursor *= ratio;
+        }
+        let stance = self.scene.motion.change_pixel_scale(ratio);
+        p.behind += (p.behind + p.spacing + stance) * (ratio - 1.);
+        p.intent *= ratio;
+        for point in [&mut self.press, &mut self.fallen_at, &mut self.last_ground]
+            .into_iter()
+            .flatten()
+        {
+            *point *= ratio;
+        }
+        self.placement.offset *= ratio;
+        self.placement.rest = None;
+        self.upper_rest = None;
+        self.pounce.change_pixel_scale(ratio);
+        if let Some(portal) = &mut self.portal {
+            portal.change_pixel_scale(ratio);
+        }
+    }
+
+    // A topology change can invalidate coordinates while the native event
+    // queue still owns a physical press.
     pub(crate) fn reset_tracking(&mut self) {
         self.pursuit = Pursuit::default();
-        self.pounce = actions::Pounce::default();
+        self.pounce = pounce::Pounce::default();
+        self.air_pat = actions::AirPat::default();
+        self.portal = None;
         self.upper_rest = None;
         self.placement = Placement::default();
         self.fallen_at = None;
@@ -437,25 +491,162 @@ impl Pet {
         self.scene.motion.cancel_input();
     }
 
-    fn select_skin(&mut self, index: usize) {
+    pub(crate) fn select_skin(&mut self, index: usize) {
         let scene = &mut self.scene;
-        if scene.current() != index {
+        if index >= scene.cats.len() {
+            return;
+        }
+        if self.applied_skin != Some(index) || scene.current() != index {
+            self.applied_skin = Some(index);
             self.placement = Placement::default();
             self.upper_rest = None;
             scene.select(index);
             let settings = &mut scene.motion.settings;
-            if scene.cats[scene.index].style == cat::Style::Columbia {
-                settings.sit_after = 3.2;
-                // Leave room to put both paws down even after a short wake.
-                settings.nap_after = 8.;
-            } else {
-                settings.sit_after = crate::settings::Settings::default().sit_after;
-                settings.nap_after = 3.25;
+            if !settings.custom_rest_schedule {
+                if scene.cats[scene.index].style == cat::Style::Columbia {
+                    settings.sit_after = 3.2;
+                    // Leave room to put both paws down even after a short wake.
+                    settings.nap_after = 8.;
+                } else {
+                    settings.sit_after = crate::settings::Settings::default().sit_after;
+                    settings.nap_after = 3.25;
+                }
+                settings.validate_rest_times();
             }
         }
     }
 
-    pub(crate) fn sample(&mut self, mut input: Input) -> Frame {
+    // The global switch keeps positioning and the native cursor active.
+    // Freeze the renderer clock as well as the pose (tail, hair and gaze).
+    fn still_frame(&mut self, input: Input) -> Frame {
+        self.select_skin(input.skin as usize);
+        let point = vec2(input.x, input.y);
+        let scale = input.points / 190.;
+        self.tracking.reach = 36. * scale;
+        self.pursuit
+            .step(point, input.dt.clamp(0.0001, 0.1), false, &self.tracking);
+        if input.paint == 0 {
+            return Frame::default();
+        }
+        let n = (input.points * input.scale).round().clamp(16., MAX_BITMAP as f32) as usize;
+        let scene = &mut self.scene;
+        scene.render.shadow_amount = scene.motion.settings.shadow_strength;
+        scene.render.draw_into(
+            &mut self.pixels,
+            &scene.cats[scene.index],
+            &crate::pose::stand(),
+            -std::f32::consts::FRAC_PI_4,
+            0.,
+            0.,
+            n,
+            true,
+            false,
+        );
+        scene.render.shade(&mut self.pixels, (0, 0), |_, _| true);
+        let origin = -vec2(95., 126.) * scale - self.pursuit.spacing - self.pursuit.behind
+            + vec2(25., -10.) * (scale * (1. - self.tracking.centered()));
+        let surface = self.displays.body(input, origin, &self.placement);
+        let at = self.placement.place(surface, origin, &self.pixels, n);
+        Frame {
+            x: at.x,
+            y: at.y,
+            pixels: n as u32,
+            fps: scene.motion.settings.fps,
+        }
+    }
+
+    pub(crate) fn portal_layer(&self) -> Option<(Vec2, &[u32])> {
+        self.portal.as_ref()?.layer()
+    }
+
+    pub(crate) fn sample(&mut self, input: Input) -> Frame {
+        let pinned = !self.scene.motion.settings.follow_enabled;
+        if self.parked != pinned {
+            self.reset();
+            self.parked = pinned;
+            if !pinned {
+                // Resume from the visible pet, even after a long pause.
+                self.pursuit.previous = self.last_ground;
+            }
+        }
+        let pointer = vec2(input.x, input.y);
+        let foot = vec2(95., 126.) * (input.points / 190.);
+        let mut frame = if pinned {
+            // Run the idle timeline at a stationary virtual cursor. Real
+            // pointer travel, wheel and button history stay outside it.
+            if input.paint == 0 {
+                return Frame::default();
+            }
+            let fixed = self.last_ground.unwrap_or(pointer);
+            let delta = fixed - pointer;
+            self.scene.motion.primary_offsets(None, None);
+            self.scene.motion.primary_peaks(0., 0.);
+            self.render_sample(Input {
+                x: fixed.x,
+                y: fixed.y,
+                left: input.left + delta.x,
+                right: input.right - delta.x,
+                top: input.top + delta.y,
+                bottom: input.bottom - delta.y,
+                buttons: 0,
+                role: 0,
+                wheel: 0,
+                loading: 0,
+                peak: 0.,
+                ..input
+            })
+        } else {
+            self.render_sample(input)
+        };
+        if frame.pixels != 0 {
+            if pinned {
+                let at = self.last_ground.unwrap_or(pointer) - pointer - foot;
+                let stable = Placement::default();
+                let area = self.displays.body(input, at, &stable);
+                let pos = stable.predict(area, at);
+                frame.x = pos.x;
+                frame.y = pos.y;
+            }
+            self.last_ground = Some(pointer + vec2(frame.x, frame.y) + foot);
+        }
+        // Apply global opacity after measuring the full silhouette, so
+        // fading never changes clearance, the grip, or the system cursor.
+        if frame.pixels != 0 {
+            appearance::fade(&mut self.pixels, self.scene.motion.settings.pet_opacity);
+        }
+        frame
+    }
+
+    fn render_sample(&mut self, mut input: Input) -> Frame {
+        let clean = |v: f32, default: f32| if v.is_finite() { v } else { default };
+        input.dt = clean(input.dt, 1. / 60.);
+        input.x = clean(input.x, 0.);
+        input.y = clean(input.y, 0.);
+        input.left = clean(input.left, 1000.).max(-1e6);
+        input.top = clean(input.top, 1000.).max(-1e6);
+        input.right = clean(input.right, 1000.).max(-1e6);
+        input.bottom = clean(input.bottom, 1000.).max(-1e6);
+        input.peak = clean(input.peak, 0.).max(0.);
+        input.scale = clean(input.scale, 1.).clamp(1., 8.);
+        input.points = clean(input.points, 190.).clamp(16., 512.);
+        input = self.displays.pointer(input);
+        let enabled = self.scene.motion.settings.actions_enabled;
+        if self.animating != enabled {
+            self.animating = enabled;
+            self.reset();
+            self.scene.render = crate::model::Renderer::new();
+            self.scene.signature = 0.;
+            self.scene.sleep_letters = 0.;
+        }
+        if !enabled {
+            return self.still_frame(input);
+        }
+        if input.wheel != 0 && !self.scene.motion.settings.accepts_scroll(input.wheel) {
+            input.wheel = 0;
+        }
+        if !self.scene.motion.settings.dash && self.portal.is_none() {
+            self.scene.render.flight = 0.;
+        }
         let point = vec2(input.x, input.y);
         let buttons = input.buttons & 7;
         let down = buttons != 0;
@@ -463,19 +654,18 @@ impl Pet {
         if down && self.press.is_none() {
             self.press = Some(point);
         }
-        let holding_fall = self.fallen_at.is_some() || self.scene.motion.fallen();
-        // Focus can change the I-beam without a mouse packet. Start the
-        // clearance transition at normal cadence even after a long rest.
+        // A role change can refresh a caption, but it must not interrupt
+        // the animation clock or invalidate the resting ground anchor.
         let caret_changed = input.paint != 0
             && !down
             && !released
             && self.scene.motion.over_text()
                 != (input.role == 1 && self.scene.motion.settings.text);
+        let holding_fall = self.fallen_at.is_some() || self.scene.motion.fallen();
         let mut dt = input.dt.clamp(0.0001, 0.1);
         if self.quiet > 1.3
             && dt > 0.024
             && (buttons != 0
-                || caret_changed
                 || input.wheel != 0
                 || input.volume != 0
                 || self.pursuit.previous != Some(point))
@@ -486,21 +676,46 @@ impl Pet {
             dt = 1. / 60.;
         }
         input.dt = dt;
-        input.scale = input.scale.clamp(1., 8.);
-        input.points = input.points.clamp(1., 512. / input.scale);
         self.select_skin(input.skin as usize);
+        let density = input.scale.min(MAX_BITMAP as f32 / input.points);
+        let n = (input.points * density).round().clamp(16., MAX_BITMAP as f32) as u32;
+        let motion = &mut self.scene.motion;
+        motion.set_dpi((96. * density).round() as usize);
+        motion.set_scale(n as f32 / 190.);
+        if input.paint != 0 || input.left + input.right > 0. {
+            motion.hold_room(input.left, input.right, input.top, input.points);
+        }
+        // Use precise queued button edges when available. Otherwise
+        // infer the gesture origin from the first observed down sample.
+        if !motion.has_primary_sample() {
+            motion.primary_offsets(
+                self.press.map(|p| (point - p) * density),
+                released.then_some(Vec2::ZERO),
+            );
+            motion.primary_peaks(input.peak * density, 0.);
+        }
+        if released {
+            self.press = None;
+        }
+        let moving_press = motion.prioritize_travel(point, buttons, input.role == 1);
+        if moving_press {
+            self.pursuit.contact_left = 0.;
+        }
         self.tracking.turn_rate = self.scene.motion.settings.turn_rate;
-        self.tracking.reach = if self.scene.motion.is_dragging() {
+        self.tracking.reach = if self.scene.motion.pushing() {
             0.
         } else {
             36. * input.points / 190.
         };
         self.pursuit.facing = self.scene.motion.heading();
         self.pursuit.rolling = input.wheel != 0 || self.scene.motion.rolling();
-        self.tracking.dash_min = self.scene.motion.settings.dash_min * input.points / 190.;
-        self.tracking.dash_speed = self.scene.motion.settings.dash_speed;
         let striking = self.scene.motion.strike().is_some();
-        let pressing = buttons != 0 || released || self.scene.motion.pending_strike() || striking;
+        let clicking = self.scene.motion.settings.accepts_buttons(buttons);
+        let pressing = !moving_press
+            && (clicking
+                || self.scene.motion.is_dragging()
+                || self.scene.motion.pending_strike()
+                || striking);
         // Unpainted monitor events carry no screen geometry. Keep the
         // previous top-edge stance for stationary taps, including wide gaps.
         let planted = self.upper_rest.filter(|&(p, _, size)| {
@@ -510,46 +725,85 @@ impl Pet {
             .pursuit
             .previous
             .is_some_and(|old| self.scene.motion.resumes_from_idle(point - old));
-        if !holding_fall && (pressing && planted.is_none() || stroke || input.wheel != 0) {
+        // A stationary wheel gesture curls up at the current feet,
+        // even when the idle slot is distant from the follow position.
+        if !holding_fall && (pressing && planted.is_none() || stroke) {
             self.pursuit.behind += self.scene.motion.leave_idle();
         }
         // Pointer packets during a fall do not drive walking, a second
         // shake, or a pounce. Only the current destination matters on wake.
-        let (raw, step) = if holding_fall {
+        let (raw, mut step) = if holding_fall {
             self.pursuit.destination = None;
             (Vec2::ZERO, Vec2::ZERO)
         } else {
             self.pursuit
                 .step(point, dt, pressing && planted.is_none(), &self.tracking)
         };
-        let density = input.scale;
-        let n = (input.points * density).round() as u32;
         let scene = &mut self.scene;
         let motion = &mut scene.motion;
-        // Queue only the visible paw animation on a click across displays.
-        // Physical input and drag thresholds continue at the original time.
-        motion.wait_for_reach =
-            pressing && planted.is_none() && self.pursuit.behind.length() > input.points * 0.62;
         let interrupted = holding_fall
-            || input.wheel != 0
-            || motion.rolling()
+            || (moving_press && down)
             || motion.is_dragging()
-            || !motion.settings.dash
             || motion.effects.dizzy > 0.
             || motion.effects.happy > 0.
-            || input.loading != 0;
-        // A fast move followed by an edge press can arrive in the same frame.
+            || input.loading != 0 && !self.pounce.airborne() && self.portal.is_none();
         let at_top = input.paint != 0 && input.top < input.points * 0.34;
-        let rim_pat = pressing && at_top;
-        self.pounce
-            .advance(raw, dt, &self.tracking, interrupted || rim_pat, pressing);
-        motion.pouncing = self.pounce.active() && !pressing;
+        if interrupted || !motion.settings.portal {
+            self.portal = None;
+        } else if self.portal.is_none() && !self.pounce.committed() {
+            self.portal = portal::Portal::begin(&self.pursuit, motion, input, step);
+        }
+        if let Some(portal) = &mut self.portal {
+            if portal.advance(
+                &mut self.pursuit,
+                input,
+                motion.center_weight,
+                &mut self.placement,
+            ) {
+                step = Vec2::ZERO;
+            } else {
+                self.portal = None;
+            }
+        }
+        let tunneling = self.portal.is_some();
+        // A click at the end of a flick belongs to its final bound, even
+        // if the physical button has already come up during the run-up.
+        if tunneling
+            || interrupted
+            || input.wheel != 0
+            || motion.rolling()
+            || !motion.settings.dash
+            // Keep grounded upper-edge reaches unless already airborne.
+            || (striking || pressing && at_top) && !self.pounce.committed()
+        {
+            self.pounce = pounce::Pounce::default();
+        } else {
+            let units = input.points / 190.;
+            step = self
+                .pounce
+                .advance(&mut self.pursuit, motion, raw, step, dt, units);
+        }
+        motion.pouncing = tunneling || self.pounce.committed();
+        let landing = self
+            .portal
+            .as_ref()
+            .and_then(portal::Portal::landing)
+            .or_else(|| self.pounce.landing());
+        motion.wait_for_reach = tunneling
+            || landing.is_some()
+            || self.pounce.active() && !self.pounce.braking()
+            || (pressing
+                && planted.is_none()
+                && (self.pursuit.behind - motion.desktop_trail()).length() > input.points * 0.075);
         motion.destination = self.pursuit.destination;
-        motion.at_destination =
-            motion.destination.is_some() && self.pursuit.motion_span == 0. && step.length() <= 0.05;
-        // A fixed following side remains the idle anchor unless the user
-        // explicitly chose a separate destination for stationary animation.
+        motion.at_destination = if motion.pouncing {
+            self.pounce.braking()
+        } else {
+            motion.destination.is_some() && self.pursuit.motion_span == 0. && step.length() <= 0.05
+        };
+        // A separate idle bearing never owns a touchdown or a braking turn.
         if motion.at_destination
+            && !motion.pouncing
             && (self.tracking.fixed.is_none()
                 || motion.settings.idle_position != 0
                 || motion.settings.idle_gap > 0.)
@@ -563,20 +817,6 @@ impl Pet {
         } else {
             self.tracking.centered()
         };
-        motion.set_dpi((96. * density).round() as usize);
-        motion.set_scale(n as f32 / 190.);
-        // Use precise queued button edges when available. Otherwise
-        // infer the gesture origin from the first observed down sample.
-        if !motion.has_primary_sample() {
-            motion.primary_offsets(
-                self.press.map(|p| (point - p) * density),
-                released.then_some(Vec2::ZERO),
-            );
-            motion.primary_peaks(input.peak * density, 0.);
-        }
-        if released {
-            self.press = None;
-        }
         motion.context(input.role == 1, input.loading != 0, input.volume, 0., 0.);
         motion.pointer_form(match input.role {
             2 => Form::Link,
@@ -589,11 +829,12 @@ impl Pet {
             _ => Form::Plain,
         });
         // Do not measure a shake on the delayed trajectory.
-        motion.sample_stroke(raw);
+        motion.sample_stroke(if motion.pouncing { Vec2::ZERO } else { raw });
         self.quiet = if holding_fall
-            || caret_changed
             || raw != Vec2::ZERO
             || step != Vec2::ZERO
+            || tunneling
+            || self.pounce.active()
             || buttons != 0
             || released
             || input.volume != 0
@@ -604,30 +845,39 @@ impl Pet {
             self.quiet + dt
         };
         let d = step * density;
+        let mut state = if input.paint == 0 {
+            scene.simulate(dt, d.x, d.y, buttons, input.wheel)
+        } else {
+            scene.advance_frame(dt, d.x, d.y, buttons, input.wheel, n as usize)
+        };
+        // Button edges can arrive between display ticks. Evaluate the same
+        // landing clock there, before returning an unpainted input sample.
+        let swing = self
+            .air_pat
+            .advance(&mut scene.motion, landing, point, input.points);
         if input.paint == 0 {
-            scene.simulate(dt, d.x, d.y, buttons, input.wheel);
             return Frame::default();
         }
-        let mut state = scene.advance_frame(dt, d.x, d.y, buttons, input.wheel, n as usize);
         let grip = scene.motion.push_grip();
-        let (cx, cy) = scene.motion.chased(0, 0);
-        // A distant idle target can put the real pointer outside the bitmap.
-        let hot = scene.motion.desktop_hotspot(n as usize);
-        let origin = vec2(
-            cx as f32 - hot.x,
-            cy as f32 - hot.y - scene.motion.pointer_lift(n as usize) as f32,
-        ) / density
+        // Keep both stages of the chase in logical coordinates. Rounding
+        // the pivot and the spring independently makes slow turns shiver.
+        let mut hot = scene.motion.desktop_hotspot(n as usize);
+        hot.y += scene.motion.pointer_lift(n as usize) as f32;
+        let origin = scene.motion.desktop_trail()
+            - hot / density
             - self.pursuit.behind
             - self.pursuit.spacing;
         // The physical pointer is the origin of our desktop coordinates.
-        // Include both pursuit stages, I-beam clearance and monitor clipping.
+        // Include both pursuit stages, pointer form and monitor clipping.
         let fallen = scene.motion.fallen();
         let foot = vec2(95., 126.) * (input.points / 190.);
         let fixed = self.fallen_at.map(|at| at - point - foot);
         // Rotate the body around the moving grip, not the cursor around
         // the body. The ground-plane projection keeps diagonals aligned.
         scene.render.drag_view = 0.;
-        let origin = if let Some((reach, weight)) = grip {
+        let origin = if let Some(portal) = &mut self.portal {
+            portal.origin(input, origin, &self.displays, &mut self.placement)
+        } else if let Some((reach, weight)) = grip {
             let (sn, cs) = state.1.sin_cos();
             let direction = vec2(sn, cs * GROUND_Y);
             // Show more of the back feet when the cat is facing away.
@@ -649,15 +899,22 @@ impl Pet {
         } else {
             origin
         };
+        // A delayed pet can still be on another display. Resolve its
+        // footprint separately from cursor roles and contact effects.
+        let inset = if scene.motion.holding_aside() {
+            0.355 - 0.27 * scene.cats[scene.index].cursor_scale
+        } else {
+            0.
+        };
+        self.placement.grip_margin +=
+            (inset - self.placement.grip_margin) * (1. - (-12. * dt).exp());
+        let surface = self.displays.body(input, origin, &self.placement);
         self.placement.prepare(
-            input,
+            surface,
             origin,
             self.quiet > 0.25
                 && !pressing
                 && !fallen
-                // A temporary text pose must not become the anchor for
-                // the next pivot when the pointer returns to an arrow.
-                && !scene.motion.over_text()
                 && !scene.motion.rolling()
                 && !scene.motion.is_dragging(),
         );
@@ -672,8 +929,15 @@ impl Pet {
         let predicted = match (fixed, planted) {
             (Some(pos), _) => pos,
             (_, Some((_, pos, _))) if waiting || at_top && scene.motion.strike().is_some() => pos,
-            _ => self.placement.predict(input, origin),
+            _ => self.placement.predict(surface, origin),
         };
+        // Native windows land on whole display pixels. Carry the fraction
+        // into the ray origins so the cat and its contact shadow stay on
+        // the continuous path, even when the window moves by one pixel.
+        let screen = (point + predicted) * input.scale;
+        let subpixel = vec2(screen.x - screen.x.round(), screen.y - screen.y.round())
+            * (density / input.scale);
+        scene.render.subpixel = subpixel;
         let cursor = -predicted * density;
         let fx = scene.motion.effects;
         scene.render.strike = None;
@@ -688,17 +952,19 @@ impl Pet {
         {
             self.pounce.apply(scene, &mut state.0);
         }
-        let striking = actions::strike(scene, &mut state.0, state.1, cursor, input, n as usize);
-        let attention = if fallen {
+        let attention = if fallen || tunneling {
             0.
         } else {
             1. - fx.sleep.max(fx.dizzy).max(fx.happy).max(scene.signature)
         };
         // A held press narrows the eyes. Looking up or being pulled
         // quickly opens them again; a free pounce keeps its hunting look.
-        let up = crate::raster::smooth(1. - input.top / (input.points * 0.31)).max(
-            crate::raster::smooth(((foot.y + predicted.y) * 190. / input.points - 12.) / 15.),
-        );
+        let focus = self.pounce.focus().map_or(Vec2::ZERO, |mark| mark - point);
+        let top = (input.top + focus.y).max(0.);
+        let up =
+            crate::raster::smooth(1. - top / (input.points * 0.31)).max(crate::raster::smooth(
+                ((foot.y + predicted.y - focus.y) * 190. / input.points - 12.) / 15.,
+            ));
         let fast = crate::raster::smooth((scene.motion.travel_speed() - 130.) / 365.);
         let hold = fx.hold.max(scene.motion.drag_focus());
         let open_for_drag = if grip.is_some() { fast } else { 0. };
@@ -714,11 +980,39 @@ impl Pet {
         } else {
             target.max(scene.render.squint - dt * 8.).min(lid_limit)
         };
-        scene
-            .render
-            .gaze
-            .track(cursor, input.top * density, dt, attention);
-        self.pixels = scene.paint_frame(state, n as usize);
+        if scene.motion.settings.gaze_enabled {
+            scene
+                .render
+                .gaze
+                .track(cursor + focus * density, top * density, dt, attention);
+        } else {
+            scene.render.gaze = Default::default();
+        }
+        if let Some(portal) = &mut self.portal {
+            portal.prepare(
+                scene,
+                &mut state.0,
+                state.2,
+                input,
+                &self.displays,
+                n as usize,
+            );
+        }
+        // Apply the paw on top of the airborne pose, after drawing the
+        // trailing half of a portal so it never receives a second impact.
+        let striking = actions::strike(
+            scene,
+            &mut state.0,
+            state.1,
+            cursor,
+            input,
+            n as usize,
+            swing,
+        );
+        scene.paint_frame_into(&mut self.pixels, state, n as usize);
+        if let Some(portal) = &self.portal {
+            portal.paint(&mut self.pixels, n as usize, &scene.render, subpixel);
+        }
         // Re-clamping the panel around an outstretched paw would move
         // the target away from it. Keep the pre-strike body margins.
         let pos = if let Some(pos) = fixed {
@@ -739,19 +1033,20 @@ impl Pet {
             predicted
         } else {
             self.placement
-                .place(input, origin, &self.pixels, n as usize)
+                .place(surface, origin, &self.pixels, n as usize)
         };
         if fallen && self.fallen_at.is_none() {
             self.fallen_at = Some(point + pos + foot);
-            self.pounce = actions::Pounce::default();
+            self.pounce = pounce::Pounce::default();
         }
         self.upper_rest = (!fallen && at_top && pos.y + input.points * (126. - 28.) / 190. > 0.)
             .then_some((point, pos, input.points));
-        let fps = if self.quiet < 1.3 {
+        let fps = if self.quiet < 1.3 || caret_changed {
             scene.motion.settings.fps
-        } else if scene.cats[scene.index].style == cat::Style::Columbia
+        } else if (scene.cats[scene.index].style == cat::Style::Columbia
             && scene.signature > 0.001
-            && (scene.seat_age < 1.36 || scene.signature < 0.999)
+            && (scene.seat_age < 1.36 || scene.signature < 0.999))
+            || (scene.signature > 0.005 && scene.signature < 0.995)
         {
             scene.motion.settings.transition_fps
         } else {
@@ -782,6 +1077,255 @@ mod tests {
             points: 224.,
             scale: 1.,
             ..Input::default()
+        }
+    }
+
+    #[test]
+    fn parked_pet_stays_visible_and_idles_while_the_pointer_and_buttons_move() {
+        let mut pet = Pet::new();
+        let idle = Input {
+            points: 112.,
+            paint: 1,
+            ..at(500., 340.)
+        };
+        let f = pet.sample(idle);
+        let pos = vec2(f.x + idle.x, f.y + idle.y);
+        pet.scene.motion.settings.follow_enabled = false;
+        for tick in 0..180 {
+            let moved = Input {
+                x: 900. + tick as f32,
+                left: 900. + tick as f32,
+                right: 380. - tick as f32,
+                buttons: 1,
+                wheel: 120,
+                ..idle
+            };
+            let parked = pet.sample(moved);
+            assert!(
+                parked.pixels > 0
+                    && !pet.scene.motion.rolling()
+                    && pet.scene.motion.strike().is_none()
+            );
+            assert!((vec2(parked.x + moved.x, parked.y + moved.y) - pos).length() < 0.01);
+        }
+        assert!(pet.scene.motion.rest_seconds() > 2.);
+        pet.scene.motion.settings.follow_enabled = true;
+        for _ in 0..60 {
+            pet.sample(Input {
+                x: 870.,
+                left: 870.,
+                right: 410.,
+                ..idle
+            });
+        }
+        assert!((pet.last_ground.unwrap().x - 870.).abs() < 40.);
+    }
+
+    fn update_actions(pet: &mut Pet, set: impl FnOnce(&mut crate::settings::Settings)) {
+        let mut cfg = pet.scene.motion.settings.clone();
+        set(&mut cfg);
+        pet.scene.motion.apply_settings(cfg.validated());
+        pet.sync_tracking();
+    }
+
+    #[test]
+    fn global_action_switch_keeps_following_and_restores_only_enabled_actions() {
+        let mut pet = Pet::new();
+        let start = Input {
+            paint: 1,
+            points: 152.,
+            ..at(390., 360.)
+        };
+        pet.sample(Input {
+            wheel: -120,
+            ..start
+        });
+        assert!(pet.scene.motion.rolling());
+        update_actions(&mut pet, |s| {
+            s.actions_enabled = false;
+            s.dash = false;
+            s.right_click = false;
+        });
+        pet.sample(start);
+        let still = pet.pixels.clone();
+        for i in 0..60 {
+            let f = pet.sample(Input {
+                buttons: 7,
+                wheel: 120,
+                volume: 1,
+                role: 5,
+                loading: 1,
+                x: 500. + i as f32,
+                ..start
+            });
+            assert_eq!(f.pixels, 152);
+            assert!(pet.pixels == still);
+            assert!(!pet.pounce.active() && !pet.scene.motion.rolling());
+            assert!(pet.scene.motion.strike().is_none());
+        }
+        update_actions(&mut pet, |s| s.actions_enabled = true);
+        assert!(!pet.scene.motion.settings.dash && !pet.scene.motion.settings.right_click);
+        pet.sample(start);
+        assert!(!pet.scene.motion.rolling() && pet.scene.motion.strike().is_none());
+        pet.sample(Input {
+            buttons: 1,
+            ..start
+        });
+        assert!(pet.scene.motion.strike().is_some());
+    }
+
+    #[test]
+    fn disabling_clicks_mid_hit_clears_followups_but_preserves_dragging() {
+        let mut pet = Pet::new();
+        let input = Input {
+            paint: 1,
+            points: 152.,
+            ..at(640., 360.)
+        };
+        for key in [1, 0, 2, 0, 4, 0] {
+            pet.sample(Input {
+                buttons: key,
+                ..input
+            });
+        }
+        assert!(pet.scene.motion.pending_strike());
+        update_actions(&mut pet, |s| s.strike_enabled = false);
+        for key in [0, 1, 0, 2, 0, 3, 0, 4, 0] {
+            pet.sample(Input {
+                buttons: key,
+                ..input
+            });
+            assert!(pet.scene.motion.strike().is_none() && !pet.scene.motion.pending_strike());
+            assert!(pet.scene.render.strike.is_none() && pet.scene.motion.contact().is_none());
+        }
+        pet.sample(Input {
+            buttons: 1,
+            ..input
+        });
+        pet.sample(Input {
+            x: 680.,
+            buttons: 1,
+            ..input
+        });
+        assert!(pet.scene.motion.is_dragging());
+    }
+
+    #[test]
+    fn pounce_sleep_and_roll_can_be_cancelled_independently() {
+        let mut pet = Pet::new();
+        pet.scene.motion.settings.dash = true;
+        let input = Input {
+            paint: 1,
+            points: 152.,
+            ..at(150., 345.)
+        };
+        let other = Input { x: 1100., ..input };
+        pet.sample(input);
+        pet.sample(other);
+        assert!(pet.pounce.active());
+        update_actions(&mut pet, |s| s.dash = false);
+        pet.sample(input);
+        assert!(!pet.pounce.active() && pet.scene.render.lift == 0.);
+        update_actions(&mut pet, |s| s.scroll_turns = 5);
+        pet.sample(Input {
+            wheel: 120,
+            ..input
+        });
+        for _ in 0..11 {
+            pet.sample(input);
+        }
+        assert!(pet.scene.motion.rolling());
+        update_actions(&mut pet, |s| s.scroll = false);
+        for _ in 0..40 {
+            pet.sample(Input {
+                wheel: 120,
+                ..input
+            });
+        }
+        assert!(!pet.scene.motion.rolling());
+        for _ in 0..480 {
+            pet.sample(Input {
+                dt: 0.1,
+                paint: 0,
+                ..input
+            });
+        }
+        assert!(pet.scene.motion.effects.sleep > 0.98);
+        update_actions(&mut pet, |s| s.sleep = false);
+        for _ in 0..40 {
+            pet.sample(input);
+        }
+        assert_eq!(pet.scene.motion.effects.sleep, 0.);
+        assert!(pet.scene.motion.settings.sit && pet.scene.motion.settings.lie);
+        update_actions(&mut pet, |s| s.scroll = true);
+        pet.sample(Input {
+            wheel: 120,
+            ..input
+        });
+        assert!(pet.scene.motion.rolling() && !pet.pounce.active());
+    }
+
+    #[test]
+    fn text_hover_and_focus_changes_use_the_same_ground_as_an_arrow() {
+        for (x, y) in [(620., 360.), (703., 2.), (2., 340.)] {
+            let mut arrow = Pet::new();
+            let mut caret = Pet::new();
+            for tick in 0..365 {
+                let input = Input {
+                    paint: 1,
+                    points: 152.,
+                    scale: 1.,
+                    buttons: match tick {
+                        72..=75 => 1,
+                        110..=115 => 2,
+                        151..=154 => 4,
+                        _ => 0,
+                    },
+                    wheel: if tick == 196 { -120 } else { 0 },
+                    ..at(x + (32 - tick.min(32)) as f32 * 2., y)
+                };
+                let a = arrow.sample(input);
+                let b = caret.sample(Input {
+                    role: u8::from((15..280).contains(&tick) && !(91..94).contains(&tick)),
+                    ..input
+                });
+                let d = (a.x - b.x).hypot(a.y - b.y);
+                assert!(d < 0.01, "{x} {y} frame {tick} drifted {d}");
+                assert_eq!(arrow.scene.motion.heading(), caret.scene.motion.heading());
+                assert_eq!(arrow.scene.render.forepaws, caret.scene.render.forepaws);
+            }
+        }
+    }
+
+    #[test]
+    fn switching_to_an_ibeam_does_not_displace_a_sleeping_pet() {
+        for skin in 0..3 {
+            let mut pet = Pet::new();
+            let input = Input {
+                skin,
+                dt: 0.1,
+                points: 152.,
+                ..at(640., 360.)
+            };
+            for _ in 0..450 {
+                pet.sample(input);
+            }
+            let first = pet.sample(Input { paint: 1, ..input });
+            for tick in 0..40 {
+                let f = pet.sample(Input {
+                    role: u8::from(tick % 10 < 6),
+                    paint: 1,
+                    ..input
+                });
+                assert!(
+                    (f.x - first.x).hypot(f.y - first.y) < 0.05,
+                    "skin {skin}, frame {tick}"
+                );
+                if matches!(tick % 10, 0 | 6) {
+                    assert_eq!(f.fps, pet.scene.motion.settings.fps);
+                }
+                assert!(pet.scene.motion.effects.sleep > 0.98);
+            }
         }
     }
 
@@ -856,6 +1400,150 @@ mod tests {
         assert_eq!(pet.scene.render.lift, 0.);
     }
 
+    // A click still winding up must not pin the forepaws to the next
+    // pointer position, even with unseen button edges between refreshes.
+    #[test]
+    fn moving_after_a_press_immediately_returns_the_paws_to_the_run() {
+        for (hz, scale) in [(30, 1.), (60, 2.), (120, 1.5), (144, 1.)] {
+            for button in [1, 2, 3, 4] {
+                for held in [false, true] {
+                    let mut pet = Pet::new();
+                    pet.scene.motion.settings.dash = false;
+                    let start = Input {
+                        scale,
+                        dt: 1. / hz as f32,
+                        points: 152.,
+                        ..at(270., 360.)
+                    };
+                    pet.sample(start);
+                    pet.sample(Input {
+                        buttons: button,
+                        dt: 0.004,
+                        ..start
+                    });
+                    if !held {
+                        pet.sample(Input { dt: 0.018, ..start });
+                    }
+                    let mut min = f32::MAX;
+                    let mut max = f32::MIN;
+                    for frame in 0..hz {
+                        let moving = frame < hz * 3 / 4;
+                        let x = start.x + 720. * (frame + 1).min(hz * 3 / 4) as f32 / hz as f32;
+                        let paint = frame == 0 || frame % (hz / 20) == 0;
+                        let f = pet.sample(Input {
+                            x,
+                            left: x,
+                            right: 1280. - x,
+                            paint: u8::from(paint),
+                            buttons: if held && moving { button } else { 0 },
+                            ..start
+                        });
+                        let m = &pet.scene.motion;
+                        assert!(m.strike().is_none() && !m.pending_strike());
+                        assert!(m.contact().is_none() && m.push_grip().is_none());
+                        assert_eq!((m.effects.impact, m.effects.hold), (0., 0.));
+                        if paint {
+                            assert!(pet.scene.render.strike.is_none());
+                            if moving && frame > hz / 6 {
+                                assert!(m.travel_speed() > m.settings.run_speed);
+                                let y = pet.scene.render.forepaws[0].1 * 190. / f.pixels as f32;
+                                min = min.min(y);
+                                max = max.max(y);
+                            }
+                        }
+                    }
+                    assert!(
+                        max - min > 3.,
+                        "forepaw stayed planted at {hz} Hz, {button} held {held}, height {min}..{max}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_batched_down_uses_only_travel_after_the_press_and_preserves_selection() {
+        for (role, span, running) in [(0, 0., false), (0, 36., true), (1, 36., false)] {
+            let mut pet = Pet::new();
+            pet.sample(at(430., 350.));
+            pet.scene.motion.primary_offsets(Some(vec2(span, 0.)), None);
+            pet.sample(Input {
+                buttons: 1,
+                role,
+                ..at(466., 350.)
+            });
+            if span == 0. {
+                // Motion before the click should not swallow the click.
+                assert!(pet.scene.motion.strike().is_some());
+            } else {
+                assert!(pet.scene.motion.is_dragging());
+                assert_eq!(pet.scene.motion.push_grip().is_none(), running);
+                assert_eq!(pet.scene.motion.over_text(), role == 1);
+                assert!(pet.scene.motion.contact().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn travel_aborts_queued_contacts_without_cancelling_the_next_click() {
+        let mut pet = Pet::new();
+        let at_rest = at(520., 360.);
+        pet.sample(at_rest);
+        for key in [1, 0, 1, 0] {
+            pet.sample(Input {
+                buttons: key,
+                dt: 0.008,
+                ..at_rest
+            });
+        }
+        assert!(pet.scene.motion.pending_strike());
+        pet.sample(at(521., 361.));
+        assert!(pet.scene.motion.pending_strike());
+        let next = at(545., 370.);
+        pet.sample(next);
+        assert!(pet.scene.motion.strike().is_none() && !pet.scene.motion.pending_strike());
+        pet.sample(Input { buttons: 1, ..next });
+        let mut hits = 0;
+        for _ in 0..55 {
+            let previous = pet.scene.motion.effects.impact;
+            pet.sample(next);
+            let m = &pet.scene.motion;
+            if m.effects.impact > previous {
+                assert_eq!(m.strike().unwrap().0, 1);
+                hits += 1;
+            }
+        }
+        assert_eq!(hits, 1);
+    }
+
+    #[test]
+    fn an_existing_impact_ends_on_the_first_real_move() {
+        let mut pet = Pet::new();
+        let point = at(550., 450.);
+        pet.sample(point);
+        pet.sample(Input {
+            buttons: 1,
+            ..point
+        });
+        for _ in 0..24 {
+            pet.sample(point);
+            if pet.scene.motion.contact().is_some() {
+                break;
+            }
+        }
+        assert!(pet.scene.motion.contact().is_some());
+        pet.sample(Input {
+            paint: 1,
+            ..at(558., 450.)
+        });
+        assert!(pet.scene.render.strike.is_none());
+        assert_eq!(pet.scene.motion.effects.impact, 0.);
+        for _ in 0..50 {
+            pet.sample(at(558., 450.));
+            assert!(pet.scene.motion.contact().is_none());
+        }
+    }
+
     #[test]
     fn every_drag_heading_keeps_both_paws_at_the_pointer_at_walk_and_run_speed() {
         for (skin, hz) in [(0, 60), (1, 30), (2, 120)] {
@@ -897,7 +1585,9 @@ mod tests {
         for hz in [30, 60, 144] {
             let mut pet = Pet::new();
             let mut pt = vec2(2100., 3000.);
-            drag_frame(&mut pet, pt, 0, hz, 1, true);
+            for _ in 0..hz / 2 {
+                drag_frame(&mut pet, pt, 0, hz, 1, false);
+            }
             for _ in 0..hz {
                 pt.x += 950. / hz as f32;
                 drag_frame(&mut pet, pt, 0, hz, 1, false);
@@ -998,7 +1688,9 @@ mod tests {
     fn drag_circles_and_reversals_keep_the_grip_until_release() {
         let mut pet = Pet::new();
         let mut pt = vec2(3000., 3000.);
-        drag_frame(&mut pet, pt, 0, 60, 1, true);
+        for _ in 0..30 {
+            drag_frame(&mut pet, pt, 0, 60, 1, false);
+        }
         for i in 0..225 {
             let angle = if i < 170 {
                 i as f32 * 0.041
@@ -1206,7 +1898,11 @@ mod tests {
                 scale: 1.,
                 buttons: u8::from((74..143).contains(&tick)),
                 paint: u8::from(tick % 5 == 0),
-                ..at(306. + 2. * tick as f32, 360.)
+                // Establish the long press before changing to the grip.
+                ..at(
+                    306. + 2. * (tick - (tick - 74_i32).clamp(0, 25)) as f32,
+                    360.,
+                )
             };
             let reference = base.sample(input);
             for (pet, scale) in scaled.iter_mut().zip([1.25, 1.5, 2.]) {
@@ -1262,6 +1958,148 @@ mod tests {
             assert!((step - sign * 0.11).abs() < 1e-5);
             let step = desktop_turn(0., sign * (PI - 0.002), 1., 1. / 120.);
             assert!((step - sign * 0.1).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn a_moving_roll_unfolds_at_touchdown_before_returning_to_the_idle_slot() {
+        for (hz, speed, wait) in [
+            (30, 270., 0.),
+            (60, 120., 0.3),
+            (120, 90., 0.46),
+            (144, 60., 0.),
+        ] {
+            let mut pet = Pet::new();
+            let cfg = &mut pet.scene.motion.settings;
+            cfg.idle_position = 2;
+            cfg.idle_gap = 120.;
+            cfg.home_speed = speed;
+            cfg.return_delay = wait;
+            cfg.dash = false;
+            pet.sync_tracking();
+            let dt = 1. / hz as f32;
+            let mut last = Vec2::ZERO;
+            let mut landed = None;
+            let mut distance = 0.;
+            for i in -hz..5 * hz {
+                let t = i as f32 * dt;
+                let x = 725. + 310. * t.min(0.) + 350. * t.clamp(0., 0.35);
+                let y = 410. - 180. * t.clamp(0., 0.35);
+                let wheel = if i == 0 || i == hz / 5 { 120 } else { 0 };
+                let air = pet.scene.motion.rolling();
+                let f = pet.sample(Input {
+                    wheel,
+                    dt,
+                    points: 152.,
+                    scale: 1.,
+                    paint: u8::from(t > 0.42),
+                    ..at(x, y)
+                });
+                let p = vec2(f.x + 76., f.y + 100.8);
+                if air && !pet.scene.motion.rolling() {
+                    landed = Some((p, t));
+                }
+                if let Some((origin, time)) = landed {
+                    if t - time < 0.31 {
+                        assert!(
+                            (p - origin).length() < 0.1,
+                            "{hz} Hz moved while unfolding at {t}"
+                        );
+                    }
+                    let step = (p - last).length();
+                    assert!(step < 350. * dt, "{hz} Hz jumped {step} points at {t}");
+                    distance += step;
+                }
+                last = p;
+            }
+            let goal = crate::settings::direction(2).unwrap() * 120.;
+            assert!(
+                landed.is_some() && (last - goal).length() < 0.1,
+                "{hz} Hz {last:?}"
+            );
+            assert!(
+                (115.0..250.).contains(&distance),
+                "unexpected detour {distance}"
+            );
+        }
+    }
+
+    #[test]
+    fn stationary_roll_keeps_the_idle_anchor_and_moving_roll_preserves_a_fixed_follow_side() {
+        for (slot, side) in [(4, 0), (2, 5), (0, 1)] {
+            let mut pet = Pet::new();
+            let s = &mut pet.scene.motion.settings;
+            s.follow_position = side;
+            s.follow_gap = if side == 0 { 0. } else { 110. };
+            s.idle_position = slot;
+            s.idle_gap = if slot == 0 { 0. } else { 120. };
+            pet.sync_tracking();
+            let goal = crate::settings::direction(if slot == 0 { side } else { slot }).unwrap()
+                * if slot == 0 { 110. } else { 120. };
+            for i in -260..210 {
+                let advance = if slot == 0 {
+                    (i as f32).clamp(0., 22.)
+                } else {
+                    0.
+                };
+                let paint = i >= 0 && i % 3 == 0;
+                let f = pet.sample(Input {
+                    points: 152.,
+                    wheel: if i == 0 { 120 } else { 0 },
+                    paint: u8::from(paint),
+                    ..at(580. + 5. * advance, 400. - 3. * advance)
+                });
+                if paint && (slot != 0 || i >= 42) {
+                    let foot = vec2(f.x + 76., f.y + 100.8);
+                    assert!(
+                        (foot - goal).length() < 0.2,
+                        "slot {slot} frame {i}: {foot:?} vs {goal:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn slow_return_is_smooth_after_native_window_pixel_rounding() {
+        for scale in [1., 2.] {
+            let mut pet = Pet::new();
+            let mut centers = Vec::new();
+            for tick in -120..250 {
+                let t = tick as f32 / 120.;
+                let paint = t > 0.58 && t < 1.94;
+                let f = pet.sample(Input {
+                    dt: 1. / 120.,
+                    points: 152.,
+                    scale,
+                    paint: u8::from(paint),
+                    ..at(800. + 310. * t.min(0.), 360.)
+                });
+                if !paint {
+                    continue;
+                }
+                // Measure the visible silhouette after the host has snapped
+                // the window, not just the requested floating-point origin.
+                let n = f.pixels as usize;
+                let (mut x, mut y, mut count) = (0usize, 0usize, 0usize);
+                for (j, px) in pet.pixels.iter().enumerate() {
+                    if px >> 24 > 130 {
+                        x += j % n;
+                        y += j / n;
+                        count += 1;
+                    }
+                }
+                assert!(count > 0);
+                let window = vec2((f.x * scale).round(), (f.y * scale).round());
+                centers.push((window + vec2(x as f32, y as f32) / count as f32) / scale);
+            }
+            assert!((centers[0] - centers[centers.len() - 1]).length() > 20.);
+            let energy = centers
+                .windows(3)
+                .map(|p| (p[2] + p[0] - p[1] * 2.).length_squared())
+                .sum::<f32>();
+            let rms = (energy / (centers.len() - 2) as f32).sqrt();
+            assert!(rms < 0.25, "{scale}x return jitter {rms}");
         }
     }
 
@@ -1618,6 +2456,91 @@ mod tests {
     }
 
     #[test]
+    fn rapid_click_reversals_respect_the_pet_speed_and_only_hit_the_final_target() {
+        for hz in [30, 60, 120, 144] {
+            for key in [1, 2, 4, 3] {
+                let mut pet = Pet::new();
+                let cfg = &mut pet.scene.motion.settings;
+                cfg.follow_speed = 0.5;
+                cfg.follow_ms = 120;
+                cfg.dash = false;
+                pet.sync_tracking();
+                let click = |x, button| Input {
+                    dt: 1. / hz as f32,
+                    points: 152.,
+                    scale: 1.5,
+                    buttons: button,
+                    ..at(x, 375.)
+                };
+                for _ in 0..3 * hz {
+                    pet.sample(click(240., 0));
+                }
+                let mut last = 240.;
+                let mut hits = 0;
+                let start = hz / 4;
+                let back = start + hz / 6;
+                let mut farthest = 0f32;
+                for i in 0..hz * 2 {
+                    let x = if (start..back).contains(&i) {
+                        900.
+                    } else {
+                        240.
+                    };
+                    let buttons = if [0, start, back].contains(&i) {
+                        key
+                    } else {
+                        0
+                    };
+                    pet.sample(click(x, buttons));
+                    let m = &pet.scene.motion;
+                    let pos = x - pet.pursuit.behind.x + m.desktop_trail().x;
+                    assert!(
+                        (pos - last).abs() < 850. / hz as f32 + 1.,
+                        "{key} @ {hz}: {last} -> {pos}"
+                    );
+                    last = pos;
+                    if i >= start {
+                        farthest = farthest.max(pos);
+                        if i < back {
+                            assert!(m.contact().is_none() && m.strike().is_none());
+                        } else if m.contact().is_some() {
+                            assert!((pos - 240.).abs() < 15., "{hz} Hz {key} tick={i} pos={pos}");
+                            hits += 1;
+                        }
+                    }
+                }
+                assert!((245.0..400.).contains(&farthest) && hits > 0 && (last - 240.).abs() < 0.5);
+            }
+        }
+    }
+
+    #[test]
+    fn pressing_does_not_bypass_the_configured_follow_delay() {
+        for delay in [0, 42, 140] {
+            let mut pressed = Pet::new();
+            let mut free = Pet::new();
+            for pet in [&mut pressed, &mut free] {
+                pet.scene.motion.settings.follow_ms = delay;
+                pet.scene.motion.settings.dash = false;
+                pet.sample(at(180., 340.));
+            }
+            for tick in 0..12 {
+                let target = at(1050., 340.);
+                pressed.sample(Input {
+                    buttons: u8::from(tick < 3),
+                    ..target
+                });
+                free.sample(target);
+                let lag = |p: &Pet| p.pursuit.behind - p.scene.motion.desktop_trail();
+                assert!(
+                    (lag(&pressed) - lag(&free)).length() < 0.02,
+                    "{delay} ms frame {tick}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn idle_throttling_and_large_monitor_jumps_do_not_skip_the_first_stride() {
         let mut pet = Pet::new();
         for _ in 0..30 {
@@ -1636,6 +2559,11 @@ mod tests {
         let (_, first) = pursuit.step(vec2(3000., 0.), 1. / 60., false, &Tracking::default());
         assert!(first.x > 0. && first.x < 200.);
         for _ in 0..10 {
+            let (_, stride) = pursuit.step(vec2(3000., 0.), 1. / 60., true, &Tracking::default());
+            assert!(stride.length() <= 1551. / 60.);
+        }
+        assert!(pursuit.behind.x > 2700.);
+        for _ in 0..150 {
             pursuit.step(vec2(3000., 0.), 1. / 60., true, &Tracking::default());
         }
         assert!(pursuit.behind.length() < 1.);

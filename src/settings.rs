@@ -10,13 +10,43 @@ use std::{
 // Some JSON editors preserve a decimal suffix even for 120.0. Accept
 // numeric values with the panel's midpoint rounding, then apply the usual
 // per-control limits in validated(). A plain u32 would reject the profile.
+trait Whole: Sized {
+    fn from_rounded(n: f64) -> Self;
+}
+impl Whole for u8 {
+    fn from_rounded(n: f64) -> Self {
+        if !n.is_finite() || n <= 0. {
+            0
+        } else if n >= f64::from(u8::MAX) {
+            u8::MAX
+        } else {
+            n.round_ties_even() as u8
+        }
+    }
+}
+impl Whole for u32 {
+    fn from_rounded(n: f64) -> Self {
+        if !n.is_finite() || n <= 0. {
+            0
+        } else if n >= f64::from(u32::MAX) {
+            u32::MAX
+        } else {
+            n.round_ties_even() as u32
+        }
+    }
+}
+impl Whole for usize {
+    fn from_rounded(n: f64) -> Self {
+        u32::from_rounded(n) as usize
+    }
+}
+
 fn whole_number<'de, D, T>(input: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
-    T: TryFrom<u32>,
+    T: Whole,
 {
-    let n = f64::deserialize(input)?.round_ties_even() as u32;
-    T::try_from(n).map_err(|_| serde::de::Error::custom("integer is out of range"))
+    f64::deserialize(input).map(T::from_rounded)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -25,6 +55,11 @@ pub struct Settings {
     pub skin: String,
     #[serde(deserialize_with = "whole_number")]
     pub size: usize,
+    #[serde(deserialize_with = "whole_number")]
+    pub size_points: u32,
+    pub auto_size: bool,
+    #[serde(deserialize_with = "whole_number")]
+    pub pet_opacity: u8,
     pub shadow_strength: f32,
     pub cursor: String,
     #[serde(deserialize_with = "whole_number")]
@@ -45,7 +80,19 @@ pub struct Settings {
     #[serde(deserialize_with = "whole_number")]
     pub idle_position: u8,
     pub idle_gap: f32,
+    pub follow_enabled: bool,
+    pub pet_visible: bool,
+    pub hotkeys: crate::controls::Keys,
     pub auto_pause: bool,
+    pub actions_enabled: bool,
+    pub strike_enabled: bool,
+    pub gaze_enabled: bool,
+    pub stop_bounce: bool,
+    pub breathing: bool,
+    pub idle_tail: bool,
+    pub idle_rock: bool,
+    pub columbia_sit: bool,
+
     pub walk: bool,
     pub run: bool,
     pub backstep: bool,
@@ -157,8 +204,14 @@ pub struct Settings {
     pub edge_swing_s: f32,
     pub dash: bool,
     pub dash_min: f32,
+    pub dash_trigger: f32,
+    pub dash_stride: f32,
+    pub dash_brake: f32,
     pub dash_speed: f32,
+    pub portal: bool,
+    pub portal_min: f32,
     pub signature: bool,
+    pub custom_rest_schedule: bool,
     pub edge: bool,
     pub edge_line: bool,
     pub walk_speed: f32,
@@ -190,6 +243,8 @@ pub struct Settings {
     pub drag_pause_s: f32,
     pub release_px: f32,
     pub drag_resume_px: f32,
+    #[serde(deserialize_with = "whole_number")]
+    pub scroll_turns: u8,
     pub scroll_speed: f32,
     pub scroll_tail: f32,
     pub scroll_stop_s: f32,
@@ -211,6 +266,10 @@ impl Default for Settings {
         Self {
             skin: "小黑喵".into(),
             size: 1,
+            // A pre-slider profile contains just the old three-way index.
+            size_points: 0,
+            auto_size: false,
+            pet_opacity: 100,
             shadow_strength: 1.,
             cursor: "ring".into(),
             fps: 120,
@@ -224,7 +283,19 @@ impl Default for Settings {
             home_speed: 90.,
             idle_position: 0,
             idle_gap: 0.,
+            follow_enabled: true,
+            pet_visible: true,
+            hotkeys: Default::default(),
             auto_pause: true,
+            actions_enabled: true,
+            strike_enabled: true,
+            gaze_enabled: true,
+            stop_bounce: true,
+            breathing: true,
+            idle_tail: true,
+            idle_rock: true,
+            columbia_sit: true,
+
             walk: true,
             run: true,
             backstep: true,
@@ -334,10 +405,16 @@ impl Default for Settings {
             corner_min: 1.,
             edge_fold_s: 0.4,
             edge_swing_s: 0.7,
-            dash: true,
+            dash: false,
             dash_min: 480.,
+            dash_trigger: 1200.,
+            dash_stride: 320.,
+            dash_brake: 0.20,
             dash_speed: 1.,
+            portal: false,
+            portal_min: 800.,
             signature: false,
+            custom_rest_schedule: false,
             edge: true,
             edge_line: true,
             walk_speed: 20.0,
@@ -368,6 +445,7 @@ impl Default for Settings {
             drag_pause_s: 0.5,
             release_px: 12.,
             drag_resume_px: 12.,
+            scroll_turns: 1,
             scroll_speed: 1.0,
             scroll_tail: 0.16,
             scroll_stop_s: 0.16,
@@ -391,6 +469,51 @@ pub fn beside(file: &str) -> PathBuf {
         .unwrap_or_default()
         .with_file_name(file)
 }
+
+pub fn data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if !cfg!(test) {
+        let local = beside("settings.json");
+        if local.is_file()
+            && let Some(parent) = local.parent()
+        {
+            return parent.to_path_buf();
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join("Library/Application Support/MiaoStep");
+        }
+    }
+    #[cfg(windows)]
+    if !cfg!(test) {
+        let local = beside("settings.json");
+        if local.is_file() {
+            if let Some(parent) = local.parent() {
+                return parent.to_path_buf();
+            }
+        }
+        if let Some(parent) = local.parent() {
+            let probe = parent.join(format!("settings.{}.probe", std::process::id()));
+            if fs::write(&probe, b"").is_ok() {
+                let _ = fs::remove_file(&probe);
+                return parent.to_path_buf();
+            }
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata).join("MiaoStep");
+        }
+    }
+    beside("settings.json")
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .to_path_buf()
+}
+
+pub fn profile_path() -> PathBuf {
+    if cfg!(test) {
+        return beside("settings.json");
+    }
+    data_dir().join("settings.json")
+}
 // Clockwise from east in screen coordinates (positive Y down).
 pub(crate) fn direction(position: u8) -> Option<crate::pose::Vec2> {
     let (x, y) = match position {
@@ -412,6 +535,8 @@ impl Settings {
     // hosts and the gallery start from this one interactive profile.
     pub(crate) fn desktop() -> Self {
         Self {
+            size_points: 112,
+            auto_size: true,
             spin_px: 96.,
             spin_speed: 1850.,
             follow_ms: 42,
@@ -423,6 +548,37 @@ impl Settings {
             ..Self::default()
         }
     }
+    pub(crate) fn base_points(&self) -> u32 {
+        if self.size_points != 0 {
+            return self.size_points.clamp(48, 256);
+        }
+        let legacy = if cfg!(windows) {
+            [112, 152, 192]
+        } else {
+            [152, 190, 224]
+        };
+        legacy[self.size.min(2)]
+    }
+
+    pub(crate) fn canvas_target(&self, short_edge: f32) -> f32 {
+        let base = self.base_points() as f32;
+        let factor = if self.auto_size && short_edge.is_finite() && short_edge > 0. {
+            short_edge / 1080.
+        } else {
+            1.
+        };
+        (base * factor).round().clamp(48., 256.)
+    }
+
+    pub(crate) fn choose_size(&mut self, points: u32) {
+        if points == 0 {
+            self.auto_size = !self.auto_size;
+        } else {
+            self.size_points = points.clamp(48, 256);
+            self.auto_size = false;
+        }
+    }
+
     pub(crate) fn follow_delay(&self) -> u32 {
         (self.follow_ms as f32 / self.follow_speed)
             .round()
@@ -431,6 +587,10 @@ impl Settings {
 
     pub fn validated(mut self) -> Self {
         self.size = self.size.min(2);
+        if self.size_points != 0 {
+            self.size_points = self.base_points();
+        }
+        self.pet_opacity = self.pet_opacity.min(100);
         self.shadow_strength = self.shadow_strength.clamp(0., 1.5);
         self.follow_ms = self.follow_ms.min(140);
         self.follow_speed = self.follow_speed.clamp(0.4, 2.);
@@ -528,6 +688,7 @@ impl Settings {
         self.drag_pause_s = self.drag_pause_s.clamp(0.1, 3.);
         self.release_px = self.release_px.clamp(0., 60.);
         self.drag_resume_px = self.drag_resume_px.clamp(0., 60.);
+        self.scroll_turns = self.scroll_turns.clamp(1, 5);
         self.scroll_speed = self.scroll_speed.clamp(0.5, 2.0);
         self.scroll_tail = self.scroll_tail.clamp(0.05, 0.5);
         self.scroll_stop_s = self.scroll_stop_s.clamp(0., 1.);
@@ -566,6 +727,10 @@ impl Settings {
         self.edge_fold_s = self.edge_fold_s.clamp(0.15, 1.);
         self.edge_swing_s = self.edge_swing_s.clamp(0.2, 1.5);
         self.dash_min = self.dash_min.clamp(240., 1200.);
+        self.dash_trigger = self.dash_trigger.clamp(120., 8000.);
+        self.dash_stride = self.dash_stride.clamp(100., 640.);
+        self.dash_brake = self.dash_brake.clamp(0.12, 0.5);
+        self.portal_min = self.portal_min.clamp(480., 2400.);
         self.dash_speed = self.dash_speed.clamp(0.75, 1.5);
         // Only enabled actions compete for the same gesture or time slot.
         // Keep dormant thresholds intact when the tray saves the profile.
@@ -576,6 +741,9 @@ impl Settings {
         };
         if self.walk && self.run {
             self.run_speed = at_least(self.run_speed, self.walk_speed + 1.);
+        }
+        if self.run && self.dash {
+            self.dash_trigger = at_least(self.dash_trigger, self.run_speed + 1.);
         }
         if self.soft_shake && self.hard_shake {
             self.spin_px = at_least(self.spin_px, self.shake_px + 1.);
@@ -603,13 +771,34 @@ impl Settings {
             }
         }
     }
-    pub fn save(&self) -> Result<(), String> {
-        let path = beside("settings.json");
-        let temp = beside(&format!("settings-{}.tmp", std::process::id()));
+    pub fn load_or_desktop() -> Self {
+        let path = profile_path();
+        let mut profile = fs::metadata(&path)
+            .ok()
+            .filter(|m| m.len() <= 65536)
+            .and_then(|_| fs::read_to_string(&path).ok())
+            .and_then(|text| serde_json::from_str::<Self>(text.trim_start_matches('\u{feff}')).ok())
+            .map_or_else(Self::desktop, Self::validated);
+        // Present a numeric slider value even for pre-slider profiles.
+        profile.size_points = profile.base_points();
+        profile
+    }
+    pub fn save_to(&self, path: &std::path::Path) -> Result<Vec<u8>, String> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = fs::create_dir_all(parent);
+        }
+        let temp = path.with_file_name(format!("settings.{}.tmp", std::process::id()));
         let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&temp, json)
-            .and_then(|_| fs::rename(&temp, &path))
-            .map_err(|e| format!("设置保存失败，当前选择仍在本次运行生效。{e}"))
+        if let Err(e) = fs::write(&temp, &json).and_then(|_| fs::rename(&temp, path)) {
+            let _ = fs::remove_file(&temp);
+            return Err(format!("设置保存失败，当前选择仍在本次运行生效。{e}"));
+        }
+        Ok(json)
+    }
+    pub fn save(&self) -> Result<(), String> {
+        self.save_to(&profile_path()).map(|_| ())
     }
 }
 pub struct Watch {
@@ -631,7 +820,20 @@ impl Watch {
             return None;
         }
         self.next = now + Duration::from_millis(260);
-        self.read_at(&beside("settings.json"))
+        self.read_at(&profile_path())
+    }
+    pub fn latest_or(&mut self, current: &Settings) -> Settings {
+        self.read_at(&profile_path())
+            .unwrap_or_else(|| current.clone())
+    }
+    pub fn save(&mut self, settings: &Settings) -> Result<(), String> {
+        let path = profile_path();
+        let json = settings.save_to(&path)?;
+        if let Ok(text) = String::from_utf8(json) {
+            self.snapshot = text;
+            self.modified = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+        }
+        Ok(())
     }
     fn read_at(&mut self, path: &std::path::Path) -> Option<Settings> {
         let meta = fs::metadata(path).ok()?;
@@ -716,6 +918,55 @@ mod tests {
             .validated();
         assert_eq!(loaded, profile);
         assert_eq!(loaded.follow_ms, 84);
+    }
+
+    #[test]
+    fn leap_controls_load_old_profiles_and_preserve_disabled_thresholds() {
+        let old: Settings = serde_json::from_str(r#"{"dash_min":520,"dash_speed":1.3}"#).unwrap();
+        assert_eq!(
+            (
+                old.dash_min,
+                old.dash_speed,
+                old.dash_trigger,
+                old.dash_stride,
+                old.dash_brake
+            ),
+            (520., 1.3, 1200., 320., 0.20)
+        );
+        let mut s = Settings {
+            run_speed: 395.,
+            dash_trigger: 155.,
+            dash_stride: 12.,
+            dash_brake: 2.,
+            dash: false,
+            ..old
+        }
+        .validated();
+        assert_eq!(
+            (s.dash_trigger, s.dash_stride, s.dash_brake),
+            (155., 100., 0.50)
+        );
+        s.dash = true;
+        let saved = s.validated();
+        assert_eq!(saved.dash_trigger, 396.);
+        let restored: Settings =
+            serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(restored.validated(), saved);
+    }
+
+    #[test]
+    fn jump_and_portal_are_opt_in_and_preserve_saved_choices() {
+        let fresh = Settings::desktop();
+        assert!(!fresh.dash && !fresh.portal);
+        for (json, expected) in [
+            (r#"{}"#, (false, false)),
+            (r#"{"dash":true}"#, (true, false)),
+            (r#"{"portal":true}"#, (false, true)),
+            (r#"{"dash":true,"portal":true}"#, (true, true)),
+        ] {
+            let s = serde_json::from_str::<Settings>(json).unwrap().validated();
+            assert_eq!((s.dash, s.portal), expected);
+        }
     }
 
     #[test]
@@ -911,6 +1162,34 @@ mod tests {
         }
     }
     #[test]
+    fn legacy_sizes_keep_their_platform_dimensions_until_a_size_is_chosen() {
+        let legacy = if cfg!(windows) { [112, 152, 192] } else { [152, 190, 224] };
+        for (i, old) in legacy.into_iter().enumerate() {
+            let mut profile = serde_json::from_value::<Settings>(serde_json::json!({"size": i}))
+                .unwrap().validated();
+            assert!(!profile.auto_size);
+            assert_eq!(profile.base_points(), old);
+            assert_eq!(profile.pet_opacity, 100);
+            profile.choose_size(0);
+            assert!(profile.auto_size);
+            assert_eq!(profile.canvas_target(1080.), old as f32);
+            profile.choose_size(67);
+            assert!(!profile.auto_size);
+            assert_eq!(profile.canvas_target(820.), 67.);
+            profile.choose_size(0);
+            assert_eq!(profile.canvas_target(820.), 51.);
+        }
+        let mut fresh = Settings::desktop();
+        assert_eq!(fresh.canvas_target(0.), 112.);
+        assert_eq!(fresh.canvas_target(360.), 48.);
+        assert_eq!(fresh.canvas_target(4320.), 256.);
+        fresh.pet_opacity = 222;
+        fresh.size_points = 544;
+        let clean = fresh.validated();
+        assert_eq!((clean.size_points, clean.pet_opacity), (256, 100));
+    }
+
+    #[test]
     fn exact_decimal_gaps_from_the_panel_survive_tray_roundtrips() {
         let profile = Settings {
             walk_speed: 63.02,
@@ -922,6 +1201,23 @@ mod tests {
         let saved = serde_json::to_vec(&profile.clone().validated()).unwrap();
         assert_eq!(serde_json::from_slice::<Settings>(&saved).unwrap(), profile);
     }
+    #[test]
+    fn wheel_turns_default_for_existing_profiles_and_round_trip_as_an_integer() {
+        for (text, expected) in [
+            (r#"{}"#, 1),
+            (r#"{"scroll_turns":0}"#, 1),
+            (r#"{"scroll_turns":3.0}"#, 3),
+            (r#"{"scroll_turns":20}"#, 5),
+        ] {
+            let cfg = serde_json::from_str::<Settings>(text).unwrap().validated();
+            assert_eq!(cfg.scroll_turns, expected);
+            assert_eq!(
+                serde_json::to_value(cfg).unwrap()["scroll_turns"].as_u64(),
+                Some(expected as u64)
+            );
+        }
+    }
+
     #[test]
     fn decimal_notation_for_integer_controls_keeps_the_entire_profile_live() {
         let s: Settings = serde_json::from_str(

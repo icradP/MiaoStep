@@ -2,6 +2,7 @@
 //! Plumage, hanging locks and handheld accessories.
 use crate::{
     cat::Cat,
+    paint::{PaintSurface, map_ellipsoid},
     pose::{Pose, Vec3 as V, vec3 as v},
     raster::{Frame, Raster, clamp, mix, smooth},
 };
@@ -34,6 +35,21 @@ pub fn hair(
     flow: &crate::columbia::Flow,
 ) {
     let s = b.scale;
+    b.current_tag = PaintSurface::Hair.index() as u8;
+    let painted = cat.painted();
+    let hair_frame = Frame {
+        o: head.pos(v(0., -6., -4.)),
+        ..head
+    };
+    let hair_radii = v(cat.head[0] * 1.55, cat.head[1] * 1.75, cat.head[2] * 1.55);
+    let tint_hair = |q: V, base_col: u32| -> u32 {
+        if let Some(p_map) = painted {
+            let (u, vc) = map_ellipsoid(hair_frame, hair_radii, q);
+            p_map.sample(PaintSurface::Hair, u, vc, base_col)
+        } else {
+            base_col
+        }
+    };
     // Fixed local anchors for the fringe, wings and plaits, independent of view.
     let width = cat.head[0] / 25.4;
     let height = cat.head[1] / 23.6;
@@ -114,7 +130,7 @@ pub fn hair(
             let u = head_local(q);
             let d = u.x.abs() - 0.51 * u.y;
             let stripe = clamp(1. - (d - 11.9).abs() * 1.42) * smooth((u.y - 13.) * 0.35);
-            mix(cream, 0xcbaea6, stripe * 0.30)
+            tint_hair(q, mix(cream, 0xcbaea6, stripe * 0.30))
         });
         // Layered side wings, dark above and warm at the ends.
         let side = |x: f32, y: f32, z: f32| {
@@ -158,21 +174,27 @@ pub fn hair(
             let x = u.x.abs();
             let ink = mix(black, red, smooth((x - 24.5) * 0.24));
             let y = u.y + 6.3 * near * smooth((x - 15.) / 21.);
-            mix(
-                ink,
-                0xc08883,
-                clamp((-y - 4.5 + 0.12 * (x - 27.)) * s + 0.5) * smooth((y + 8.) * 1.2),
+            tint_hair(
+                q,
+                mix(
+                    ink,
+                    0xc08883,
+                    clamp((-y - 4.5 + 0.12 * (x - 27.)) * s + 0.5) * smooth((y + 8.) * 1.2),
+                ),
             )
         });
     }
     // Shoulder mantle and long locks. The spine controls the silhouette in
     // profile. Tips lag behind the hips and spread onto the ground as she sits.
-    let stand = shape.standing;
+    // In a bow the shoulders are low but the hindquarters still
+    // support the full length of the hair, clear of the rear legs.
+    let bow = smooth((p.pelvis.y - p.chest.y - 10.) / 9.) * smooth((p.pelvis.y - 30.) / 5.);
+    let stand = shape.standing.max(bow);
     let sit = (1. - stand) * down * (1. - shape.loaf);
     let rest = shape.loaf;
     // The ends are supported by the back and floor, not by the height
     // of the skull. Retain the full length as the chin drops in sleep.
-    let mantle = (0.54 + 0.46 * down.max(rest)) * (1. - tuck);
+    let mantle = (0.54 + 0.46 * down.max(rest).max(bow)) * (1. - tuck);
     if mantle > 0.001 {
         let anchor = anchor_at(v(0., 1., -8.));
         let follow = |target: V| anchor.lerp(target, mantle);
@@ -221,10 +243,13 @@ pub fn hair(
             let u = hip.local(q);
             let border = 0.81 * (u.x * 0.34).cos();
             let glow = 0.16 * smooth((border + 0.22) * 0.84) * weight;
-            mix(
-                mix(black, 0x473b53, glow),
-                red,
-                0.9 * weight * smooth((-u.y + 3.6 + 2.4 * border) / 16.),
+            tint_hair(
+                q,
+                mix(
+                    mix(black, 0x473b53, glow),
+                    red,
+                    0.9 * weight * smooth((-u.y + 3.6 + 2.4 * border) / 16.),
+                ),
             )
         });
         for k in [-1., 1.] {
@@ -311,7 +336,7 @@ pub fn hair(
                     } else {
                         mix(black, 0x41374c, 0.20)
                     };
-                    mix(layer, red, 0.90 * smooth(edge * 0.11))
+                    tint_hair(q, mix(layer, red, 0.90 * smooth(edge * 0.11)))
                 });
             }
             // A shorter pointed lock passes above the shoulder; the tip

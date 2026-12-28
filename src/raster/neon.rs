@@ -46,7 +46,7 @@ pub(super) fn sweep(
         );
         let r = vsqrtq_f32(vmaxq_f32(dsq, zero));
         let d = vsubq_f32(vsubq_f32(r, vdupq_n_f32(ra)), vmulq_n_f32(t, dr));
-        let valid = vcleq_f32(d, vdupq_n_f32(6.5));
+        let valid = vcleq_f32(d, vdupq_n_f32(9.6));
         if vmaxvq_u32(valid) == 0 {
             continue;
         }

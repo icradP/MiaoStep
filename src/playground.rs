@@ -29,7 +29,8 @@ const MARK_SLOT: i32 = size_of::<isize>() as i32;
 const HAND_SLOT: i32 = MARK_SLOT * 2;
 const BEAM_SLOT: i32 = MARK_SLOT * 3;
 const COMPOSING_SLOT: i32 = MARK_SLOT * 4;
-const WINDOW_EXTRA: i32 = MARK_SLOT * 5;
+const ENTRY_SLOT: i32 = MARK_SLOT * 5;
+const WINDOW_EXTRA: i32 = MARK_SLOT * 6;
 
 // C cycles the canvas only. The tab strip and native EDIT keep their own
 // cursors and input behavior throughout the preview.
@@ -448,17 +449,47 @@ impl Drop for CanvasCursor {
 
 fn hide_sprite(h: HWND) {
     unsafe {
-        let sprite = GetWindowLongPtrW(h, GWLP_USERDATA) as HWND;
-        if !sprite.is_null() && IsWindowVisible(sprite) != 0 {
-            ShowWindow(sprite, SW_HIDE);
+        for slot in [GWLP_USERDATA, ENTRY_SLOT] {
+            let sprite = GetWindowLongPtrW(h, slot) as HWND;
+            if !sprite.is_null() && IsWindowVisible(sprite) != 0 {
+                ShowWindow(sprite, SW_HIDE);
+            }
         }
     }
 }
+
+static MODAL_PAINTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         match m {
             WM_ERASEBKGND => 1,
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(h, &mut ps);
+                if !dc.is_null() {
+                    let (r, area, line, _) = layout(h);
+                    SetDCBrushColor(dc, 0xffffff);
+                    FillRect(dc, &r, GetStockObject(DC_BRUSH));
+                    SetDCBrushColor(dc, 0xf4f1ed);
+                    FillRect(dc, &area, GetStockObject(DC_BRUSH));
+                    let edit = GetDlgItem(h, EDIT_ID);
+                    if !edit.is_null() {
+                        SetWindowPos(
+                            edit,
+                            null_mut(),
+                            line.left,
+                            line.top,
+                            line.right - line.left,
+                            line.bottom - line.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                        );
+                    }
+                }
+                EndPaint(h, &ps);
+                MODAL_PAINTED.store(true, std::sync::atomic::Ordering::Release);
+                0
+            }
             WM_ACTIVATE => {
                 let edit = GetDlgItem(h, EDIT_ID);
                 let active = w as u16 as u32 != WA_INACTIVE;
@@ -639,7 +670,7 @@ impl Drop for Field {
 // An owned, non-topmost sprite avoids painting across the child EDIT. Even
 // when text avoidance is disabled the pet can pass over the field without
 // clipping, intercepting clicks, or redrawing the caret from a back buffer.
-fn create_sprite(parent: HWND) -> Result<HWND, String> {
+fn create_sprite(parent: HWND, slot: i32) -> Result<HWND, String> {
     unsafe {
         let sprite = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
@@ -658,7 +689,7 @@ fn create_sprite(parent: HWND) -> Result<HWND, String> {
         if sprite.is_null() {
             return Err(err());
         }
-        SetWindowLongPtrW(parent, GWLP_USERDATA, sprite as isize);
+        SetWindowLongPtrW(parent, slot, sprite as isize);
         Ok(sprite)
     }
 }
@@ -845,7 +876,8 @@ fn play(h: HWND) -> Result<(), String> {
     let mut engine = desktop::live();
     let mut cursor = CanvasCursor::new(h);
     let mut field = Field::new(h)?;
-    let popup = create_sprite(h)?;
+    let popup = create_sprite(h, GWLP_USERDATA)?;
+    let entry = create_sprite(h, ENTRY_SLOT)?;
     let clock = Pacer::new();
     let mut image = Dib::new(1, 1)?;
     let mut sprite = Dib::new(1, 1)?;
@@ -1137,6 +1169,16 @@ fn play(h: HWND) -> Result<(), String> {
                 moved = now;
             }
             let (r, area, line, d) = layout(h);
+            if MODAL_PAINTED.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                chrome = None;
+            }
+            if field.dpi > 0 && field.dpi != d {
+                if let Some(p) = &mut pt {
+                    p.x = p.x * d / field.dpi;
+                    p.y = p.y * d / field.dpi;
+                }
+                prev = None;
+            }
             if area.right < 32 || area.bottom - area.top < 32 {
                 hide_sprite(h);
                 prev = None;
@@ -1150,7 +1192,14 @@ fn play(h: HWND) -> Result<(), String> {
                 cursor.update(&engine.scene.motion.settings.cursor, d, demo.role(false))?;
             }
             let (w, b) = (r.right, r.bottom);
-            let n = ([196, 266, 336][engine.scene.motion.settings.size.min(2)] * d / 96)
+            let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+            let (short_edge, mon_interval) = displays
+                .get(monitor, now)
+                .map_or((1080., Duration::from_secs_f64(1. / 60.)), |disp| {
+                    (disp.short_edge(), disp.interval)
+                });
+            let points = engine.canvas_points(short_edge, dt) as i32;
+            let n = (points * 7 * d / (4 * 96))
                 .min(384)
                 .min(area.bottom - area.top - 16)
                 .min(w - 16);
@@ -1196,6 +1245,7 @@ fn play(h: HWND) -> Result<(), String> {
             input.volume = std::mem::take(&mut vol);
             input.loading = u8::from(loading);
             let frame = engine.sample(input);
+            let trail = desktop::portal_layer(&engine, p, &input);
             place.ole_preview(hovering, d as usize);
             let at = place.present(&engine, &screen, p, &input, &frame);
             let pixels = &engine.pixels;
@@ -1278,7 +1328,12 @@ fn play(h: HWND) -> Result<(), String> {
                     return Err(err());
                 }
                 IntersectClipRect(image.dc, area.left, area.top, area.right, area.bottom);
-                let result = sprite.blend_into(&image, at, pixels);
+                let result = (|| {
+                    if let Some((from, tail)) = trail {
+                        sprite.blend_into(&image, from, tail)?;
+                    }
+                    sprite.blend_into(&image, at, pixels)
+                })();
                 RestoreDC(image.dc, saved);
                 result?;
             }
@@ -1305,14 +1360,15 @@ fn play(h: HWND) -> Result<(), String> {
                 }
             }
             if !hovering && foreground {
+                if let Some((from, tail)) = trail {
+                    sprite.present(entry, h, from, tail)?;
+                } else if IsWindowVisible(entry) != 0 {
+                    ShowWindow(entry, SW_HIDE);
+                }
                 sprite.present(popup, h, at, pixels)?;
             }
-            let monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
-            active_period = displays
-                .get(monitor, now)?
-                .interval
-                .max(Duration::from_secs_f64(
-                    1. / f64::from(engine.scene.motion.settings.fps.clamp(30, 144)),
+            active_period = mon_interval.max(Duration::from_secs_f64(
+                1. / f64::from(engine.scene.motion.settings.fps.clamp(30, 144)),
                 ));
             let interval = active_period.max(frame.interval());
             due = next_frame(anchor, Instant::now(), interval);
@@ -1680,7 +1736,7 @@ fn hidden_edit_accepts_unicode_and_keeps_selection_on_resize() {
         );
         assert!(!parent.is_null());
         let mut field = Field::new(parent).unwrap();
-        let popup = create_sprite(parent).unwrap();
+        let popup = create_sprite(parent, GWLP_USERDATA).unwrap();
         let sprite = Dib::new(24, 24).unwrap();
         sprite
             .present(popup, parent, POINT { x: 15, y: 24 }, &[0u32; 24 * 24])

@@ -9,35 +9,47 @@ pub(super) struct Shadow {
     mask: Vec<u8>,
     n: usize,
     scale: f32,
-    ground: f32,
+    origin: (f32, f32),
     shift: f32,
     pitch: (f32, f32),
     radius: f32,
     opacity: f32,
     rows: (usize, usize),
+    dirty: (usize, usize),
 }
 
 impl Shadow {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn reset(
         &mut self,
         n: usize,
         scale: f32,
-        ground: f32,
+        origin: (f32, f32),
         shift: f32,
         pitch: (f32, f32),
         size: f32,
         opacity: f32,
     ) {
+        let len = n * n;
+        if self.mask.len() != len {
+            self.mask.clear();
+            self.mask.resize(len, 0);
+        } else if self.dirty.0 < self.dirty.1 {
+            let start = (self.dirty.0 * self.n).min(len);
+            let end = (self.dirty.1 * self.n).min(len);
+            if start < end {
+                self.mask[start..end].fill(0);
+            }
+        }
         self.n = n;
         self.scale = scale;
-        self.ground = ground;
+        self.origin = origin;
         self.shift = shift;
         self.pitch = pitch;
         self.radius = size;
         self.opacity = opacity;
-        self.mask.resize(n * n, 0);
-        self.mask.fill(0);
         self.rows = (n, 0);
+        self.dirty = (n, 0);
     }
 
     pub(super) fn cast(&mut self, position: V, radius: f32, weight: f32) {
@@ -50,8 +62,8 @@ impl Shadow {
         let depth = cos * position.z - sin * (position.y - self.shift);
         let height = sin * position.z + cos * (position.y - self.shift);
         let s = self.scale;
-        let x = self.n as f32 * 0.5 + (position.x + height * 0.15) * s - 0.5;
-        let y = self.ground + (depth * sin - self.shift) * s - 0.5;
+        let x = self.origin.0 + (position.x + height * 0.15) * s - 0.5;
+        let y = self.origin.1 + (depth * sin - self.shift) * s - 0.5;
         let blur = (height - radius).clamp(0., 54.) * 0.075;
         let rx = ((radius + blur) * s * self.radius).max(1.);
         let ry = (rx * sin * 0.93 + 0.5 * s).max(0.7);
@@ -66,6 +78,8 @@ impl Shadow {
         }
         self.rows.0 = self.rows.0.min(top);
         self.rows.1 = self.rows.1.max(bottom);
+        self.dirty.0 = self.dirty.0.min(top);
+        self.dirty.1 = self.dirty.1.max(bottom);
         for j in top..bottom {
             let row = &mut self.mask[j * self.n + left..j * self.n + right];
             let room = 1. - ((j as f32 - y) / ry).powi(2);

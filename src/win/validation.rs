@@ -77,7 +77,7 @@ impl Replay {
         assert_eq!(scene.current(), cat);
         Self {
             scene,
-            screen: display.screen(size),
+            screen: display.screen([112, 152, 192][size]),
             side: marker_side(dpi),
             last: None,
             placement: Placement::default(),
@@ -1017,7 +1017,7 @@ fn horizontal_jump_clicks_hold_the_measured_distance_then_recover() {
 fn high_dpi_pointer_jump_uses_a_centered_marker_until_the_cat_catches_up() {
     let mut run = Replay::new(0, 2, 192, (-1920, 0));
     run.scene.motion.settings.follow_ms = 140;
-    assert_eq!(run.screen.n, 320);
+    assert_eq!(run.screen.n, 384);
     let mut pt = POINT { x: -1700, y: 500 };
     assert!(run.frame(pt, OCR_NORMAL, 0, 0).combined);
     pt.x = -300;

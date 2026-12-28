@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Offline skin gallery: sample the very same input -> pose -> pixel path used
-//! on the desktop. Durations describe the reference clips, not input delays.
+//! Live skin action clip sampler: samples the exact desktop input -> pose -> pixel
+//! path in-memory for the unified panel's 24-action preview player.
 use crate::{
     cat,
     desktop::{Input, Pet},
     pose::{Vec2, vec2},
     preview::composite,
-};
-use std::{
-    fs::File,
-    io::{BufWriter, Write},
-    path::Path,
+    settings::Settings,
 };
 const N: usize = 288;
 const CLIPS: [(usize, f32); 24] = [
@@ -44,11 +40,28 @@ fn pointer(id: usize, tick: i32) -> Option<(i32, i32)> {
         (pixels * crate::raster::smooth((tick - start) as f32 / span as f32)).round() as i32
     };
     match id {
-        8..=10 | 17 | 23 => Some((144, 212)),
+        8..=10 | 23 => Some((144, 212)),
+        // Approach in profile so the raised haunches remain visible.
+        17 => Some((112 + ramp(-49, 31, 80.), 206)),
         16 => Some((94 + ramp(25, 59, 128.), 198 + ramp(25, 59, 32.))),
         18 => Some((100 + ramp(22, 56, 118.), 234)),
         21 => Some((148 + ramp(0, 40, 133.), 190 - ramp(36, 38, 184.))),
         _ => None,
+    }
+}
+
+fn wheel_sample(id: usize, tick: i32) -> i32 {
+    match id {
+        15 if tick == 0 => -120,
+        19 if tick == 0 => 120,
+        20 if (0..110).contains(&tick) && tick % 4 == 0 => {
+            if tick < 45 {
+                -67
+            } else {
+                80
+            }
+        }
+        _ => 0,
     }
 }
 
@@ -62,7 +75,7 @@ fn sample(
     let mut buttons = 0;
     let mut dx = 0.;
     let mut dy = 0.;
-    let mut wheel = 0;
+    let wheel = wheel_sample(id, tick);
     let mut vol = 0;
     let mut text = false;
     let cursor = pointer(id, tick);
@@ -91,15 +104,12 @@ fn sample(
             };
         }
         14 if tick == 0 => vol = 1,
-        15 if tick == 0 => wheel = -120,
-        19 if tick == 0 => wheel = 120,
         16 if (0..77).contains(&tick) => buttons = 1,
-        17 if tick < 78 => buttons = 1,
+        17 if (0..78).contains(&tick) => buttons = 1,
         18 => {
             text = cursor.is_some_and(|(x, _)| x <= 194);
             buttons = u8::from((3..82).contains(&tick));
         }
-        20 if (0..110).contains(&tick) && tick % 4 == 0 => wheel = if tick < 45 { -67 } else { 80 },
         23 if (0..23).contains(&tick) && tick % 10 <= 2 => buttons = 1,
         _ => {}
     }
@@ -146,6 +156,7 @@ fn offset(id: usize) -> i32 {
         12 => 25,
         13 => 606,
         15 | 19 | 20 => 48,
+        17 => 49,
         18 => 35,
         22 => 380,
         _ => 0,
@@ -215,53 +226,103 @@ fn show(
     }
     buf
 }
-pub fn write(folder: &Path, skins: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
-    let (cats, errors) = cat::load(skins);
-    if !errors.is_empty() {
-        return Err(errors.join("\n"));
+fn apply_wheel_settings(cfg: &Settings, target: &mut Settings) {
+    target.scroll_turns = cfg.scroll_turns;
+    target.scroll_speed = cfg.scroll_speed;
+    target.scroll_tail = cfg.scroll_tail;
+}
+
+fn clip_info(id: usize, cfg: &Settings) -> (usize, f32) {
+    if !matches!(id, 15 | 19 | 20) {
+        return CLIPS[id];
     }
-    for (k, c) in cats.into_iter().take(3).enumerate() {
-        let mut frames = BufWriter::new(
-            File::create(folder.join(format!("cat{k}.rgb"))).map_err(|e| e.to_string())?,
-        );
-        for (id, (count, seconds)) in CLIPS.into_iter().enumerate() {
-            let mut position = Vec2::ZERO;
-            let mut pet = Pet::from_cats(vec![c.clone()]);
-            pet.scene.motion.settings.signature = id == 22;
-            if matches!(id, 15 | 19 | 20) {
-                for _ in 0..20 {
-                    position += vec2(5., 1.3);
-                    pet.sample(Input {
-                        x: position.x,
-                        y: position.y,
-                        dt: 1. / 60.,
-                        points: N as f32,
-                        scale: 1.,
-                        ..Input::default()
-                    });
-                }
-            }
-            for tick in -offset(id)..0 {
-                sample(&mut position, &mut pet, id, tick, false);
-            }
-            let mut tick = 0;
-            for idx in 0..count {
-                let target = ((idx as f32 / count as f32) * seconds * 60.).round() as i32;
-                while tick < target {
-                    sample(&mut position, &mut pet, id, tick, false);
-                    tick += 1;
-                }
-                let rgb = sample(&mut position, &mut pet, id, tick, true).unwrap();
-                frames.write_all(&rgb).map_err(|e| e.to_string())?;
-                tick += 1;
-            }
+    // Measure the same roll without rasterizing. Do not cut off the
+    // final rotation or the return to standing on a slow multi-turn clip.
+    let mut m = crate::motion::Motion::new();
+    apply_wheel_settings(cfg, &mut m.settings);
+    let last = if id == 20 { 108 } else { 0 };
+    for tick in 0..900 {
+        m.advance(1. / 60., 0., 0., 0, wheel_sample(id, tick));
+        if tick >= last && !m.rolling() {
+            let seconds = (tick + 1) as f32 / 60. + 0.11 / cfg.scroll_speed + 0.16;
+            return (((seconds * 36.).ceil() as usize).clamp(24, 144), seconds);
         }
-        frames.flush().map_err(|e| e.to_string())?
     }
-    std::fs::write(
-        folder.join("clips.json"),
-        serde_json::to_vec(&CLIPS).unwrap(),
-    )
-    .map_err(|e| e.to_string())
+    CLIPS[id]
+}
+
+pub fn clips_info(cfg: &Settings) -> [(usize, f32); 24] {
+    std::array::from_fn(|id| clip_info(id, cfg))
+}
+
+pub fn render_clip_rgba(c: &cat::Cat, id: usize, cfg: &Settings) -> Vec<Vec<u8>> {
+    let id = id.min(CLIPS.len() - 1);
+    let (count, seconds) = clip_info(id, cfg);
+    let mut position = Vec2::ZERO;
+    let mut pet = Pet::from_cats(vec![c.clone()]);
+    pet.scene.motion.settings.signature = id == 22;
+    if id == 17 {
+        pet.scene.motion.settings.hold_delay = cfg.hold_delay;
+    }
+    if matches!(id, 15 | 19 | 20) {
+        apply_wheel_settings(cfg, &mut pet.scene.motion.settings);
+        for _ in 0..20 {
+            position += vec2(5., 1.3);
+            pet.sample(Input {
+                x: position.x,
+                y: position.y,
+                dt: 1. / 60.,
+                points: N as f32,
+                scale: 1.,
+                ..Input::default()
+            });
+        }
+    }
+    for tick in -offset(id)..0 {
+        sample(&mut position, &mut pet, id, tick, false);
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut tick = 0;
+    for idx in 0..count {
+        let target = ((idx as f32 / count as f32) * seconds * 60.).round() as i32;
+        while tick < target {
+            sample(&mut position, &mut pet, id, tick, false);
+            tick += 1;
+        }
+        let rgb = sample(&mut position, &mut pet, id, tick, true).unwrap();
+        let mut rgba = Vec::with_capacity(N * N * 4);
+        for px in rgb.as_chunks::<3>().0 {
+            rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+        }
+        out.push(rgba);
+        tick += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_turn_gallery_waits_for_upright_landing() {
+        let mut cfg = Settings::desktop();
+        let initial = clips_info(&cfg);
+        cfg.scroll_turns = 4;
+        cfg.scroll_speed = 0.5;
+        let longer = clips_info(&cfg);
+        for id in [15, 19, 20] {
+            assert!(longer[id].1 > initial[id].1);
+            let mut pet = Pet::from_cats(vec![cat::Cat::default()]);
+            apply_wheel_settings(&cfg, &mut pet.scene.motion.settings);
+            let mut pos = Vec2::ZERO;
+            let (n, time) = longer[id];
+            let end = ((n - 1) as f32 / n as f32 * time * 60.).round() as i32;
+            for t in 0..=end {
+                sample(&mut pos, &mut pet, id, t, false);
+            }
+            assert!(!pet.scene.motion.rolling());
+        }
+        assert_eq!(initial[9], longer[9]);
+    }
 }
