@@ -32,7 +32,7 @@ if [[ "${1:-}" == --universal ]]; then
         cargo build --release --locked --features macos-app --target "$triple"
     done
     xcrun lipo -create "$CARGO_TARGET_DIR"/{aarch64,x86_64}-apple-darwin/release/MiaoStep -output "$exe"
-    xcrun lipo -verify_arch arm64 x86_64 "$exe"
+    xcrun lipo "$exe" -verify_arch arm64 x86_64
 else
     cargo build --release --locked --features macos-app
     cp "$CARGO_TARGET_DIR/release/MiaoStep" "$exe"
