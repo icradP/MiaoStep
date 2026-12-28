@@ -2709,6 +2709,26 @@ impl Motion {
             .then_some(since)
     }
 
+    fn doze_pose(&self) -> (f32, f32) {
+        let sleepy = if let Some(age) = self.dozing() {
+            curve(0., self.settings.doze_s, age) * (1. - self.effects.sleep)
+        } else {
+            0.
+        };
+        let nod = (0.5 + 0.5 * (1.3 * self.time).cos()).powi(3) * sleepy;
+        (sleepy, nod)
+    }
+
+    // Idle activity owns the face during a stretch, a wash or a sleepy
+    // nod. An awake loaf or a normal sit can still watch the pointer.
+    pub(crate) fn parked_attention(&self) -> f32 {
+        if self.wake > 0. || self.stretching() || self.grooming().is_some() {
+            return 0.;
+        }
+        let (_, nod) = self.doze_pose();
+        (1. - curve(0.025, 0.40, nod)) * (1. - self.effects.meow)
+    }
+
     fn relax(&self, p: &mut Pose) {
         let r = self.rest;
         let t = self.time;
@@ -2756,12 +2776,7 @@ impl Motion {
             p.head_roll += 0.14 * sign * clean;
             p.eye_happy = clean * 0.89;
         }
-        let sleepy = if let Some(age) = self.dozing() {
-            curve(0., self.settings.doze_s, age) * (1. - self.effects.sleep)
-        } else {
-            0.
-        };
-        let nod = (0.5 + 0.5 * (1.3 * t).cos()).powi(3) * sleepy;
+        let (sleepy, nod) = self.doze_pose();
         p.head_pitch += 0.16 * nod;
         p.head.y -= 2.9 * nod;
         p.eye_open *= 1. - 0.8 * nod;

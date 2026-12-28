@@ -65,12 +65,6 @@ impl Motion {
     // the new pointer. Use the raw desktop point, not the cat's delayed
     // displacement: a click on a distant but stationary target must land.
     pub(crate) fn prioritize_travel(&mut self, point: Vec2, buttons: u8, text: bool) -> bool {
-        if self.buttons == 0 {
-            self.moving_press = false;
-        }
-        if self.moving_press {
-            return true;
-        }
         let fresh = buttons & !self.buttons != 0;
         let first = self.buttons == 0 && buttons != 0;
         let active = self.tap < 1. || !self.pending.is_empty() || self.effects.impact > 0.;
@@ -82,6 +76,15 @@ impl Motion {
             };
         let long = !first && (self.press_time >= self.settings.hold_delay || self.held_anchor);
         let deliberate = buttons != 0 && (selecting || long && self.settings.drag);
+        // Moving early cancels the tap. Once the same held stroke meets
+        // both drag thresholds, let the existing grip ease in mid-stride.
+        // A release alone must never start the grip or its rebound.
+        if self.buttons == 0 || (self.dragging && deliberate) {
+            self.moving_press = false;
+        }
+        if self.moving_press {
+            return true;
+        }
         let mut threshold = self.settings.move_px.max(1.);
         if buttons != 0 && self.settings.drag {
             threshold = threshold.min(self.settings.drag_px);
@@ -101,8 +104,6 @@ impl Motion {
         if interrupt {
             self.cancel_strike();
             self.speech.interrupt_click();
-            // Continue the gait even if this button later passes the
-            // hold delay. Preserve native drag events and text selection.
             self.moving_press = fast_start || self.buttons != 0 && !fresh;
         }
         if fresh && !self.moving_press {

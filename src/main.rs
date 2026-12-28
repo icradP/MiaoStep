@@ -42,6 +42,7 @@ struct Scene {
     signature: f32,
     seat_age: f32,
     sleep_letters: f32,
+    follow_notice: f32, // Remaining fraction of the desktop mode-change bubble.
     letter_phase: f64,
     hot: (u32, u32),
 }
@@ -60,6 +61,7 @@ impl Scene {
             signature: 0.,
             seat_age: 0.,
             sleep_letters: 0.,
+            follow_notice: 0.,
             letter_phase: 0.,
             hot: (0, 0),
         }
@@ -292,7 +294,11 @@ impl Scene {
                 );
             }
         }
-        if let Some(voice) = self.message() {
+        // The desktop draws the follow toggle after positioning the cat,
+        // so its transient bubble cannot change the placement margins.
+        if self.follow_notice == 0.
+            && let Some(voice) = self.message()
+        {
             voice.paint(pix, n, false);
         }
         self.render.shade(pix, (0, 0), |_, _| true);
@@ -308,16 +314,19 @@ impl Scene {
     fn message(&self) -> Option<fx::Message<'_>> {
         let motion = &self.motion;
         let open = motion.volume_open();
-        let (text, amount, loud) =
-            if motion.settings.bubble && motion.settings.volume && open > 0.01 {
-                (motion.volume_caption(), open, motion.loud())
-            } else {
-                let (text, alpha) = motion.speech()?;
-                if alpha <= 0.01 {
-                    return None;
-                }
-                (text, alpha, true)
-            };
+        let (text, amount, loud) = if self.follow_notice > 0. {
+            let t = self.follow_notice;
+            let alpha = raster::smooth((1. - t) / 0.1) * raster::smooth(t / 0.2);
+            (fx::FOLLOW_NOTICE, alpha, true)
+        } else if motion.settings.bubble && motion.settings.volume && open > 0.01 {
+            (motion.volume_caption(), open, motion.loud())
+        } else {
+            let (text, alpha) = motion.speech()?;
+            if alpha <= 0.01 {
+                return None;
+            }
+            (text, alpha, true)
+        };
         Some(fx::Message {
             head: self.render.head_pos,
             time: self.time as f32,

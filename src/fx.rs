@@ -10,6 +10,8 @@ use crate::{
 };
 use std::f32::consts::{PI, TAU};
 
+pub(crate) const FOLLOW_NOTICE: &str = "mewo";
+
 const INK: u32 = 0x282334;
 const PAPER: u32 = 0xfffefa;
 const GOLD: u32 = 0xeab73c;
@@ -107,7 +109,8 @@ mod lettering {
         static LABEL: RefCell<Cache> = RefCell::new(Cache::default());
     }
     pub(super) fn label(text: &str, n: usize, loud: bool) -> Option<Rc<Mask>> {
-        if text.is_empty() || n < 64 {
+        // The short follow cue also fits the smallest desktop canvas.
+        if text.is_empty() || n < 48 || (n < 64 && text != super::FOLLOW_NOTICE) {
             return None;
         }
         LABEL.with_borrow_mut(|cache| {

@@ -13,11 +13,13 @@ struct Target {
     top: f32,
     dt: f32,
     attention: f32,
+    parked: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct Gaze {
     pending: Option<Target>,
+    settling: bool,
     turn: f32,
     pitch: f32,
     lift: f32,
@@ -30,13 +32,18 @@ pub(crate) struct Gaze {
 
 impl Gaze {
     /// All distances are backing pixels on the same canvas, y increasing down.
-    pub fn track(&mut self, cursor: Vec2, top: f32, dt: f32, attention: f32) {
+    pub fn track(&mut self, cursor: Vec2, top: f32, dt: f32, attention: f32, parked: bool) {
         self.pending = Some(Target {
             cursor,
             top,
             dt,
             attention: attention.clamp(0., 1.),
+            parked,
         });
+    }
+
+    pub fn turning_in_place(&self) -> bool {
+        self.settling
     }
 
     pub(super) fn apply(
@@ -64,8 +71,15 @@ impl Gaze {
         let dy = cursor.y - head.o.y;
         let heading = head.z.x.atan2(head.z.z);
         let face = smooth((head.z.z + 0.65) / 0.94);
-        let bearing = dx.atan2(15. + 0.19 * dy.abs()).clamp(-1.05, 1.05);
-        let turn = (bearing - heading).clamp(-0.70, 0.70) * 0.52 * face;
+        let turn = if input.parked {
+            // A stationary torso cannot turn to share the movement. Let
+            // the head look across the chest without twisting behind it.
+            let aim = dx.atan2(52. + 0.42 * dy.abs()).clamp(-0.94, 0.94);
+            (aim - heading).clamp(-1.20, 1.20) * face
+        } else {
+            let bearing = dx.atan2(15. + 0.19 * dy.abs()).clamp(-1.05, 1.05);
+            (bearing - heading).clamp(-0.70, 0.70) * 0.52 * face
+        };
         let rise = dy.atan2(22. + dx.abs() * 0.5);
         let above = top * smooth((dy + 16.) / 25.);
         let base = head.z.y.clamp(-1., 1.).asin();
@@ -86,10 +100,15 @@ impl Gaze {
         // gaze to cancel this bias before adding a gentle downward look.
         let down = 0.165 + 0.90 * base.clamp(0., 0.34);
         let pitch = (follow + (high - base - follow) * above).clamp(-down, 0.64);
-        let neck = 1. - (-18. * input.dt).exp();
+        let rate = if input.parked { 11. } else { 18. };
+        let neck = 1. - (-rate * input.dt).exp();
         self.turn += (turn * active - self.turn) * neck;
         self.pitch += (pitch * active - self.pitch) * neck;
         self.lift += (above * active - self.lift) * neck;
+        self.settling = input.parked
+            && active > 0.01
+            && ((turn * active - self.turn).abs() > 0.035
+                || (pitch * active - self.pitch).abs() > 0.035);
         let open = 1. - smooth(tuck * 2.);
         let turn = self.turn * open;
         let pitch = self.pitch * open;

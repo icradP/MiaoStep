@@ -993,7 +993,7 @@
     ['移动与转向', [
       ['walk', '走路'], ['run', '奔跑'], ['backstep', '后退'],
       ['stop_bounce', '急停回弹'], ['reposition', '停步后回正'],
-      ['gaze_enabled', '视线跟随鼠标'], ['edge', '边缘转向'], ['edge_line', '顶边引导线'],
+      ['gaze_enabled', '视线跟随鼠标', '暂停移动跟随后，清醒时仍会看向鼠标'], ['edge', '边缘转向'], ['edge_line', '顶边引导线'],
     ]],
     ['拍击与拖动', [
       ['left_click', '左键拍击'], ['right_click', '右键拍击'],
@@ -1111,7 +1111,7 @@
 
   function desktopToggles() {
     return [
-      toggleRow('follow_enabled', '跟随鼠标', '关闭后留在当前位置，仍然可以坐下和休息'),
+      toggleRow('follow_enabled', '跟随鼠标', '关闭后留在原地，视线可在「动作开关」中单独设置'),
       toggleRow('pet_visible', '显示小猫', '隐藏后可通过快捷键或菜单重新显示'),
     ];
   }

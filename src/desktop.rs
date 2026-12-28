@@ -487,6 +487,7 @@ impl Pet {
 
     pub(crate) fn reset(&mut self) {
         self.reset_tracking();
+        self.scene.follow_notice = 0.;
         self.press = None;
         self.scene.motion.cancel_input();
     }
@@ -564,60 +565,79 @@ impl Pet {
         if self.parked != pinned {
             self.reset();
             self.parked = pinned;
+            // Loading a saved paused profile is not a toggle. Once the
+            // first frame exists, every mode change replaces the last cue.
+            if self.last_ground.is_some() {
+                self.scene.follow_notice = 1.;
+            }
             if !pinned {
                 // Resume from the visible pet, even after a long pause.
                 self.pursuit.previous = self.last_ground;
             }
         }
+        // Native button edges between display ticks must not consume the
+        // cue before it can be shown. Use the existing speech duration.
+        if input.paint != 0 && self.scene.follow_notice > 0. {
+            let dt = input.dt.clamp(0.0001, 0.1);
+            self.scene.follow_notice =
+                (self.scene.follow_notice - dt / self.scene.motion.settings.say_seconds).max(0.);
+        }
         let pointer = vec2(input.x, input.y);
         let foot = vec2(95., 126.) * (input.points / 190.);
-        let mut frame = if pinned {
+        let frame = if pinned {
             // Run the idle timeline at a stationary virtual cursor. Real
             // pointer travel, wheel and button history stay outside it.
             if input.paint == 0 {
                 return Frame::default();
             }
-            let fixed = self.last_ground.unwrap_or(pointer);
-            let delta = fixed - pointer;
+            // Resolve the actual pinned canvas first. Gaze uses this
+            // origin, including screen clipping, never the idle hotspot.
+            let at = self.last_ground.unwrap_or(pointer) - pointer - foot;
+            let stable = Placement::default();
+            let area = self.displays.body(input, at, &stable);
+            let pos = stable.predict(area, at);
+            let delta = pos + foot;
+            let fixed = pointer + delta;
+            let top = self.displays.pointer(input).top;
             self.scene.motion.primary_offsets(None, None);
             self.scene.motion.primary_peaks(0., 0.);
-            self.render_sample(Input {
-                x: fixed.x,
-                y: fixed.y,
-                left: input.left + delta.x,
-                right: input.right - delta.x,
-                top: input.top + delta.y,
-                bottom: input.bottom - delta.y,
-                buttons: 0,
-                role: 0,
-                wheel: 0,
-                loading: 0,
-                peak: 0.,
-                ..input
-            })
+            let mut frame = self.render_sample(
+                Input {
+                    x: fixed.x,
+                    y: fixed.y,
+                    left: input.left + delta.x,
+                    right: input.right - delta.x,
+                    top: input.top + delta.y,
+                    bottom: input.bottom - delta.y,
+                    buttons: 0,
+                    role: 0,
+                    wheel: 0,
+                    loading: 0,
+                    peak: 0.,
+                    ..input
+                },
+                Some((-pos, top)),
+            );
+            frame.x = pos.x;
+            frame.y = pos.y;
+            frame
         } else {
-            self.render_sample(input)
+            self.render_sample(input, None)
         };
         if frame.pixels != 0 {
-            if pinned {
-                let at = self.last_ground.unwrap_or(pointer) - pointer - foot;
-                let stable = Placement::default();
-                let area = self.displays.body(input, at, &stable);
-                let pos = stable.predict(area, at);
-                frame.x = pos.x;
-                frame.y = pos.y;
-            }
             self.last_ground = Some(pointer + vec2(frame.x, frame.y) + foot);
-        }
-        // Apply global opacity after measuring the full silhouette, so
-        // fading never changes clearance, the grip, or the system cursor.
-        if frame.pixels != 0 {
+            if self.scene.follow_notice > 0.
+                && let Some(voice) = self.scene.message()
+            {
+                voice.paint(&mut self.pixels, frame.pixels as usize, false);
+            }
+            // Fading cannot affect the measured silhouette or grip.
             appearance::fade(&mut self.pixels, self.scene.motion.settings.pet_opacity);
         }
         frame
     }
 
-    fn render_sample(&mut self, mut input: Input) -> Frame {
+    fn render_sample(&mut self, mut input: Input, parked_gaze: Option<(Vec2, f32)>) -> Frame {
         let clean = |v: f32, default: f32| if v.is_finite() { v } else { default };
         input.dt = clean(input.dt, 1. / 60.);
         input.x = clean(input.x, 0.);
@@ -934,7 +954,7 @@ impl Pet {
         // Native windows land on whole display pixels. Carry the fraction
         // into the ray origins so the cat and its contact shadow stay on
         // the continuous path, even when the window moves by one pixel.
-        let screen = (point + predicted) * input.scale;
+        let screen = (point + if self.parked { -foot } else { predicted }) * input.scale;
         let subpixel = vec2(screen.x - screen.x.round(), screen.y - screen.y.round())
             * (density / input.scale);
         scene.render.subpixel = subpixel;
@@ -981,10 +1001,21 @@ impl Pet {
             target.max(scene.render.squint - dt * 8.).min(lid_limit)
         };
         if scene.motion.settings.gaze_enabled {
-            scene
-                .render
-                .gaze
-                .track(cursor + focus * density, top * density, dt, attention);
+            if let Some((aim, edge)) = parked_gaze {
+                let weight = attention * scene.motion.parked_attention();
+                scene
+                    .render
+                    .gaze
+                    .track(aim * density, edge.max(0.) * density, dt, weight, true);
+            } else {
+                scene.render.gaze.track(
+                    cursor + focus * density,
+                    top * density,
+                    dt,
+                    attention,
+                    false,
+                );
+            }
         } else {
             scene.render.gaze = Default::default();
         }
@@ -1043,9 +1074,10 @@ impl Pet {
             .then_some((point, pos, input.points));
         let fps = if self.quiet < 1.3 || caret_changed {
             scene.motion.settings.fps
-        } else if (scene.cats[scene.index].style == cat::Style::Columbia
-            && scene.signature > 0.001
-            && (scene.seat_age < 1.36 || scene.signature < 0.999))
+        } else if scene.render.gaze.turning_in_place()
+            || (scene.cats[scene.index].style == cat::Style::Columbia
+                && scene.signature > 0.001
+                && (scene.seat_age < 1.36 || scene.signature < 0.999))
             || (scene.signature > 0.005 && scene.signature < 0.995)
         {
             scene.motion.settings.transition_fps
@@ -1119,6 +1151,221 @@ mod tests {
             });
         }
         assert!((pet.last_ground.unwrap().x - 870.).abs() < 40.);
+    }
+
+    #[test]
+    fn follow_notices_only_fire_on_real_toggles_in_either_direction() {
+        for initial in [true, false] {
+            let mut pet = Pet::new();
+            let input = Input { points: 85., paint: 1, ..at(640., 350.) };
+            update_actions(&mut pet, |s| {
+                s.follow_enabled = initial;
+                s.say_seconds = 0.6;
+                s.volume = false;
+                s.bubble = false;
+            });
+            pet.sample(input);
+            assert!(pet.scene.message().is_none());
+            for follow in [!initial, initial] {
+                update_actions(&mut pet, |s| s.follow_enabled = follow);
+                // An input edge can precede the first displayed frame.
+                pet.sample(Input { paint: 0, ..input });
+                let mut visible = 0;
+                let mut last = 1.;
+                for i in 0..75 {
+                    if i == 18 {
+                        update_actions(&mut pet, |s| s.idle_tail = !s.idle_tail);
+                    }
+                    pet.sample(input);
+                    assert!(pet.scene.follow_notice <= last);
+                    last = pet.scene.follow_notice;
+                    if let Some(message) = pet.scene.message() {
+                        assert_eq!(message.text, "mewo");
+                        visible += usize::from(message.amount > 0.01);
+                    }
+                    assert_eq!(pet.scene.motion.volume_open(), 0.);
+                }
+                assert!((33..=36).contains(&visible), "{visible} frames");
+                assert!(pet.scene.message().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn follow_notice_can_restart_during_a_fade_without_moving_the_pet() {
+        let mut pet = Pet::new();
+        let input = Input { points: 48., paint: 1, ..at(2., 1.) };
+        let f = pet.sample(input);
+        pet.scene.motion.settings.follow_enabled = false;
+        for _ in 0..60 {
+            let paused = pet.sample(input);
+            assert!((paused.x - f.x).abs() < 0.01 && (paused.y - f.y).abs() < 0.01);
+        }
+        assert!(pet.scene.follow_notice < 0.2 && pet.scene.follow_notice > 0.);
+        pet.scene.motion.settings.follow_enabled = true;
+        pet.sample(input);
+        assert!(pet.scene.follow_notice > 0.95);
+        pet.reset();
+        pet.sample(input);
+        assert!(pet.scene.message().is_none());
+    }
+
+    #[test]
+    fn parked_gaze_reaches_the_real_pointer_even_outside_the_sprite() {
+        for (skin, scale, points) in [(0, 1., 48.), (1, 2., 112.), (2, 1.5, 152.)] {
+            let mut pet = Pet::new();
+            pet.scene.motion.settings.follow_enabled = false;
+            let base = Input {
+                skin,
+                scale,
+                points,
+                paint: 1,
+                ..at(640., 340.)
+            };
+            pet.sample(base);
+            let anchor = pet.last_ground.unwrap();
+            for (x, y) in [(1220., 340.), (80., 340.), (640., 1.), (640., 719.)] {
+                let input = Input {
+                    x,
+                    y,
+                    left: x,
+                    right: 1280. - x,
+                    top: y,
+                    bottom: 720. - y,
+                    ..base
+                };
+                let mut frame = Frame::default();
+                for _ in 0..30 {
+                    frame = pet.sample(input);
+                    assert!((pet.last_ground.unwrap() - anchor).length() < 0.001);
+                }
+                let gaze = &pet.scene.render.gaze;
+                let (eye, shift, visible) = gaze
+                    .projection
+                    .into_iter()
+                    .max_by(|a, b| a.2.total_cmp(&b.2))
+                    .unwrap();
+                let target = -vec2(frame.x, frame.y) * scale - eye;
+                assert!(
+                    visible > 0.1
+                        && target.normalize_or_zero().dot(shift.normalize_or_zero()) > 0.91,
+                    "{skin} ({x},{y}) eye {eye:?} target {target:?} shift {shift:?}"
+                );
+                if y == 340. {
+                    assert!(
+                        gaze.forward.x * (x - 640.) > 0.,
+                        "{skin} {x}: {:?}",
+                        gaze.forward
+                    );
+                } else if y == 1. {
+                    assert!(gaze.forward.y > 0.18, "{skin}: {:?}", gaze.forward);
+                } else {
+                    assert!(gaze.forward.y < 0.04);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parked_gaze_yields_to_idle_gestures_and_resumes_without_resetting_rest() {
+        let mut pet = Pet::new();
+        let cfg = &mut pet.scene.motion.settings;
+        cfg.follow_enabled = false;
+        cfg.custom_rest_schedule = true;
+        cfg.sit_after = 1.1;
+        cfg.groom_delay = 0.8;
+        cfg.groom_s = 1.2;
+        cfg.stretch_after = 4.;
+        cfg.stretch_s = 1.6;
+        cfg.lie_after = 6.5;
+        cfg.doze_delay = 0.8;
+        cfg.doze_s = 1.;
+        cfg.sleep_after = 11.5;
+        cfg.sleep_blend_s = 0.75;
+        let mut observed = [false; 8];
+        for i in 0..420 {
+            let x = match i {
+                0 => 640.,
+                _ if i % 20 < 10 => 1150.,
+                _ => 100.,
+            };
+            pet.sample(Input {
+                dt: 1. / 30.,
+                paint: 1,
+                points: 88.,
+                ..at(x, 300.)
+            });
+            let t = pet.scene.motion.rest_seconds();
+            let gaze = &pet.scene.render.gaze;
+            let magnitude = gaze
+                .projection
+                .iter()
+                .map(|(_, d, _)| d.length())
+                .fold(0f32, f32::max);
+            for (stage, (time, watch)) in [
+                (0.6, true),
+                (1.8, true),
+                (2.4, false),
+                (3.7, true),
+                (4.7, false),
+                (7.25, true),
+                (9.67, false),
+                (12.90, false),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if (t - time).abs() < 0.033 {
+                    observed[stage] = true;
+                    if watch {
+                        assert!(magnitude > 0.8, "{t} looked away");
+                    } else {
+                        assert!(
+                            magnitude < 0.01 && !gaze.turning_in_place(),
+                            "{t} tracked the cursor"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(observed.into_iter().all(|v| v));
+        assert!(pet.scene.motion.effects.sleep > 0.999);
+    }
+
+    #[test]
+    fn parked_gaze_is_optional_and_uses_clipped_canvas_on_negative_displays() {
+        let mut pet = Pet::new();
+        pet.scene.motion.settings.follow_enabled = false;
+        let input = |x, y| Input {
+            x: x - 1280.,
+            y: y - 720.,
+            points: 112.,
+            scale: 2.,
+            paint: 1,
+            ..at(x, y)
+        };
+        pet.sample(input(0., 0.));
+        for _ in 0..20 {
+            pet.sample(input(21., 93.));
+        }
+        let frame = pet.sample(input(21., 93.));
+        let mouse = -vec2(frame.x, frame.y) * 2.;
+        for (center, shift, visible) in pet.scene.render.gaze.projection {
+            if visible > 0.25 {
+                assert!(shift.dot(mouse - center) > 0.);
+            }
+        }
+        pet.scene.motion.settings.gaze_enabled = false;
+        pet.sample(input(1270., 420.));
+        assert!(
+            pet.scene
+                .render
+                .gaze
+                .projection
+                .iter()
+                .all(|(_, shift, _)| *shift == Vec2::ZERO)
+        );
+        assert!(!pet.scene.render.gaze.turning_in_place());
     }
 
     fn update_actions(pet: &mut Pet, set: impl FnOnce(&mut crate::settings::Settings)) {
@@ -1403,7 +1650,7 @@ mod tests {
     // A click still winding up must not pin the forepaws to the next
     // pointer position, even with unseen button edges between refreshes.
     #[test]
-    fn moving_after_a_press_immediately_returns_the_paws_to_the_run() {
+    fn moving_after_a_short_press_immediately_returns_the_paws_to_the_run() {
         for (hz, scale) in [(30, 1.), (60, 2.), (120, 1.5), (144, 1.)] {
             for button in [1, 2, 3, 4] {
                 for held in [false, true] {
@@ -1435,7 +1682,8 @@ mod tests {
                             left: x,
                             right: 1280. - x,
                             paint: u8::from(paint),
-                            buttons: if held && moving { button } else { 0 },
+                            // Release during the run, before the long-press delay.
+                            buttons: if held && frame < hz / 4 { button } else { 0 },
                             ..start
                         });
                         let m = &pet.scene.motion;
@@ -1458,6 +1706,79 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn dragging_before_the_hold_delay_switches_from_running_to_a_two_paw_grip() {
+        for (hz, delay, role) in [(30, 0.12, 4), (60, 0.35, 0), (120, 0.6, 2), (144, 0.35, 0)] {
+            for buttons in [1, 2, 3, 4] {
+                let mut pet = Pet::new();
+                pet.scene.motion.settings.hold_delay = delay;
+                let dt = 1. / hz as f32;
+                let mut input = Input {
+                    dt,
+                    role,
+                    points: 190.,
+                    scale: 2.,
+                    ..at(230., 340.)
+                };
+                pet.sample(input);
+                input.buttons = buttons;
+                pet.sample(input);
+                for i in 1..=hz {
+                    // Window and file drags can change pointer shape mid-gesture.
+                    input.x += 600. * dt;
+                    input.left = input.x;
+                    input.right = 1280. - input.x;
+                    if role != 0 && i > hz / 3 {
+                        input.role = 1;
+                    }
+                    input.paint = u8::from(i == hz);
+                    let frame = pet.sample(input);
+                    let m = &pet.scene.motion;
+                    assert!(m.contact().is_none() && m.strike().is_none() && !m.pending_strike());
+                    assert!(!m.over_text());
+                    let elapsed = i as f32 * dt;
+                    if elapsed < delay - dt {
+                        assert!(m.push_grip().is_none());
+                    } else if elapsed > delay + dt {
+                        assert!(m.pushing(), "{hz} Hz, button {buttons}, t={elapsed}");
+                    }
+                    if i == hz {
+                        check_grip(&pet, &frame);
+                    }
+                }
+                input.buttons = 0;
+                input.paint = 0;
+                for _ in 0..hz / 2 {
+                    pet.sample(input);
+                    let m = &pet.scene.motion;
+                    assert!(!m.is_dragging() && m.strike().is_none() && m.contact().is_none());
+                }
+                assert!(pet.scene.motion.push_grip().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn long_travel_still_respects_the_ordinary_drag_switch_and_distance() {
+        for (enabled, span) in [(false, 36.), (true, 8.), (true, 36.)] {
+            let mut pet = Pet::new();
+            pet.scene.motion.settings.drag = enabled;
+            pet.scene.motion.settings.drag_px = 16.;
+            pet.sample(at(430., 350.));
+            // The down edge and movement can arrive in a single native sample.
+            pet.scene.motion.primary_offsets(Some(vec2(span, 0.)), None);
+            for _ in 0..40 {
+                pet.sample(Input {
+                    buttons: 1,
+                    ..at(430. + span, 350.)
+                });
+            }
+            let m = &pet.scene.motion;
+            assert_eq!(m.push_grip().is_some(), enabled && span > 16.);
+            assert!(m.strike().is_none() && m.contact().is_none());
         }
     }
 
