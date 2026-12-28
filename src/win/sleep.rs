@@ -20,6 +20,7 @@ pub(super) struct Layer {
 
 pub(super) struct Drift {
     pub head: (f32, f32),
+    pub long_hair: bool,
     pub amount: f32,
     pub time: f32,
 }
@@ -46,6 +47,7 @@ impl crate::Scene {
             None,
             Drift {
                 head: self.render.head_pos,
+                long_hair: self.cats[self.index].style == crate::cat::Style::Columbia,
                 amount,
                 time,
             },
@@ -204,17 +206,18 @@ impl Layer {
         let near_top = smooth((ceiling + 12. * s - top) / (9. * s));
         let from = vec2(x + 20. * side * s, top + 24. * s);
         let to = vec2(x + 28. * side * s, top);
-        // Keep the stream above the ear as the cat curls up. A tail or
-        // an accessory can move the outer edge of the silhouette by many
-        // pixels during the last breath before sleep.
-        // Tall hair can hide the entire diagonal behind the ear. Route
-        // the top-edge stream beyond the occupied side of the silhouette.
-        let extent = if self.left {
-            x - body.left as f32
-        } else {
-            body.right as f32 - x
-        };
-        let reach = (side * (wall - x) - 12. * s).clamp(0., (extent + 7. * s).max(29. * s));
+        // Keep short-haired cats' letters above the ear, independent of
+        // the tail. Columbia's long hair can obscure that entire path.
+        let mut reach_limit = 29. * s;
+        if drift.long_hair {
+            let extent = if self.left {
+                x - body.left as f32
+            } else {
+                body.right as f32 - x
+            };
+            reach_limit = reach_limit.max(extent + 7. * s);
+        }
+        let reach = (side * (wall - x) - 12. * s).clamp(0., reach_limit);
         let end = vec2(
             x + side * reach,
             (y - 33. * s).clamp(ceiling + 4. * s, ceiling + 18. * s),

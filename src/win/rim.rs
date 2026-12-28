@@ -809,6 +809,7 @@ impl Scene {
                 lane,
                 super::sleep::Drift {
                     head: self.render.head_pos,
+                    long_hair: self.cats[self.index].style == crate::cat::Style::Columbia,
                     amount: letters,
                     time,
                 },
