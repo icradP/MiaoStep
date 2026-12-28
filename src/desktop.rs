@@ -4,6 +4,7 @@
 //! simulation produces a premultiplied bitmap and a pointer-relative origin.
 mod actions;
 mod appearance;
+pub(crate) mod avoid;
 pub(crate) mod layout;
 pub(crate) mod options;
 mod portal;
@@ -362,6 +363,7 @@ pub(crate) struct Pet {
     pub(crate) scene: Scene,
     pub(crate) originals: Vec<cat::Cat>,
     tracking: Tracking,
+    avoidance: Option<avoid::Avoidance>,
     idle_settings: (u8, f32),
     applied_skin: Option<usize>,
     animating: bool,
@@ -404,6 +406,7 @@ impl Pet {
         let mut pet = Self {
             originals: scene.cats.clone(),
             tracking: Tracking::default(),
+            avoidance: None,
             idle_settings: (0, 0.),
             applied_skin: None,
             animating: true,
@@ -446,6 +449,7 @@ impl Pet {
     // macOS already uses a common logical space across all backing scales.
     #[cfg(any(windows, test))]
     pub(crate) fn change_pixel_scale(&mut self, ratio: f32) {
+        self.reset_avoidance();
         let p = &mut self.pursuit;
         if let Some(cursor) = &mut p.previous {
             *cursor *= ratio;
@@ -471,6 +475,7 @@ impl Pet {
     // A topology change can invalidate coordinates while the native event
     // queue still owns a physical press.
     pub(crate) fn reset_tracking(&mut self) {
+        self.reset_avoidance();
         self.pursuit = Pursuit::default();
         self.pounce = pounce::Pounce::default();
         self.air_pat = actions::AirPat::default();
@@ -649,6 +654,7 @@ impl Pet {
         input.peak = clean(input.peak, 0.).max(0.);
         input.scale = clean(input.scale, 1.).clamp(1., 8.);
         input.points = clean(input.points, 190.).clamp(16., 512.);
+        let screen = input;
         input = self.displays.pointer(input);
         let enabled = self.scene.motion.settings.actions_enabled;
         if self.animating != enabled {
@@ -718,6 +724,44 @@ impl Pet {
             self.press = None;
         }
         let moving_press = motion.prioritize_travel(point, buttons, input.role == 1);
+        if let Some(detector) = &mut self.avoidance {
+            let cfg = &motion.settings;
+            let goal = if self.parked
+                || !cfg.avoid_controls
+                || input.wheel != 0
+                || motion.rolling()
+                || motion.is_dragging()
+                || moving_press
+                || holding_fall
+                || self.pounce.active()
+                || self.portal.is_some()
+                || input.loading != 0
+                || input.role >= 3
+            {
+                detector.reset();
+                None
+            } else if motion.resting_on_ground()
+                && !down
+                && self
+                    .pursuit
+                    .previous
+                    .is_some_and(|prev| !motion.resumes_from_idle(point - prev))
+            {
+                // A hover style change alone must never displace a sleeping cat.
+                motion.clear_spot
+            } else {
+                let current = self.last_ground.unwrap_or(point) - point;
+                detector.update(screen, cfg, current)
+            };
+            if goal != motion.clear_spot {
+                if goal.is_none() && input.wheel == 0 && !holding_fall {
+                    self.pursuit.behind += motion.leave_idle();
+                }
+                motion.set_clear_spot(goal);
+                self.placement.rest = None;
+            }
+        }
+        let avoiding = motion.clear_spot.is_some();
         if moving_press {
             self.pursuit.contact_left = 0.;
         }
@@ -747,7 +791,7 @@ impl Pet {
             .is_some_and(|old| self.scene.motion.resumes_from_idle(point - old));
         // A stationary wheel gesture curls up at the current feet,
         // even when the idle slot is distant from the follow position.
-        if !holding_fall && (pressing && planted.is_none() || stroke) {
+        if !holding_fall && (pressing && !avoiding && planted.is_none() || stroke) {
             self.pursuit.behind += self.scene.motion.leave_idle();
         }
         // Pointer packets during a fall do not drive walking, a second
@@ -756,8 +800,12 @@ impl Pet {
             self.pursuit.destination = None;
             (Vec2::ZERO, Vec2::ZERO)
         } else {
-            self.pursuit
-                .step(point, dt, pressing && planted.is_none(), &self.tracking)
+            self.pursuit.step(
+                point,
+                dt,
+                pressing && !avoiding && planted.is_none(),
+                &self.tracking,
+            )
         };
         let scene = &mut self.scene;
         let motion = &mut scene.motion;
@@ -825,6 +873,7 @@ impl Pet {
         if motion.at_destination
             && !motion.pouncing
             && (self.tracking.fixed.is_none()
+                || avoiding
                 || motion.settings.idle_position != 0
                 || motion.settings.idle_gap > 0.)
         {
@@ -1072,7 +1121,7 @@ impl Pet {
         }
         self.upper_rest = (!fallen && at_top && pos.y + input.points * (126. - 28.) / 190. > 0.)
             .then_some((point, pos, input.points));
-        let fps = if self.quiet < 1.3 || caret_changed {
+        let fps = if self.quiet < 1.3 || caret_changed || scene.motion.pivoting_after_travel() {
             scene.motion.settings.fps
         } else if scene.render.gaze.turning_in_place()
             || (scene.cats[scene.index].style == cat::Style::Columbia

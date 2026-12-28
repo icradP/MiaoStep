@@ -363,6 +363,15 @@ impl Motion {
         self.ground.idle = None;
     }
 
+    pub(crate) fn set_clear_spot(&mut self, target: Option<Vec2>) {
+        if self.clear_spot != target {
+            self.clear_spot = target;
+            if self.ground.idle.is_some() {
+                self.hold_idle_origin();
+            }
+        }
+    }
+
     // Give the excess reach back to the desktop pursuit. This preserves
     // the displayed origin while a click catches up from a distant slot.
     pub(crate) fn leave_idle(&mut self) -> Vec2 {
@@ -393,7 +402,9 @@ impl Motion {
         let scale = self.pixels_per_unit;
         let offset = vec2(self.follow_offset.x, self.follow_offset.y / GROUND_Y) / scale;
         let start = self.ground.gap + offset;
-        let distance = if self.settings.idle_gap > 0. {
+        let distance = if let Some(target) = self.clear_spot {
+            target.length() / scale
+        } else if self.settings.idle_gap > 0. {
             self.settings.idle_gap / scale
         } else if self.follow_offset.length() > 1. {
             start.x.hypot(start.y * GROUND_Y).max(REACH)
@@ -1062,8 +1073,7 @@ impl Motion {
         let old = g.gap;
         // Rotate the actual pointer-to-body vector in the desk plane.
         // The torso and all four feet orbit the same stationary mouse.
-        if strike
-            || pressing
+        if (strike || pressing) && self.clear_spot.is_none()
             || self.since_travel == 0.
             || pushing
             || self.roll.active && !self.desktop_overlay

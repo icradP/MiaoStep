@@ -4,6 +4,7 @@
 //! --smoke never installs any cursor.
 // The old cursor-bitmap placement fixtures remain available to the
 // historical Win32 validation suite only. Live animation uses desktop::Pet.
+mod avoid;
 mod badge;
 #[cfg(test)]
 mod caption;
@@ -2009,6 +2010,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
         }
         let result = (|| -> Result<(), String> {
             let mut engine = desktop::live();
+            engine.observe_controls(avoid::scan);
             let mut frames = CursorFrames::default();
             let mut coordinate_dpi = 0;
             let mut cursor_mode = engine.scene.motion.settings.cursor.clone();

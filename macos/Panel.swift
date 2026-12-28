@@ -59,6 +59,20 @@ private final class MiaoRpcHandler: NSObject, WKScriptMessageHandlerWithReply {
             replyHandler(#"{"ok":false,"error":"请求格式错误"}"#, nil)
             return
         }
+        if payload.contains("control_access"),
+           let request = try? JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any],
+           request["cmd"] as? String == "control_access" {
+            guard message.frameInfo.isMainFrame, let page = message.frameInfo.request.url,
+                  page.scheme == "miaostep", page.host == "app" else {
+                replyHandler(nil, "请在喵步设置中检查权限")
+                return
+            }
+            let prompt = (request["args"] as? [String: Any])?["prompt"] as? Bool == true
+            let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            let trusted = AXIsProcessTrustedWithOptions([key: prompt] as CFDictionary)
+            replyHandler(["ok": true, "data": trusted], nil)
+            return
+        }
         let outPtr = payload.withCString { miaostep_panel_rpc($0) }
         guard let ptr = outPtr else {
             replyHandler(#"{"ok":false,"error":"内部调用失败"}"#, nil)

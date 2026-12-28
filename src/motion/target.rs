@@ -134,7 +134,7 @@ impl Motion {
         } else if free {
             match p.form {
                 Form::Forbidden => 9.5,
-                Form::Link => 5.7,
+                Form::Link if self.clear_spot.is_none() => 5.7,
                 Form::Move => 8.,
                 Form::Horizontal => 1.5,
                 Form::Vertical => 7.,

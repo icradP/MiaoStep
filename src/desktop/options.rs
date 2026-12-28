@@ -174,6 +174,7 @@ impl Pet {
         let idle = (s.idle_position, s.idle_gap);
         if self.idle_settings != idle {
             self.idle_settings = idle;
+            self.reset_avoidance();
             self.scene.motion.change_idle_target();
             self.placement.rest = None;
         }
