@@ -163,14 +163,6 @@ pub(super) fn strike(
     let Some((mask, t)) = click else {
         return false;
     };
-    // From a clear spot the real pointer can be outside the sprite.
-    // Swing in its direction within arm's reach without pulling the
-    // body back onto the control or stretching a paw across the face.
-    let cursor = if scene.motion.clear_spot.is_some() && delta.length() > 48. {
-        vec2(95., 126.) * scale + delta.normalize_or_zero() * (48. * scale * zoom)
-    } else {
-        cursor
-    };
     let extension = scene.motion.press_extension();
     let partner = if mask == 3 { 0. } else { extension };
     let up = ease(height, 10., 38.);

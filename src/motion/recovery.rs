@@ -236,14 +236,7 @@ impl Motion {
         } else if let Some(age) = &mut r.phase {
             // A fresh click can hurry the last step without cutting from
             // crossed legs straight to the new contact pose.
-            let pace = if !self.pending.is_empty() {
-                3.
-            } else if self.clear_spot.is_some() && !r.after_turn {
-                2.
-            } else {
-                1.
-            };
-            *age += dt * pace;
+            *age += dt * if self.pending.is_empty() { 1. } else { 3. };
             let duration = if r.after_turn { 0.218 } else { 0.346 };
             if *age >= duration {
                 r.phase = None;

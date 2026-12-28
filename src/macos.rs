@@ -55,24 +55,6 @@ struct HostState {
     names: Vec<CString>,
 }
 
-fn scan_controls(query: &mut crate::desktop::avoid::Scan<'_>) {
-    unsafe extern "C" {
-        fn miaostep_can_inspect_controls() -> u8;
-        fn miaostep_hit_control(x: f32, y: f32, out: *mut DisplayRect) -> u8;
-    }
-    // SAFETY: Swift writes a complete repr(C) MiaoDisplay on success
-    // and neither retains nor aliases the output pointer after returning.
-    if unsafe { miaostep_can_inspect_controls() } == 0 {
-        return;
-    }
-    query.sample(|p, _| {
-        let mut rect = std::mem::MaybeUninit::uninit();
-        unsafe {
-            (miaostep_hit_control(p.x, p.y, rect.as_mut_ptr()) != 0).then(|| rect.assume_init())
-        }
-    });
-}
-
 impl HostState {
     fn new() -> Self {
         let cats = cat::load(&cat::dir()).0;
@@ -80,7 +62,6 @@ impl HostState {
         let cfg = Settings::load_or_desktop();
         pet.scene.apply_settings(cfg);
         pet.sync_tracking();
-        pet.observe_controls(scan_controls);
         let names = Self::build_names(&pet);
         Self { pet, names }
     }

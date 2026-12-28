@@ -46,7 +46,6 @@ impl Motion {
         };
         let enabled = self.desktop_overlay
             && ready
-            && self.clear_spot.is_none()
             && self.settings.hold
             && self.buttons != 0
             && !self.moving_press

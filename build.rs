@@ -97,7 +97,6 @@ fn appkit() {
             "-import-objc-header",
             "macos/bridge.h",
             "macos/App.swift",
-            "macos/Avoidance.swift",
             "macos/Input.swift",
             "macos/Hotkeys.swift",
             "macos/Panel.swift",

@@ -738,7 +738,6 @@
   }
 
   async function syncDesktop() {
-    $('controlAccess')?.dispatchEvent(new Event('refresh'));
     if (!state.settings || recording || pendingSave) return;
     const rev = saveRevision;
     try {
@@ -1117,22 +1116,6 @@
     ];
   }
 
-  function controlAccess() {
-    if (state.platform !== 'macos' || !window.webkit?.messageHandlers?.miaostep) return null;
-    const button = h('button', { id:'controlAccess', type:'button', class:'link-btn' }, '检查辅助功能');
-    async function refresh(prompt) {
-      try {
-        const allowed = await rpc('control_access', { prompt });
-        button.textContent = allowed ? '辅助功能已开启' : '授权辅助功能';
-        if (prompt && !allowed) toast('请在系统设置的「隐私与安全性 → 辅助功能」里开启喵步');
-      } catch (err) { if (prompt) toast(err.message); }
-    }
-    button.addEventListener('click', () => refresh(true));
-    button.addEventListener('refresh', () => refresh(false));
-    refresh(false);
-    return button;
-  }
-
   function buildFollowPage() {
     const out = [];
     out.push(
@@ -1166,17 +1149,12 @@
       makeSection(
         '停步回正与待机落点',
         [
-          toggleRow('avoid_controls', '避让文字和按钮', '停下或按住时，优先找附近的空白处。继续移动后恢复原来的跟随方位'),
           selectRow('idle_position', '静止待机落点', IDLE_POSITIONS.map((label, i) => [label, i]), '独立于移动时的跟随方位，停步后绕鼠标走到该处再坐下'),
           sliderRow('idle_gap', '静止待机距离', 0, 160, 1, '点', { hint: '0 表示按角色自动决定间距' }),
           sliderRow('turn_rate', '移动转身速度', 0.4, 2.0, 0.01, '倍'),
           sliderRow('home_speed', '回正绕行角速度', 60, 300, 5, '°/秒'),
           sliderRow('return_delay', '停步回正等待', 0, 3.0, 0.01, '秒', { toggleKey: 'reposition' }),
-        ],
-        state.platform === 'macos'
-          ? '允许辅助功能后，喵步可检测附近文字和按钮的位置。未授权时仅根据文本和手形指针避让。'
-          : '喵步通过系统界面自动化接口检测附近控件的位置，不读取文字内容。',
-        controlAccess()
+        ]
       )
     );
 

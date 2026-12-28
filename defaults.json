@@ -26,7 +26,6 @@
   "run": true,
   "backstep": true,
   "reposition": true,
-  "avoid_controls": true,
   "left_click": true,
   "right_click": true,
   "middle_click": true,

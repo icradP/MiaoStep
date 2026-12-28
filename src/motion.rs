@@ -714,8 +714,6 @@ pub struct Motion {
     pub(crate) wait_for_reach: bool,
     pub(crate) center_weight: f32,
     pub(crate) follow_offset: Vec2,
-    // Temporary safe offset from the pointer to the feet, in desktop points.
-    pub(crate) clear_spot: Option<Vec2>,
     returning_home: bool,
     pub(crate) desktop_overlay: bool,
     pub(crate) cursor_zoom: f32,
@@ -838,7 +836,6 @@ impl Motion {
             wait_for_reach: false,
             center_weight: 0.,
             follow_offset: Vec2::ZERO,
-            clear_spot: None,
             returning_home: false,
             desktop_overlay: false,
             cursor_zoom: 1.,
@@ -1029,7 +1026,7 @@ impl Motion {
         }
     }
 
-    pub(crate) fn resting_on_ground(&self) -> bool {
+    fn resting_on_ground(&self) -> bool {
         (self.settings.sit && self.rest >= self.sit_at()) || self.rest >= self.tucked_after()
     }
 
@@ -2138,9 +2135,7 @@ impl Motion {
 
     pub(crate) fn pivoting_after_travel(&self) -> bool {
         (self.travelled && self.recovery.pivoting)
-            || (self.clear_spot.is_some()
-                || self.settings.idle_position != 0
-                || self.settings.idle_gap > 0.)
+            || (self.settings.idle_position != 0 || self.settings.idle_gap > 0.)
                 && self.idle_travelling()
     }
 
@@ -2168,9 +2163,6 @@ impl Motion {
     // seated and sleeping poses. A screen diagonal must be unprojected
     // before taking its angle on the desk.
     fn idle_heading(&self) -> f32 {
-        if let Some(side) = self.clear_spot {
-            return (-side.x).atan2(-side.y / GROUND_Y);
-        }
         if let Some(side) = crate::settings::direction(self.settings.idle_position) {
             return (-side.x).atan2(-side.y / GROUND_Y);
         }
@@ -2259,21 +2251,6 @@ impl Motion {
         if self.purr > 0. {
             self.yaw =
                 wrap(self.spin_from + self.side * TAU * curve(0.35, 2.2, PURR_S - self.purr));
-            return;
-        }
-        // Hover and a stationary press share one temporary orbit. Preserve
-        // braking and foot collection, but skip the normal home delay.
-        if self.clear_spot.is_some()
-            && self.since_travel >= 0.04
-            && !self.roll.active
-            && !self.dragging
-            && !self.pouncing
-            && !self.loading
-            && !self.moving_press
-        {
-            let goal = self.idle_heading();
-            self.plan_idle_return(goal);
-            self.turn_home(goal, dt);
             return;
         }
         // Start the pivot on the very first guided stride. Keep click,
