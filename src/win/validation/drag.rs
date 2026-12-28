@@ -598,7 +598,11 @@ fn upward_sweeps_round_the_marker_before_grasping_the_guide() {
                     );
                 }
                 if let Some((px, py)) = last {
-                    let step = ((x - px) as f32).hypot((y - py) as f32);
+                    // Each endpoint was rounded to a whole screen pixel.
+                    // Measure the minimum travel between the two pixel cells.
+                    let dx = ((x - px).abs() - 1).max(0);
+                    let dy = ((y - py).abs() - 1).max(0);
+                    let step = (dx as f32).hypot(dy as f32);
                     assert!(
                         step < 0.08 * n as f32,
                         "skin={skin}, frame={j}, step={step}"

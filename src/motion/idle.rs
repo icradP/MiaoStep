@@ -597,7 +597,8 @@ mod tests {
             let mut quiet = Duration::ZERO;
             let mut animated = 0;
             let mut still = 0;
-            let mut asleep = 0;
+            let mut asleep = Duration::ZERO;
+            let mut flicks = 0;
             while quiet < Duration::from_secs(47) {
                 let period = scene.frame_interval(active, quiet);
                 assert!(period >= active);
@@ -616,8 +617,13 @@ mod tests {
                     assert_eq!(fps, hz.min(60), "{hz} Hz {at}");
                     animated += 1;
                 } else if at >= 42. {
-                    assert_eq!(fps, 21);
-                    asleep += 1;
+                    // A sleeping cat still animates its ears. Check the
+                    // short high-rate window separately from quiet sleep.
+                    let flick = scene.motion.twitch.remaining <= 0.10
+                        || scene.motion.ear.iter().any(|&angle| angle > 0.032);
+                    assert_eq!(fps, if flick { hz.min(60) } else { 21 });
+                    flicks += u32::from(flick);
+                    asleep += period;
                 } else if (19.0..39.0).contains(&at) && fps == 30 {
                     still += 1;
                 }
@@ -627,8 +633,11 @@ mod tests {
             // The six transition windows above total 7.95 seconds.
             let expected = (7.95 * hz.min(60) as f32).round() as i32;
             assert!(
-                (animated - expected).abs() <= 6 && still > 200 && (103..=106).contains(&asleep),
-                "{hz} Hz {animated} {still} {asleep}"
+                (animated - expected).abs() <= 6
+                    && still > 200
+                    && flicks > 0
+                    && (4.94..=5.06).contains(&asleep.as_secs_f64()),
+                "{hz} Hz {animated} {still} {asleep:?} {flicks}"
             );
             assert_eq!(scene.frame_interval(active, Duration::ZERO), active);
             scene.motion.settings.sleep_fps = 144;

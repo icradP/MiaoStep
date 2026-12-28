@@ -135,7 +135,7 @@ impl Layer {
             // A leap across the pointer or a queued strike already has
             // its own placement. Do not carry the old sleeping flank over.
             if self.release >= 1.
-                || scene.hot.0 > n as u32 / 2
+                || (!waking && scene.hot.0 > n as u32 / 2)
                 || scene.motion.rolling_from_sleep()
                 || scene.motion.effects.impact > 0.
             {
@@ -207,7 +207,14 @@ impl Layer {
         // Keep the stream above the ear as the cat curls up. A tail or
         // an accessory can move the outer edge of the silhouette by many
         // pixels during the last breath before sleep.
-        let reach = (side * (wall - x) - 12. * s).clamp(0., 29. * s);
+        // Tall hair can hide the entire diagonal behind the ear. Route
+        // the top-edge stream beyond the occupied side of the silhouette.
+        let extent = if self.left {
+            x - body.left as f32
+        } else {
+            body.right as f32 - x
+        };
+        let reach = (side * (wall - x) - 12. * s).clamp(0., (extent + 7. * s).max(29. * s));
         let end = vec2(
             x + side * reach,
             (y - 33. * s).clamp(ceiling + 4. * s, ceiling + 18. * s),

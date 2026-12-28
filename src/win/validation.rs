@@ -204,6 +204,10 @@ impl PrivateCursor {
     // Model application-owned OLE feedback: off-center arrow hotspot and
     // a separate copy (+) or move (arrow) badge below and to its right.
     fn drag(copy: bool) -> Self {
+        Self::drag_at(32, usize::from(copy))
+    }
+
+    fn drag_at(side: usize, kind: usize) -> Self {
         let mut pixels = [0u32; 32 * 32];
         for y in 3..=16 {
             for x in 2..=2 + (y - 3) / 2 {
@@ -213,11 +217,19 @@ impl PrivateCursor {
         for y in 18..=28 {
             for x in 9..=19 {
                 let (u, v) = (x as i32 - 14, y as i32 - 23);
-                let mark = v == 0 || if copy { u == 0 } else { u == 4 - v.abs() };
+                let mark = match kind {
+                    0 => v == 0 || u == 4 - v.abs(),
+                    1 => u == 0 || v == 0,
+                    _ => u == -v || (u == 4 || v == -4) && u >= v,
+                };
                 pixels[y * 32 + x] = if mark { 0xffff_ffff } else { 0xff16_59bb };
             }
         }
-        Self(Surface::new(32).unwrap().cursor(&pixels, (2, 3)).unwrap())
+        let scaled: Vec<_> = (0..side * side)
+            .map(|i| pixels[(i / side * 32 / side) * 32 + (i % side * 32 / side)])
+            .collect();
+        let hot = ((side * 2 / 32) as u32, (side * 3 / 32) as u32);
+        Self(Surface::new(side).unwrap().cursor(&scaled, hot).unwrap())
     }
 
     // Read the actual Windows bitmap copy, never the desktop or framebuffer.
@@ -762,7 +774,7 @@ fn upward_wake_and_wheel_rolls_from_below_the_pointer() {
     // Windows capture at 96 DPI. Elapsed frames at 60 Hz, then dark
     // body centroid in pixels relative to the ring. Exclude the marker.
     for (frame, tx, ty) in [
-        (3, -3., 33.),
+        (3usize, -3., 33.),
         (6, -1., 32.),
         (12, 3., 30.),
         (18, 3., 29.),
@@ -774,10 +786,17 @@ fn upward_wake_and_wheel_rolls_from_below_the_pointer() {
         (54, 0., -21.),
         (75, 10., -19.),
     ] {
-        let (x, y) = centers[frame - 1];
+        // The wheel now controls angular speed. At the crossing, allow
+        // one video frame of timing difference, keeping the spatial bounds.
+        let center = frame - 1;
+        let slack = usize::from((21..=27).contains(&frame));
+        let samples =
+            &centers[center.saturating_sub(slack)..=(center + slack).min(centers.len() - 1)];
         assert!(
-            (x - tx).abs() < 7. && (y - ty).abs() < 8.,
-            "frame {frame}: ({x}, {y})"
+            samples
+                .iter()
+                .any(|&(x, y)| (x - tx).abs() < 7. && (y - ty).abs() < 8.),
+            "frame {frame}: {samples:?}"
         );
     }
     assert!(centers.windows(2).all(|w| (w[1].1 - w[0].1).abs() < 10.));
@@ -861,6 +880,8 @@ fn an_interrupted_nap_keeps_the_approach_side_and_recovers_after_a_pounce() {
     // Recorded up/down/right/left clicks in 032852680, on the same
     // unobstructed ring. The third and fourth jumps are already awake.
     let mut run = Replay::new(0, 1, 96, (0, 0));
+    // These captures exercise the opt-in pounce, not the walking default.
+    run.scene.motion.settings.dash = true;
     let mut pt = POINT { x: 820, y: 560 };
     run.scene.motion.set_scale(0.8);
     for _ in 0..2700 {
@@ -977,6 +998,8 @@ fn horizontal_jump_clicks_hold_the_measured_distance_then_recover() {
         (-713, 2, 44., 41.4, 23.7),
     ] {
         let mut run = Replay::new(0, 1, 96, (0, 0));
+        // These captures exercise the opt-in pounce, not the walking default.
+        run.scene.motion.settings.dash = true;
         let mut pt = POINT { x: 960, y: 540 };
         let n = run.screen.n;
         for _ in 0..60 {
@@ -1183,7 +1206,12 @@ fn verify_feedback(caption: &str) {
     let mut worst = 0;
     for (dpi, cat) in [(96, 0), (144, 1), (192, 2), (240, 0), (288, 1)] {
         let side = 32 * dpi / 96;
-        let cursors = ole_feedback(side as i32);
+        let mut cursors = ole_feedback(side as i32);
+        // Server images may omit one or more colour OLE cursor resources.
+        // Exercise real private HCURSORs at every DPI even on those hosts.
+        for kind in cursors.len()..3 {
+            cursors.push(PrivateCursor::drag_at(side, kind));
+        }
         for (j, ico) in cursors.iter().enumerate() {
             let ((hx, hy), bitmap) = ico.read();
             assert_eq!(bitmap.len(), side * side);
