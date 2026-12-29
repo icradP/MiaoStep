@@ -70,6 +70,12 @@ pub struct Settings {
     pub cursor_radius: f32,
     pub yarn_collision: bool,
     pub yarn_model: crate::yarn::Design,
+    pub toys_enabled: bool,
+    #[serde(deserialize_with = "whole_number")]
+    pub toy_count: u8,
+    pub toy_autoplay: bool,
+    pub toy_mixed: bool,
+    pub toy_inertia: f32,
     #[serde(deserialize_with = "whole_number")]
     pub fps: u32,
     #[serde(deserialize_with = "whole_number")]
@@ -286,6 +292,11 @@ impl Default for Settings {
             cursor_radius: 8.,
             yarn_collision: true,
             yarn_model: Default::default(),
+            toys_enabled: false,
+            toy_count: 3,
+            toy_autoplay: true,
+            toy_mixed: false,
+            toy_inertia: 1.,
             fps: 120,
             transition_fps: 60,
             idle_fps: 30,
@@ -678,6 +689,8 @@ impl Settings {
         }
         self.cursor_radius = self.cursor_radius.clamp(2., 24.);
         self.yarn_model.validate();
+        self.toy_count = self.toy_count.clamp(1, 24);
+        self.toy_inertia = self.toy_inertia.clamp(0.3, 3.);
         self.walk_speed = self.walk_speed.clamp(3.0, 100.0);
         self.run_speed = self.run_speed.clamp(60.0, 600.0);
         self.reverse_px = self.reverse_px.clamp(4.0, 55.0);

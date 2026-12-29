@@ -1157,10 +1157,41 @@ struct Overlays {
     main: Option<Pet>,
     entry: Option<Pet>,
     marker: Option<Pet>,
+    toys: Vec<(Pet, u64)>,
 }
 
 impl Overlays {
     fn hide(&mut self) {
+        for (toy, _) in &mut self.toys {
+            toy.hide();
+        }
+        self.hide_pet();
+    }
+
+    fn show_toys(&mut self, engine: &Engine, scale: f32) -> Result<(), String> {
+        self.toys.truncate(engine.toys.balls.len());
+        for (index, toy) in engine.toys.balls.iter().enumerate() {
+            if self.toys.len() <= index {
+                self.toys.push((Pet::new(toy.art.side)?, 0));
+                if let Some(cat) = &mut self.main {
+                    cat.last_foreground = null_mut();
+                }
+            }
+            let (panel, revision) = &mut self.toys[index];
+            if !panel.visible || *revision != toy.art.revision {
+                let at = toy.origin(crate::pose::Vec2::ZERO) * scale;
+                let point = POINT {
+                    x: at.x.round() as i32,
+                    y: at.y.round() as i32,
+                };
+                panel.draw(point, &toy.art.pixels, toy.art.side, true)?;
+                *revision = toy.art.revision;
+            }
+        }
+        Ok(())
+    }
+
+    fn hide_pet(&mut self) {
         if let Some(main) = &mut self.main {
             main.hide();
         }
@@ -2413,11 +2444,12 @@ pub fn run(smoke: bool) -> Result<(), String> {
                 input.buttons = buttons;
                 input.wheel = wheel;
                 let frame = engine.sample(input);
+                pet.show_toys(&engine, input.scale)?;
                 if attached && let Some(id) = active_role {
                     match frames.present_attached(&mut arrow, id, &mut engine, &input, &frame, now)
                     {
                         Ok(()) => {
-                            pet.hide();
+                            pet.hide_pet();
                             let interval = display.interval.max(frame.interval());
                             next = next_frame(next, Instant::now(), interval);
                             continue;

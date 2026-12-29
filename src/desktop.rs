@@ -3,11 +3,13 @@
 //! Hosts supply the pointer, display bounds and backing scale. A single
 //! simulation produces a premultiplied bitmap and a pointer-relative origin.
 mod actions;
-mod appearance;
+pub(crate) mod appearance;
 pub(crate) mod layout;
 pub(crate) mod options;
+mod pivot;
 mod portal;
 mod pounce;
+mod toys;
 use crate::{
     Scene, cat,
     motion::{Form, GROUND_Y, desktop_turn},
@@ -360,6 +362,8 @@ impl Placement {
 
 pub(crate) struct Pet {
     pub(crate) pointer: crate::yarn::Pointer,
+    pivot: pivot::Pivot,
+    pub(crate) toys: toys::World,
     attached: bool,
     pub(crate) scene: Scene,
     pub(crate) originals: Vec<cat::Cat>,
@@ -405,6 +409,8 @@ impl Pet {
         };
         let mut pet = Self {
             pointer: Default::default(),
+            pivot: Default::default(),
+            toys: Default::default(),
             attached: false,
             originals: scene.cats.clone(),
             tracking: Tracking::default(),
@@ -450,6 +456,7 @@ impl Pet {
     // macOS already uses a common logical space across all backing scales.
     #[cfg(any(windows, test))]
     pub(crate) fn change_pixel_scale(&mut self, ratio: f32) {
+        self.toys.rescale(ratio);
         let p = &mut self.pursuit;
         if let Some(cursor) = &mut p.previous {
             *cursor *= ratio;
@@ -476,6 +483,8 @@ impl Pet {
     // queue still owns a physical press.
     pub(crate) fn reset_tracking(&mut self) {
         self.pointer.reset();
+        self.toys.reset_tracking();
+        self.pivot = Default::default();
         self.pursuit = Pursuit::default();
         self.pounce = pounce::Pounce::default();
         self.air_pat = actions::AirPat::default();
@@ -616,7 +625,14 @@ impl Pet {
         }
         let pointer = vec2(input.x, input.y);
         let foot = vec2(95., 126.) * (input.points / 190.);
-        let frame = if pinned {
+        self.toys.update(
+            &self.scene.motion.settings,
+            input,
+            self.last_ground.unwrap_or(pointer),
+            self.scene.motion.heading(),
+        );
+        let play = self.toys.action;
+        let mut frame = if pinned {
             // Run the idle timeline at a stationary virtual cursor. Real
             // pointer travel, wheel and button history stay outside it.
             if input.paint == 0 {
@@ -624,7 +640,12 @@ impl Pet {
             }
             // Resolve the actual pinned canvas first. Gaze uses this
             // origin, including screen clipping, never the idle hotspot.
-            let at = self.last_ground.unwrap_or(pointer) - pointer - foot;
+            let at = play
+                .map(|a| a.ground)
+                .or(self.last_ground)
+                .unwrap_or(pointer)
+                - pointer
+                - foot;
             let stable = Placement::default();
             let area = self.displays.body(input, at, &stable);
             let pos = stable.predict(area, at);
@@ -648,7 +669,7 @@ impl Pet {
                     peak: 0.,
                     ..input
                 },
-                Some((-pos, top)),
+                Some((play.map_or(pointer, |a| a.look) - pointer - pos, top)),
             );
             frame.x = pos.x;
             frame.y = pos.y;
@@ -657,6 +678,9 @@ impl Pet {
             self.render_sample(input, None)
         };
         if frame.pixels != 0 {
+            if self.toys.moving() {
+                frame.fps = frame.fps.max(self.scene.motion.settings.fps.min(60));
+            }
             self.last_ground = Some(pointer + vec2(frame.x, frame.y) + foot);
             if self.scene.follow_notice > 0.
                 && let Some(voice) = self.scene.message()
@@ -926,6 +950,10 @@ impl Pet {
         } else {
             scene.advance_frame(dt, d.x, d.y, buttons, input.wheel, n as usize)
         };
+        if let Some(play) = self.toys.action {
+            state.1 = play.yaw;
+            scene.motion.step_around_heel(play.yaw, play.yaw);
+        }
         // Button edges can arrive between display ticks. Evaluate the same
         // landing clock there, before returning an unpainted input sample.
         let swing = self
@@ -935,6 +963,21 @@ impl Pet {
             return Frame::default();
         }
         let grip = scene.motion.push_grip();
+        let scale = input.points / 190. * scene.cats[scene.index].cursor_scale;
+        let may_turn = parked_gaze.is_none()
+            && !tunneling
+            && !self.pounce.active()
+            && !scene.motion.rolling()
+            && !scene.motion.fallen()
+            && scene.motion.effects.happy == 0.
+            && input.loading == 0
+            && !holding_fall;
+        let transfer = self
+            .pivot
+            .advance(&mut scene.motion, raw, dt, scale, may_turn);
+        if let Some(step) = transfer {
+            state.1 = step.yaw;
+        }
         // Keep both stages of the chase in logical coordinates. Rounding
         // the pivot and the spring independently makes slow turns shiver.
         let mut hot = scene.motion.desktop_hotspot(n as usize);
@@ -998,6 +1041,10 @@ impl Pet {
                 support,
             )
         };
+        let pitch = scene.render.drag_view.max(GROUND_Y);
+        let origin = transfer.map_or(origin, |turn| {
+            turn.place(origin, point, foot, pitch, grip.is_some())
+        });
         // A delayed pet can still be on another display. Resolve its
         // footprint separately from cursor roles and contact effects.
         let inset = if scene.motion.holding_aside() {
@@ -1131,6 +1178,19 @@ impl Pet {
         );
         self.pointer
             .contact(scene, &mut state.0, cursor, input, n as usize);
+        scene.render.gaze.pivot = transfer.map_or(0., |step| step.weight());
+        if let Some(play) = self.toys.action {
+            scene.render.gaze.pivot = play.attention() * 0.78;
+            play.paint(&mut state.0, &mut scene.render, foot, density);
+        }
+        if let Some(step) = transfer {
+            step.pose(&mut state.0, grip.is_some());
+            if grip.is_some()
+                && let Some(hit) = &mut scene.render.strike
+            {
+                step.reach(hit);
+            }
+        }
         scene.paint_frame_into(&mut self.pixels, state, n as usize);
         if let Some(portal) = &self.portal {
             portal.paint(&mut self.pixels, n as usize, &scene.render, subpixel);
@@ -1157,6 +1217,10 @@ impl Pet {
             self.placement
                 .place(surface, origin, &self.pixels, n as usize)
         };
+        if may_turn {
+            self.pivot
+                .record(point + pos + foot, &state.0, state.1, scale, pitch);
+        }
         if fallen && !self.attached && self.fallen_at.is_none() {
             self.fallen_at = Some(point + pos + foot);
             self.pounce = pounce::Pounce::default();

@@ -191,6 +191,8 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
     private var screenFrames: [NSRect] = []
     private var surfaces: [PetSurface] = []
     private var markerSurfaces: [PetSurface] = []
+    private var toySurfaces: [[PetSurface]] = []
+    private var toyRevisions: [UInt64] = []
     private var installedCursor: NSCursor?
     private var previousCursor: NSCursor?
     private var entrySurfaces: [PetSurface] = []
@@ -285,6 +287,8 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
 
     private func hideSurfaces() {
         releaseCursor()
+        for group in toySurfaces { group.forEach { $0.hide() } }
+        toyRevisions = Array(repeating: 0, count: toySurfaces.count)
         markerSurfaces.forEach { $0.hide() }
         surfaces.forEach { $0.hide() }
         entrySurfaces.forEach { $0.hide() }
@@ -293,6 +297,8 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
 
     private func refreshSurfaces() {
         hideSurfaces()
+        toySurfaces.removeAll()
+        toyRevisions.removeAll()
         markerSurfaces.removeAll()
         entrySurfaces.removeAll()
         screens = NSScreen.screens
@@ -580,6 +586,29 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
         // when the openings are on different Spaces or backing scales.
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        let count = Int(frame.toy_count)
+        while toySurfaces.count > count {
+            toySurfaces.removeLast().forEach { $0.hide() }
+            toyRevisions.removeLast()
+        }
+        if let toys = frame.toys {
+            for index in 0..<count {
+                if index >= toySurfaces.count {
+                    toySurfaces.append(screens.map { screen in
+                        let surface = PetSurface(screen: screen)
+                        surface.panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue - 1)
+                        return surface
+                    })
+                    toyRevisions.append(0)
+                }
+                let toy = toys[index]
+                if let data = toy.data, toyRevisions[index] != toy.revision {
+                    _ = present(data, toy.x, toy.y, on: toySurfaces[index],
+                                count: Int(toy.pixels), extent: CGFloat(toy.points))
+                    toyRevisions[index] = toy.revision
+                }
+            }
+        }
         if let entry = frame.entry_data {
             if entrySurfaces.isEmpty { entrySurfaces = screens.map { PetSurface(screen: $0) } }
             entryBounds = present(entry, frame.entry_x, frame.entry_y, on: entrySurfaces, count: n, extent: width)

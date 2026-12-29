@@ -11,6 +11,8 @@
   "cursor_radius": 8,
   "yarn_collision": true,
   "yarn_model": {
+    "style":"yarn",
+    "opacity":100,
     "size": 20,
     "base": "#efbd48",
     "thread": "#a76b15",
@@ -18,6 +20,11 @@
     "tail": true,
     "layers": []
   },
+  "toys_enabled": false,
+  "toy_count": 3,
+  "toy_autoplay": true,
+  "toy_mixed": false,
+  "toy_inertia": 1,
   "fps": 120,
   "transition_fps": 60,
   "idle_fps": 24,

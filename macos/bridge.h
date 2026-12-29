@@ -12,6 +12,13 @@ typedef struct {
 } MiaoInput;
 
 typedef struct {
+    const uint32_t *data;
+    float x, y, points;
+    uint32_t pixels;
+    uint64_t revision;
+} MiaoToy;
+
+typedef struct {
     const uint32_t *data; // BGRA, premultiplied, valid until the next sample.
     float x, y;           // top-left relative to the physical pointer in points
     uint32_t pixels, fps;
@@ -22,6 +29,8 @@ typedef struct {
     uint32_t marker_pixels;
     float marker_x, marker_y, marker_points;
     uint8_t attached, yarn;
+    const MiaoToy *toys;
+    uint32_t toy_count;
 } MiaoFrame;
 
 typedef struct {

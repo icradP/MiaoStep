@@ -2133,6 +2133,19 @@ impl Motion {
         self.yaw
     }
 
+    // Hand the new bearing back to the gait before the next sample.
+    // The rear-foot transfer already owns deceleration and acceleration.
+    pub(crate) fn step_around_heel(&mut self, yaw: f32, goal: f32) {
+        self.yaw = yaw;
+        self.aim = goal;
+        self.turn = 0.;
+        self.turn_side = 0.;
+        self.ground.backing = false;
+        if yaw.sin().abs() > 0.1 {
+            self.side = yaw.sin().signum();
+        }
+    }
+
     pub(crate) fn pivoting_after_travel(&self) -> bool {
         (self.travelled && self.recovery.pivoting)
             || (self.settings.idle_position != 0 || self.settings.idle_gap > 0.)

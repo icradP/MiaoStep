@@ -23,9 +23,19 @@ pub(crate) struct Layer {
     visible: bool,
     opacity: f32,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Style {
+    #[default]
+    Yarn,
+    Tennis,
+    Soccer,
+}
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub(crate) struct Design {
+    pub style: Style,
+    pub opacity: u8,
     pub size: f32,
     pub base: Ink,
     pub thread: Ink,
@@ -36,6 +46,8 @@ pub(crate) struct Design {
 impl Default for Design {
     fn default() -> Self {
         Self {
+            style: Style::Yarn,
+            opacity: 100,
             size: 20.,
             base: Ink(0xefbd48),
             thread: Ink(0xa76b15),
@@ -46,7 +58,32 @@ impl Default for Design {
     }
 }
 impl Design {
+    pub(crate) fn preset(&self, style: Style) -> Self {
+        if self.style == style {
+            return self.clone();
+        }
+        let mut d = Self {
+            style,
+            size: self.size,
+            opacity: self.opacity,
+            tail: self.tail,
+            ..Self::default()
+        };
+        match style {
+            Style::Tennis => {
+                d.base = Ink(0xc5db39);
+                d.thread = Ink(0xfffdeb);
+            }
+            Style::Soccer => {
+                d.base = Ink(0xf8f8f1);
+                d.thread = Ink(0x21242b);
+            }
+            Style::Yarn => {}
+        }
+        d
+    }
     pub(crate) fn validate(&mut self) {
+        self.opacity = self.opacity.clamp(10, 100);
         self.size = self.size.clamp(12., 30.);
         self.turns = self.turns.clamp(6., 16.);
         self.layers.truncate(4);
@@ -143,8 +180,51 @@ fn texture_at(map: &[u32], q: Vec3, base: u32) -> u32 {
     rgb
 }
 
+// Planes of a truncated icosahedron. The closest face is either a
+// pentagon or a hexagon. A narrow valley separates neighbouring panels.
+fn soccer(q: Vec3, r: f32) -> (f32, f32) {
+    let (x, y, z) = (q.x.abs(), q.y.abs(), q.z.abs());
+    let phi = 1.618_034;
+    let pent = (x + phi * y).max(y + phi * z).max(z + phi * x) * 3. / (2. * (1. + phi * phi) + phi);
+    let hex = [
+        x + y + z,
+        x + y + z - 2. * x.min(y).min(z),
+        x / phi + phi * z,
+        phi * x + y / phi,
+        phi * y + z / phi,
+    ];
+    let mut hi = 0f32;
+    let mut runner = 0f32;
+    for h in hex {
+        let v = h / (1. + phi);
+        runner = runner.max(v.min(hi));
+        hi = hi.max(v);
+    }
+    (
+        smooth(0.5 + (pent - hi) * r * 1.7),
+        smooth(1. - (hi - runner) * r * 1.4) * 0.42,
+    )
+}
+
 fn surface(model: &Design, map: &[u32], rot: Rotation, normal: Vec3, r: f32) -> u32 {
     let q = rot.rotate(normal);
+    if model.style != Style::Yarn {
+        let light = (0.86 * normal.z - 0.31 * normal.x - 0.38 * normal.y).clamp(-1., 1.);
+        let stripe = match model.style {
+            Style::Tennis => {
+                let seam = (q.y - 0.72 * (q.x * q.x - q.z * q.z)).abs();
+                smooth(0.5 + (0.083 - seam) * r * 0.95)
+            }
+            Style::Soccer => {
+                let (panel, line) = soccer(q, r);
+                panel.max(line)
+            }
+            _ => 0.,
+        };
+        let raw = texture_at(map, q, mix(model.base.0, model.thread.0, stripe));
+        let shaded = mix(raw, 0x1a1622, 0.24 * (1. - light).max(0.));
+        return mix(shaded, 0xffffff, 0.12 * light.max(0.).powi(4));
+    }
     // Three overlapping wraps on the same sphere. A strand curves over
     // the back and meets itself, so reversing the motion unwinds it.
     let a = 0.95 * q.x - 0.20 * q.y + 0.24 * q.z;
@@ -197,7 +277,12 @@ fn sphere(
             let xy = delta / d.max(r);
             let z = (1. - xy.length_squared()).max(0.).sqrt();
             let mut color = surface(model, map, rotation, vec3(xy.x, xy.y, z), r);
-            color = mix(color, model.thread.0, 0.65 * smooth(1. - (r - d) / rim));
+            let edge = if model.style == Style::Yarn {
+                model.thread.0
+            } else {
+                0x373331
+            };
+            color = mix(color, edge, 0.65 * smooth(1. - (r - d) / rim));
             fx::over(p, color, (r + 0.5 - d).clamp(0., 1.));
         }
     }
@@ -214,21 +299,28 @@ pub(crate) fn preview(mut model: Design, yaw: f32, pitch: f32) -> String {
         let [a, r, g, b] = px.to_be_bytes();
         // Canvas ImageData expects unassociated colour.
         let straight = |c: u8| ((c as u32 * 255) / (a as u32).max(1)).min(255) as u8;
-        bytes.extend_from_slice(&[straight(r), straight(g), straight(b), a]);
+        bytes.extend_from_slice(&[
+            straight(r),
+            straight(g),
+            straight(b),
+            (a as u16 * model.opacity as u16 / 100) as u8,
+        ]);
     }
     paint::base64_encode(&bytes)
 }
 
-fn thread(buf: &mut [u32], n: usize, center: Vec2, r: f32, sign: f32, phase: f32, model: &Design) {
+fn thread(buf: &mut [u32], n: usize, center: Vec2, r: f32, angle: f32, phase: f32, model: &Design) {
     let radius = (r * 0.072).max(0.75);
+    let (s, c) = angle.sin_cos();
+    let axis = vec2(c, s);
+    let across = vec2(-s, c);
     let steps = (r * 7.).ceil() as usize;
     for j in 0..=steps {
         let t = j as f32 / steps as f32;
         let p = center
-            + vec2(
-                sign * (0.15 + 3.18 * t),
-                0.83 + 0.25 * t + 0.10 * (t * 7.2 + phase).sin(),
-            ) * r;
+            + (axis * (0.15 + 3.06 * t)
+                + across * (0.83 + 0.25 * t + 0.12 * (t * 7.2 + phase).sin()))
+                * r;
         let edge = radius + 1.;
         for y in (p.y - edge).max(0.) as usize..((p.y + edge).ceil() as usize).min(n) {
             for x in (p.x - edge).max(0.) as usize..((p.x + edge).ceil() as usize).min(n) {
@@ -263,7 +355,7 @@ pub(crate) struct Pointer {
     orientation: Rotation,
     previous: Option<Vec2>,
     phase: f32,
-    tail_side: f32,
+    tail_angle: f32,
     cached: Option<(f32, f32)>,
     push: Vec2,
     pub keep_arrow: bool,
@@ -271,6 +363,7 @@ pub(crate) struct Pointer {
     pub extra: bool,
     pub side: usize,
     pub pixels: Vec<u32>,
+    pub revision: u64,
 }
 impl Default for Pointer {
     fn default() -> Self {
@@ -279,7 +372,7 @@ impl Default for Pointer {
             orientation: Rotation::IDENTITY,
             previous: None,
             phase: 0.,
-            tail_side: 0.,
+            tail_angle: 0.,
             cached: None,
             push: Vec2::ZERO,
             keep_arrow: false,
@@ -287,13 +380,17 @@ impl Default for Pointer {
             extra: false,
             side: 0,
             pixels: vec![],
+            revision: 0,
         }
     }
 }
 
 impl Pointer {
     pub fn sync(&mut self, cfg: &Settings) {
-        self.map = cfg.yarn_model.flatten();
+        self.set_model(&cfg.yarn_model);
+    }
+    pub(crate) fn set_model(&mut self, design: &Design) {
+        self.map = design.flatten();
         self.reset();
     }
     pub fn reset(&mut self) {
@@ -343,13 +440,28 @@ impl Pointer {
         if let Some(old) = self.previous.replace(point)
             && point != old
         {
-            self.cached = None;
-            let d = point - old;
-            // Accumulate the inverse rotation, from the camera to the material.
-            let spin = Rotation::from_vector(vec3(d.y, -d.x, 0.) / radius);
-            self.orientation = spin.then(self.orientation);
-            self.phase = (self.phase + d.length() / radius * 0.25).rem_euclid(TAU);
+            self.roll(point - old, radius);
         }
+    }
+
+    pub(crate) fn roll(&mut self, d: Vec2, radius: f32) {
+        if d.length_squared() < 0.000001 {
+            return;
+        }
+        self.cached = None;
+        // The loose end trails the velocity on the desk with a little
+        // slack, including oblique throws and wall rebounds.
+        let target = (-d.y).atan2(-d.x);
+        self.tail_angle += crate::motion::wrap(target - self.tail_angle)
+            * (1. - (-d.length() / (0.95 * radius)).exp());
+        // No-slip rolling about the desk's transverse axis. Camera
+        // pitch sends most horizontal rotation into the image plane,
+        // so the stitches roll visibly under both planted paws.
+        let pitch = crate::motion::GROUND_Y;
+        let along_screen = (1. - pitch * pitch).sqrt();
+        let spin = Rotation::from_vector(vec3(d.y, -d.x * pitch, -d.x * along_screen) / radius);
+        self.orientation = spin.then(self.orientation);
+        self.phase = (self.phase + d.length() / radius * 0.25).rem_euclid(TAU);
     }
 
     // Keep a clearance circle around the target. The torso projects much
@@ -450,6 +562,41 @@ impl Pointer {
         hit.target.y = hit.target.y.clamp(0., n as f32 - 1.);
     }
 
+    pub(crate) fn raster(&mut self, model: &Design, r: f32) {
+        let has_tail = model.tail && model.style == Style::Yarn;
+        let width = 2 * ((if has_tail { r * 3.5 } else { r * 1.11 }) + 2.).ceil() as usize;
+        let mid = Vec2::splat(width as f32 / 2.);
+        let key = (r, self.tail_angle);
+        if self.cached != Some(key) {
+            self.pixels.resize(width * width, 0);
+            self.pixels.fill(0);
+            self.side = width;
+            if has_tail {
+                thread(
+                    &mut self.pixels,
+                    width,
+                    mid,
+                    r,
+                    self.tail_angle,
+                    self.phase,
+                    model,
+                );
+            }
+            sphere(
+                &mut self.pixels,
+                width,
+                mid,
+                r,
+                model,
+                &self.map,
+                self.orientation,
+            );
+            crate::desktop::appearance::fade(&mut self.pixels, model.opacity);
+            self.cached = Some(key);
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     pub fn compose(
         &mut self,
         cfg: &Settings,
@@ -473,45 +620,9 @@ impl Pointer {
             .min(n as f32 - center.x)
             .min(n as f32 - center.y)
             >= pad;
-        let width = 2
-            * ((if cfg.yarn_model.tail {
-                r * 3.5
-            } else {
-                r * 1.11
-            }) + 2.)
-                .ceil() as usize;
+        self.raster(&cfg.yarn_model, r);
+        let width = self.side;
         let mid = Vec2::splat(width as f32 / 2.);
-        let side = if center.x > 0.5 * n as f32 { -1. } else { 1. };
-        if self.tail_side == 0. || (center.x - 0.5 * n as f32).abs() > 0.09 * n as f32 {
-            self.tail_side = side;
-        }
-        let key = (r, self.tail_side);
-        if self.cached != Some(key) {
-            self.pixels.resize(width * width, 0);
-            self.pixels.fill(0);
-            self.side = width;
-            if cfg.yarn_model.tail {
-                thread(
-                    &mut self.pixels,
-                    width,
-                    mid,
-                    r,
-                    self.tail_side,
-                    self.phase,
-                    &cfg.yarn_model,
-                );
-            }
-            sphere(
-                &mut self.pixels,
-                width,
-                mid,
-                r,
-                &cfg.yarn_model,
-                &self.map,
-                self.orientation,
-            );
-            self.cached = Some(key);
-        }
         self.extra = !inside && !cfg.attached();
         if self.extra {
             return;
@@ -664,18 +775,41 @@ mod tests {
         let mut runtime = Pointer::default();
         let mut p = pointer(440.);
         runtime.prepare(&cfg, p);
-        let start = runtime.orientation.rotate(Vec3::Z);
+        let start = runtime.orientation.rotate(Vec3::X);
         p.x += 20.;
         runtime.prepare(&cfg, p);
-        assert!((runtime.orientation.rotate(Vec3::Z) - start).length() > 0.7);
+        assert!(runtime.orientation.rotate(Vec3::X).y < -0.7);
         p.x -= 20.;
         runtime.prepare(&cfg, p);
-        assert!((runtime.orientation.rotate(Vec3::Z) - start).length() < 0.0001);
+        assert!((runtime.orientation.rotate(Vec3::X) - start).length() < 0.0001);
         let img = preview(cfg.yarn_model, 0., 0.);
         let bytes = paint::base64_decode(&img).unwrap();
         assert_eq!(bytes.len(), 256 * 256 * 4);
         assert_eq!(bytes[3], 0);
         assert_eq!(bytes[(128 * 256 + 128) * 4 + 3], 255);
+    }
+
+    #[test]
+    fn trailing_end_tracks_all_bearings_and_can_be_disabled() {
+        let cfg = Settings::desktop();
+        let mut directions = vec![];
+        for index in 1..=8 {
+            let heading = crate::settings::direction(index).unwrap();
+            let mut runtime = Pointer::default();
+            runtime.roll(heading * 120., 12.);
+            let end = vec2(runtime.tail_angle.cos(), runtime.tail_angle.sin());
+            assert!(end.dot(-heading) > 0.999);
+            assert!(directions.iter().all(|p: &Vec2| end.dot(*p) < 0.9));
+            directions.push(end);
+        }
+        let mut model = cfg.yarn_model;
+        let mut runtime = Pointer::default();
+        runtime.raster(&model, 12.);
+        let with_thread = runtime.side;
+        model.tail = false;
+        runtime.set_model(&model);
+        runtime.raster(&model, 12.);
+        assert!(runtime.side * 2 < with_thread);
     }
 
     #[test]

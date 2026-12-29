@@ -16,6 +16,16 @@ use std::{
 };
 
 #[repr(C)]
+struct ToyFrame {
+    data: *const u32,
+    x: f32,
+    y: f32,
+    points: f32,
+    pixels: u32,
+    revision: u64,
+}
+
+#[repr(C)]
 #[derive(Default)]
 pub struct Frame {
     data: *const u32,
@@ -34,6 +44,8 @@ pub struct Frame {
     marker_points: f32,
     attached: u8,
     yarn: u8,
+    toys: *const ToyFrame,
+    toy_count: u32,
 }
 
 static PROFILE_DIRTY: AtomicBool = AtomicBool::new(false);
@@ -74,6 +86,7 @@ pub extern "C" fn miaostep_show_updates() {
 struct HostState {
     pet: Pet,
     names: Vec<CString>,
+    toys: Vec<ToyFrame>,
 }
 
 impl HostState {
@@ -84,7 +97,11 @@ impl HostState {
         pet.scene.apply_settings(cfg);
         pet.sync_tracking();
         let names = Self::build_names(&pet);
-        Self { pet, names }
+        Self {
+            pet,
+            names,
+            toys: Vec::new(),
+        }
     }
 
     fn build_names(pet: &Pet) -> Vec<CString> {
@@ -313,6 +330,21 @@ pub extern "C" fn miaostep_frame(mut input: Input, short_edge: f32, keep_arrow: 
             let f = st.pet.sample(input);
             let ball = &st.pet.pointer;
             let side = ball.side as f32 * input.points / f.pixels.max(1) as f32;
+            st.toys.clear();
+            if f.pixels != 0 {
+                let pointer = crate::pose::vec2(input.x, input.y);
+                for toy in &st.pet.toys.balls {
+                    let at = toy.origin(pointer);
+                    st.toys.push(ToyFrame {
+                        data: toy.art.pixels.as_ptr(),
+                        x: at.x,
+                        y: at.y,
+                        points: toy.size,
+                        pixels: toy.art.side as u32,
+                        revision: toy.art.revision,
+                    });
+                }
+            }
             let (entry_data, entry_x, entry_y) = st
                 .pet
                 .portal_layer()
@@ -345,6 +377,8 @@ pub extern "C" fn miaostep_frame(mut input: Input, short_edge: f32, keep_arrow: 
                 marker_points: side,
                 attached: st.pet.scene.motion.settings.attached() as u8,
                 yarn: st.pet.scene.motion.settings.yarn() as u8,
+                toys: st.toys.as_ptr(),
+                toy_count: st.toys.len() as u32,
             }
         })
     }))

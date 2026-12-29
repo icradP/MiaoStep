@@ -3003,7 +3003,8 @@
   function buildPointerPage() {
     const windows = state.platform === 'windows', s=state.settings;
     const yarn=s.cursor==='yarn';
-    const shapes=[['原生鼠标','native'],['毛线球','yarn']];
+    const style={yarn:'毛线球',tennis:'网球',soccer:'足球'}[s.yarn_model.style] || '毛线球';
+    const shapes=[['原生鼠标','native'],[style,'yarn']];
     if (windows) shapes.push(['空心定位环','ring'],['金色点击点','dot']);
     const config=[
       segmentedRow('cursor_mode','显示方式',[['桌宠模式',false],['鼠标模式',true]],
@@ -3016,7 +3017,19 @@
     const note=windows
       ? '鼠标模式将小猫合成到系统光标中，尺寸上限为 256 像素。遇到应用专用指针时会暂时改用透明浮层。'
       : 'macOS 仅在喵步试玩区内使用原生合成光标。在其他应用中保留系统指针，毛线球贴着箭头尖端，鼠标模式使用紧贴指针的小浮层。';
-    return [makeSection('鼠标设置',config,note),buildYarnStudio(yarn)];
+    const toys=[toggleRow('toys_enabled','桌面玩具','球独立于鼠标存在，小猫走近时可以把球碰走。',renderCurrentPage)];
+    if(s.toys_enabled) {
+      toys.push(
+        sliderRow('toy_count','玩具数量',1,24,1,'个',{integer:true}),
+        toggleRow('toy_mixed','混合球款','按毛线球、网球和足球的顺序摆放。关闭后使用当前球款。'),
+        sliderRow('toy_inertia','滚动惯性',0.3,3,0.05,'倍',{hint:'数值越大，松开后滚得越远。'}),
+        toggleRow('toy_autoplay','小猫自己玩','暂停跟随后，小猫会随机选球，走过去推一段再停下观察。'),
+        toggleRow('follow_enabled','跟随鼠标','关掉跟随即可让猫自己玩。恢复跟随后仍保留桌面上的球。',()=>renderCurrentPage())
+      );
+    }
+    const toysBlock=makeSection('桌面玩具',toys,s.toys_enabled?'玩具窗口允许点击穿透。请在桌面空白处操作，避免误点下面的窗口。':'');
+    toysBlock.id='toySettings';
+    return [makeSection('鼠标设置',config,note),buildYarnStudio(yarn),toysBlock];
   }
 
   function buildYarnStudio(active) {
@@ -3215,7 +3228,9 @@
             return {pixels:l.pixels,visible:!!l.visible,opacity:clampVal(l.opacity,0,1)};
           });
           snapshot();
-          Object.assign(model,{base:d.base,thread:d.thread,tail:!!d.tail,size:clampVal(d.size,12,30),turns:clampVal(d.turns,6,16),layers});
+          const style = ['yarn','tennis','soccer'].includes(d.style) ? d.style : 'yarn';
+          const opacity = Number.isFinite(d.opacity) ? Math.round(clampVal(d.opacity,10,100)) : 100;
+          Object.assign(model,{style,opacity,base:d.base,thread:d.thread,tail:!!d.tail,size:clampVal(d.size,12,30),turns:clampVal(d.turns,6,16),layers});
         }else{
           if(!['image/png','image/jpeg','image/webp'].includes(file.type)) throw new Error('请选择 PNG、JPEG、WebP 或毛线球 JSON');
           if(model.layers.length>=4) throw new Error('请先腾出一个图层');
@@ -3239,17 +3254,37 @@
       state.settings.cursor='yarn';redraw();
     },!active);
     apply.disabled=active;
+    const detach=yarnButton('放到桌面',()=>{
+      state.settings.cursor='native';
+      state.settings.toys_enabled=true;
+      redraw();
+      $('toySettings').scrollIntoView({block:'nearest',behavior:'smooth'});
+    });
+    const styles=h('div',{class:'segmented yarn-tools yarn-presets'});
+    for(const [style,label,base,line] of [
+        ['yarn','毛线球','#efbd48','#a76b15'],['tennis','🎾 网球','#c5db39','#fffdeb'],['soccer','⚽ 足球','#f8f8f1','#21242b']
+    ]){
+      styles.append(h('button',{type:'button',class:model.style===style?'active':'',
+        'aria-pressed':String(model.style===style),onClick:()=>{
+          if(model.style===style)return;
+          snapshot();
+          Object.assign(model,{style,base,thread:line});
+          redraw();
+        }},label));
+    }
+    const wool=model.style==='yarn';
     renderLayers();preview();
     return h('section',{class:'section-block yarn-studio'},
-      h('div',{class:'section-title'},h('span',{},'毛线球涂装'),apply),
+      h('div',{class:'section-title'},h('span',{},'球体涂装'),h('div',{class:'yarn-actions'},detach,apply)),
       h('div',{class:'yarn-body'},thumb,
-        h('div',{class:'yarn-properties'},slider('毛线球大小','size',12,30,'%'),slider('绕线密度','turns',6,16,''),
-          h('div',{class:'yarn-pair'},color('base','底色'),color('thread','线色')),
-          row('保留线头',tail),tools,h('div',{class:'yarn-pair'},row('画笔',tint),slider('粗细','radius',3,30,'',t)))),
+        h('div',{class:'yarn-properties'},styles,slider('球体大小','size',12,30,'%'),slider('球体不透明度','opacity',10,100,'%'),
+          wool && slider('绕线密度','turns',6,16,''),
+          h('div',{class:'yarn-pair'},color('base','底色'),color('thread',wool?'线色':'花纹色')),
+          wool && row('保留线头',tail),tools,h('div',{class:'yarn-pair'},row('画笔',tint),slider('粗细','radius',3,30,'',t)))),
       h('div',{class:'yarn-controls'},layers,
         h('div',{class:'yarn-actions'},file,undo,redo,yarnButton('导入贴图或模型',()=>file.click()),yarnButton('导出模型',download),
           yarnButton('恢复原色',()=>{snapshot();Object.assign(model,yarnClone(state.defaults.yarn_model));redraw();}))),
-      h('p',{class:'section-foot'},'直接在球上画。右键拖动或选择“旋转”可查看背面。图片按 2∶1 环绕球面，最多 4 个图层。修改会自动保存，切换猫咪时保留。'));
+      h('p',{class:'section-foot'},'直接在球上画。右键拖动或选择“旋转”可查看背面。图片按 2∶1 环绕球面，最多 4 个图层。点击“放到桌面”可恢复原生鼠标，并把球变成独立玩具。'));
   }
 
   // --- Page Router & Global Shortcuts ---

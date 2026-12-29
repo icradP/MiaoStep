@@ -19,6 +19,7 @@ struct Target {
 #[derive(Default)]
 pub(crate) struct Gaze {
     pending: Option<Target>,
+    pub(crate) pivot: f32,
     settling: bool,
     turn: f32,
     pitch: f32,
@@ -110,7 +111,11 @@ impl Gaze {
             && ((turn * active - self.turn).abs() > 0.035
                 || (pitch * active - self.pitch).abs() > 0.035);
         let open = 1. - smooth(tuck * 2.);
-        let turn = self.turn * open;
+        // As the torso passes across the old support, aim the face
+        // at the actual cursor independently of the chest rotation.
+        let target = dx.atan2(12. + 0.20 * dy.abs()).clamp(-1.31, 1.31);
+        let correction = crate::motion::wrap(target - heading - self.turn);
+        let turn = (self.turn + correction * self.pivot * active) * open;
         let pitch = self.pitch * open;
         let up = self.lift * open;
         // Pitch around the horizontal axis across the cheeks, not around
@@ -119,8 +124,20 @@ impl Gaze {
         let (s, c) = (-pitch).sin_cos();
         // Keep Columbia's head nestled into the shoulders when she looks up.
         let height = if columbia { -0.8 } else { 4.8 };
+        // During a wide neck turn, rotate about the projected vertical
+        // rather than rolling the head with the camera.
+        let tilt = crate::motion::GROUND_Y * self.pivot;
+        let vertical = v(0., (1. - tilt * tilt).sqrt(), tilt);
+        let (sn, cs) = turn.sin_cos();
         let aimed = Frame::new(head.o + V::Y * (height * up), |q| {
-            let d = ry(head.dir(q), turn);
+            let local = head.dir(q);
+            let d = if tilt > 0. {
+                local * cs
+                    + vertical.cross(local) * sn
+                    + vertical * (vertical.dot(local) * (1. - cs))
+            } else {
+                ry(local, turn)
+            };
             d * c + axis.cross(d) * s + axis * (axis.dot(d) * (1. - c))
         });
         // Track each iris independently. The head is curved, so a local

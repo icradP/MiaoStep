@@ -23,7 +23,7 @@ impl Pet {
 
 // Scale alpha and colour together on the final premultiplied bitmap.
 // Each pair of byte lanes has enough space for the multiply and rounding.
-pub(super) fn fade(pixels: &mut [u32], percent: u8) {
+pub(crate) fn fade(pixels: &mut [u32], percent: u8) {
     if percent >= 100 {
         return;
     }
