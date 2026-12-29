@@ -729,7 +729,10 @@ impl Pet {
             self.render_sample(input, None)
         };
         if frame.pixels != 0 {
-            if self.toys.moving() || self.scene.render.sleep_flick.is_some() {
+            if self.toys.moving()
+                || self.scene.render.sleep_flick.is_some()
+                || self.scene.render.tail.settling()
+            {
                 frame.fps = frame.fps.max(self.scene.motion.settings.fps.min(60));
             }
             self.last_ground = Some(pointer + vec2(frame.x, frame.y) + foot);
@@ -1274,6 +1277,18 @@ impl Pet {
             scene.render.gaze = Default::default();
         }
         self.toys.animate(scene, &mut state.0);
+        if let Some(last) = self.last_ground {
+            let ground = if parked_gaze.is_some() {
+                point
+            } else {
+                point + predicted + foot
+            };
+            let delta = ground - last;
+            // Ignore discontinuities when switching portal surfaces or displays.
+            if !tunneling && self.toys.portal.is_none() && delta.length() < input.points * 1.2 {
+                scene.render.tail.movement(delta, input.points);
+            }
+        }
         if let Some(portal) = self.portal.as_mut().or(self.toys.portal.as_mut()) {
             portal.prepare(
                 scene,

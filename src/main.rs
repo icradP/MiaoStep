@@ -243,12 +243,19 @@ impl Scene {
                 .flow
                 .advance(&p, yaw, self.motion.travel_speed(), dt);
         }
-        if cfg.idle_tail && cfg.idle_fx {
-            self.render
-                .tail
-                .advance(dt, self.motion.travel_velocity(), cfg.tail_sway);
-        } else {
+        let sway = cfg.idle_tail && cfg.idle_fx;
+        if !sway {
             p.tail_wave = 0.;
+        }
+        // A pat during sleep is its own action even when idle wagging
+        // is disabled. Let its tip settle before freezing the curve.
+        if sway || self.render.sleep_flick.is_some() || self.render.tail.settling() {
+            self.render.tail.advance(
+                dt,
+                self.motion.travel_velocity(),
+                if sway { cfg.tail_sway } else { 0. },
+            );
+        } else {
             self.render.tail = Default::default();
         }
         self.render.ball = self.motion.ball_rotation();

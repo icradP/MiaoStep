@@ -1212,10 +1212,9 @@ impl Renderer {
             start = next;
         }
         let rest = resting.max(shape.loaf).max(smooth((20. - hip.y) / 7.));
-        self.tail.follow(&mut curve, yaw, tuck, rest, [root, tip]);
         if let Some((offset, phase)) = self.sleep_flick {
+            self.tail.swishing();
             // Rotate the screen-space pat back into the actual hip frame.
-            // The lifted tip passes over the flank facing the viewer.
             let delta = v(
                 offset.x / zoom,
                 -offset.y / zoom + 6.,
@@ -1226,8 +1225,11 @@ impl Renderer {
                 delta,
                 phase,
                 [rotation(V::X), rotation(V::Y), rotation(V::Z)],
+                columbia,
             );
         }
+        self.tail
+            .follow(&mut curve, yaw, tuck, rest, [root, tip], self.lift);
         if let Some(pass) = passage
             && pass.thread > 0.
         {

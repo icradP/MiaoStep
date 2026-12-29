@@ -98,10 +98,11 @@ impl Pet {
         } else if s.parked_tail_reply {
             if let Some(target) = tap {
                 nap.flick = Some((target, 0.));
+            } else {
+                nap.flick = nap
+                    .flick
+                    .and_then(|(at, t)| (t + dt < 0.84).then_some((at, t + dt)));
             }
-            nap.flick = nap
-                .flick
-                .and_then(|(at, t)| (t + dt < 0.84).then_some((at, t + dt)));
         } else {
             nap.flick = None;
         }
