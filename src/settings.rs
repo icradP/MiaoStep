@@ -74,6 +74,7 @@ pub struct Settings {
     #[serde(deserialize_with = "whole_number")]
     pub toy_count: u8,
     pub toy_autoplay: bool,
+    pub toy_fetch: bool,
     pub toy_mixed: bool,
     pub toy_inertia: f32,
     #[serde(deserialize_with = "whole_number")]
@@ -295,6 +296,7 @@ impl Default for Settings {
             toys_enabled: false,
             toy_count: 3,
             toy_autoplay: true,
+            toy_fetch: true,
             toy_mixed: false,
             toy_inertia: 1.,
             fps: 120,

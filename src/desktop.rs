@@ -574,6 +574,7 @@ impl Pet {
             input.dt,
             scene.cats[scene.index].cursor_scale,
             0.,
+            0.,
         );
         let surface = self.displays.body(input, origin, &self.placement);
         let at = if self.attached {
@@ -632,7 +633,35 @@ impl Pet {
             self.scene.motion.heading(),
         );
         let play = self.toys.action;
-        let mut frame = if pinned {
+        if input.paint != 0 && self.scene.motion.settings.yarn() {
+            let cfg = &self.scene.motion.settings;
+            let mut obstacles = [(Vec2::ZERO, 0.); 25];
+            let mut count = 0;
+            if let Some(ground) = self.last_ground {
+                obstacles[0] = (ground - vec2(0., input.points * 0.07), input.points * 0.115);
+                count = 1;
+            }
+            for b in &self.toys.balls {
+                obstacles[count] = (b.pos, b.radius);
+                count += 1;
+            }
+            self.pointer.simulate_thread(
+                &cfg.yarn_model,
+                input.dt,
+                pointer + self.pointer.center,
+                cfg.radius(input.points).max(1.),
+                0.,
+                pointer - vec2(input.left, input.top),
+                pointer + vec2(input.right, input.bottom),
+                &obstacles[..count],
+            );
+        }
+        let held = self.toys.held().filter(|_| !pinned);
+        self.pointer.held = held.map(|(_, r)| r);
+        if let Some((target, _)) = held {
+            self.pointer.center = target - pointer;
+        }
+        let mut frame = if pinned || play.is_some() {
             // Run the idle timeline at a stationary virtual cursor. Real
             // pointer travel, wheel and button history stay outside it.
             if input.paint == 0 {
@@ -646,7 +675,12 @@ impl Pet {
                 .unwrap_or(pointer)
                 - pointer
                 - foot;
-            let stable = Placement::default();
+            let mut stable = Placement::default();
+            if let Some(action) = play {
+                let (start, end) = stable.reserve();
+                let room = action.clearance();
+                stable.margins = Some((start + room, end + vec2(room.x, 0.)));
+            }
             let area = self.displays.body(input, at, &stable);
             let pos = stable.predict(area, at);
             let delta = pos + foot;
@@ -841,6 +875,8 @@ impl Pet {
         let scene = &mut self.scene;
         let motion = &mut scene.motion;
         let interrupted = self.attached
+            || self.toys.action.is_some()
+            || self.pointer.held.is_some()
             || holding_fall
             || (moving_press && down)
             || motion.is_dragging()
@@ -1039,6 +1075,7 @@ impl Pet {
                 dt,
                 scene.cats[scene.index].cursor_scale,
                 support,
+                scene.render.drag_view,
             )
         };
         let pitch = scene.render.drag_view.max(GROUND_Y);
@@ -1145,7 +1182,7 @@ impl Pet {
                     .track(aim * density, edge.max(0.) * density, dt, weight, true);
             } else {
                 scene.render.gaze.track(
-                    cursor + focus * density,
+                    cursor + (focus + self.pointer.center) * density,
                     top * density,
                     dt,
                     attention,

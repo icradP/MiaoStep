@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! A rolling sphere with wrapped yarn and a small editable longitude/latitude
 //! texture. The same surface sampler drives the editor and both desktop hosts.
+mod strand;
 use crate::{
     cat::Ink,
     fx,
@@ -237,8 +238,8 @@ fn surface(model: &Design, map: &[u32], rot: Rotation, normal: Vec3, r: f32) -> 
     } else {
         (b, (a.abs() - 0.39).min(0.56 - c))
     };
-    let turns = model.turns.min((r * 0.96).max(5.));
-    let wave = (axis * turns * PI + 0.5 * q.z).cos();
+    let turns = model.turns;
+    let wave = (axis.clamp(-0.995, 0.995).asin() * turns * PI + 0.34 * q.z).cos();
     let line = smooth((wave - 0.18) * 1.6).max(smooth(1. - border * r / 1.25));
     let light = 0.76 * normal.z - 0.40 * normal.y - 0.21 * normal.x;
     let dyed = texture_at(map, q, model.base.0);
@@ -247,7 +248,11 @@ fn surface(model: &Design, map: &[u32], rot: Rotation, normal: Vec3, r: f32) -> 
         0xffffff,
         (0.09 * light + 0.09 * (-wave).max(0.)).max(0.),
     );
-    let yarn = mix(warm, model.thread.0, 0.72 * line);
+    let yarn = mix(
+        warm,
+        model.thread.0,
+        0.72 * line * (r / turns).clamp(0.45, 1.),
+    );
     mix(yarn, 0x241405, ((0.35 - light) * 0.24).clamp(0., 0.25))
 }
 
@@ -309,32 +314,6 @@ pub(crate) fn preview(mut model: Design, yaw: f32, pitch: f32) -> String {
     paint::base64_encode(&bytes)
 }
 
-fn thread(buf: &mut [u32], n: usize, center: Vec2, r: f32, angle: f32, phase: f32, model: &Design) {
-    let radius = (r * 0.072).max(0.75);
-    let (s, c) = angle.sin_cos();
-    let axis = vec2(c, s);
-    let across = vec2(-s, c);
-    let steps = (r * 7.).ceil() as usize;
-    for j in 0..=steps {
-        let t = j as f32 / steps as f32;
-        let p = center
-            + (axis * (0.15 + 3.06 * t)
-                + across * (0.83 + 0.25 * t + 0.12 * (t * 7.2 + phase).sin()))
-                * r;
-        let edge = radius + 1.;
-        for y in (p.y - edge).max(0.) as usize..((p.y + edge).ceil() as usize).min(n) {
-            for x in (p.x - edge).max(0.) as usize..((p.x + edge).ceil() as usize).min(n) {
-                let d = (vec2(x as f32 + 0.5, y as f32 + 0.5) - p).length();
-                fx::over(
-                    &mut buf[y * n + x],
-                    mix(model.base.0, model.thread.0, 0.37),
-                    (radius + 0.2 - d).clamp(0., 1.),
-                );
-            }
-        }
-    }
-}
-
 // Blend two premultiplied BGRA texels without converting through straight alpha.
 pub(crate) fn over(top: u32, bottom: u32) -> u32 {
     let inv = 255 - (top >> 24);
@@ -354,11 +333,14 @@ pub(crate) struct Pointer {
     map: Vec<u32>,
     orientation: Rotation,
     previous: Option<Vec2>,
-    phase: f32,
+    strand: strand::Strand,
+    move_by: Vec2,
+    lift: f32,
     tail_angle: f32,
     cached: Option<(f32, f32)>,
     push: Vec2,
     pub keep_arrow: bool,
+    pub held: Option<f32>,
     pub center: Vec2,
     pub extra: bool,
     pub side: usize,
@@ -371,11 +353,14 @@ impl Default for Pointer {
             map: vec![],
             orientation: Rotation::IDENTITY,
             previous: None,
-            phase: 0.,
+            strand: Default::default(),
+            move_by: Vec2::ZERO,
+            lift: 0.,
             tail_angle: 0.,
             cached: None,
             push: Vec2::ZERO,
             keep_arrow: false,
+            held: None,
             center: Vec2::ZERO,
             extra: false,
             side: 0,
@@ -385,7 +370,35 @@ impl Default for Pointer {
     }
 }
 
+// Keep the ball beyond the muzzle when seen from behind. The far
+// hemisphere is visible in that view, so the pads meet its lower edge.
+pub(crate) fn stance(yaw: f32, r: f32, size: f32, back: f32) -> Vec2 {
+    let (sn, cs) = yaw.sin_cos();
+    vec2(-sn, -cs * crate::motion::GROUND_Y) * (0.85 * r + 0.119 * size)
+        + vec2(0., r * 0.64 + back * (size * 0.116 + r * 0.42))
+}
+
+pub(crate) fn pads(body: Vec2, size: f32, r: f32, separation: f32, back: f32) -> (Vec2, Vec2) {
+    let side = (body.x / (0.22 * size)).clamp(-1., 1.);
+    let start = (side * 0.78).atan();
+    let angle = start + (side.signum() * PI - 2. * start) * back;
+    let normal = vec2(angle.sin(), -angle.cos());
+    let across = vec2(-normal.y, normal.x);
+    let span = 0.30 * r * separation;
+    (
+        normal * (r * r - span * span).max(0.).sqrt() * 0.94,
+        across * span,
+    )
+}
+
 impl Pointer {
+    fn rear_view(&self, cfg: &Settings, pitch: f32) -> f32 {
+        if self.held.is_none() && !cfg.yarn() {
+            return 0.;
+        }
+        smooth((pitch - crate::motion::GROUND_Y - 0.10) / 0.47)
+    }
+
     pub fn sync(&mut self, cfg: &Settings) {
         self.set_model(&cfg.yarn_model);
     }
@@ -394,6 +407,9 @@ impl Pointer {
         self.reset();
     }
     pub fn reset(&mut self) {
+        self.held = None;
+        self.move_by = Vec2::ZERO;
+        self.strand = Default::default();
         self.cached = None;
         self.previous = None;
         self.extra = false;
@@ -437,6 +453,7 @@ impl Pointer {
                 self.center.y = input.bottom - pad;
             }
         }
+        let point = point + self.center;
         if let Some(old) = self.previous.replace(point)
             && point != old
         {
@@ -461,7 +478,58 @@ impl Pointer {
         let along_screen = (1. - pitch * pitch).sqrt();
         let spin = Rotation::from_vector(vec3(d.y, -d.x * pitch, -d.x * along_screen) / radius);
         self.orientation = spin.then(self.orientation);
-        self.phase = (self.phase + d.length() / radius * 0.25).rem_euclid(TAU);
+        self.move_by += d / radius;
+    }
+
+    // Each obstacle is a physical centre and radius in logical desktop
+    // points. Normalizing here keeps the solver independent of display DPI.
+    pub(crate) fn simulate_thread(
+        &mut self,
+        model: &Design,
+        dt: f32,
+        at: Vec2,
+        r: f32,
+        lift: f32,
+        min: Vec2,
+        max: Vec2,
+        obstacles: &[(Vec2, f32)],
+    ) -> bool {
+        let movement = std::mem::replace(&mut self.move_by, Vec2::ZERO);
+        let height = lift / r;
+        if self.lift != height {
+            self.lift = height;
+            self.cached = None;
+        }
+        if !model.tail || model.style != Style::Yarn {
+            return false;
+        }
+        let lo = (min - at) / r;
+        let hi = (max - at) / r;
+        let mut local = [(Vec2::ZERO, 0.); 26];
+        let mut count = 0;
+        for &(p, rad) in obstacles {
+            if (at - p).length() < r * 3.7 + rad && count < local.len() {
+                local[count] = ((p - at + vec2(0., lift)) / r, rad / r);
+                count += 1;
+            }
+        }
+        let changed = self.strand.settle(
+            movement,
+            self.tail_angle,
+            height,
+            dt,
+            [
+                lo.x + 0.075,
+                lo.y + 0.075,
+                (hi.x - 0.075).max(lo.x + 0.075),
+                (hi.y - 0.075).max(lo.y + 0.075),
+            ],
+            &local[..count],
+        );
+        if changed {
+            self.cached = None;
+        }
+        changed
     }
 
     // Keep a clearance circle around the target. The torso projects much
@@ -477,11 +545,17 @@ impl Pointer {
         dt: f32,
         zoom: f32,
         support: f32,
+        pitch: f32,
     ) -> Vec2 {
-        let r = cfg.collision(size);
+        let r = self.held.unwrap_or_else(|| cfg.collision(size));
         if r <= 0. {
-            self.push = Vec2::ZERO;
-            return origin;
+            // Release an independent toy without dropping the last
+            // shoulder offset in one frame on a plain system cursor.
+            self.push *= (-24. * dt).exp();
+            if self.push.length_squared() < 0.0001 {
+                self.push = Vec2::ZERO;
+            }
+            return origin + self.push;
         }
         let away = origin + foot - self.center;
         let d = away.length();
@@ -494,10 +568,12 @@ impl Pointer {
         let mut goal = dir * (reach + r - d).max(0.);
         // Seen from the side, the ball sits on the same floor as the
         // hind feet. The mouse marks the sphere, not its point of support.
-        if support > 0. && d < 0.53 * size {
-            let side = smooth((dir.x.abs() - 0.45) / 0.5);
-            let stance = vec2(dir.x.signum() * (r + 0.157 * size * zoom), r * 0.86);
-            goal = goal.lerp(stance - away, side * support);
+        if support > 0. && d < 0.60 * size {
+            // Keep the shoulders close enough that the forearms can
+            // bend. Project depth onto the desk rather than stretching
+            // both arms to span a fixed screen-space distance.
+            let at = stance(heading, r, size * zoom, self.rear_view(cfg, pitch));
+            goal = goal.lerp(at - away, support);
         }
         let amount = if cfg.attached() {
             1.
@@ -519,7 +595,10 @@ impl Pointer {
         n: usize,
     ) {
         let density = n as f32 / input.points;
-        let r = scene.motion.settings.collision(input.points) * density;
+        let r = self
+            .held
+            .unwrap_or_else(|| scene.motion.settings.collision(input.points))
+            * density;
         if r < 0.5 {
             return;
         }
@@ -538,23 +617,24 @@ impl Pointer {
         let moving = scene.motion.push_grip().map_or(0., |(_, amount)| amount);
         let k = scene.motion.press_extension().max(moving).min(hit.reach);
         let height = (r * 190. / n as f32).min(26.);
+        let back = self.rear_view(&scene.motion.settings, scene.render.drag_view);
         scene.render.paw_support = k;
-        pose.chest = pose.chest.lerp(vec3(0., 27. + 0.46 * height, 10.), k);
-        pose.head = pose.head.lerp(vec3(0., 51. + 0.62 * height, 11.), k);
+        pose.chest = pose.chest.lerp(vec3(0., 17. + 0.68 * height, 12.), k);
+        pose.head = pose
+            .head
+            .lerp(vec3(0., 46. + 0.57 * height, 13. - 12. * back), k);
         pose.pelvis.y += k * (1. - moving) * (25. - pose.pelvis.y);
         pose.head_pitch += k * (0.13 - pose.head_pitch);
         pose.root_pitch *= 1. - k;
         pose.squash += k * (1. - pose.squash);
-        let side = (0.5 * n as f32 - center.x) / (0.22 * n as f32);
-        let normal = vec2(side.clamp(-1., 1.) * 0.48, -1.).normalize_or_zero();
-        let across = vec2(-normal.y, normal.x);
         let spread = if hit.mask == 3 { 1. } else { hit.partner };
         // Project the separation continuously as the cat turns through
         // profile. Flipping a sign here would exchange the wrists in a frame.
         let facing = (hit.pad_offset.normalize_or_zero().x * 5.).clamp(-1., 1.);
-        let span = 0.36 * r * spread * facing;
-        hit.target = center + normal * (r * r - span * span).max(0.).sqrt() * 0.94;
-        hit.pad_offset = across * span;
+        let body = vec2(95., 126.) * (n as f32 / 190.) - center;
+        let (mid, offset) = pads(body, n as f32, r, spread * facing, back);
+        hit.target = center + mid;
+        hit.pad_offset = offset;
         hit.up = 0.14;
         // The hand must emerge from behind the ball and settle on top,
         // never through it. Preserve the high-edge reach when out of range.
@@ -564,23 +644,16 @@ impl Pointer {
 
     pub(crate) fn raster(&mut self, model: &Design, r: f32) {
         let has_tail = model.tail && model.style == Style::Yarn;
-        let width = 2 * ((if has_tail { r * 3.5 } else { r * 1.11 }) + 2.).ceil() as usize;
+        let width = 2 * ((if has_tail { r * 3.65 } else { r * 1.58 }) + 2.).ceil() as usize;
         let mid = Vec2::splat(width as f32 / 2.);
         let key = (r, self.tail_angle);
         if self.cached != Some(key) {
             self.pixels.resize(width * width, 0);
             self.pixels.fill(0);
             self.side = width;
+            strand::shadow(&mut self.pixels, width, mid, r, self.lift);
             if has_tail {
-                thread(
-                    &mut self.pixels,
-                    width,
-                    mid,
-                    r,
-                    self.tail_angle,
-                    self.phase,
-                    model,
-                );
+                self.strand.paint(&mut self.pixels, width, mid, r, model);
             }
             sphere(
                 &mut self.pixels,
@@ -605,7 +678,7 @@ impl Pointer {
         cat: &mut [u32],
         grasp: bool,
     ) {
-        if !cfg.yarn() || frame.pixels == 0 {
+        if !cfg.yarn() || frame.pixels == 0 || self.held.is_some() && !cfg.attached() {
             self.extra = false;
             return;
         }
@@ -710,7 +783,10 @@ mod tests {
                             "{style} {skin} {mode} {keep_arrow} pad {pad:?} r{r}"
                         );
                     }
-                    assert!((pads[1] - pads[0]).length() > 0.55 * r);
+                    assert!(
+                        (pads[1] - pads[0]).length() > 0.55 * r,
+                        "{style} {skin} {mode} {keep_arrow} pads {pads:?} r{r}"
+                    );
                     assert!(pet.scene.render.paw_support > 0.95);
                 }
                 for _ in 0..36 {

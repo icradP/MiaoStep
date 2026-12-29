@@ -23,6 +23,7 @@
   "toys_enabled": false,
   "toy_count": 3,
   "toy_autoplay": true,
+  "toy_fetch": true,
   "toy_mixed": false,
   "toy_inertia": 1,
   "fps": 120,

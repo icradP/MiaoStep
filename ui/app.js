@@ -3017,13 +3017,14 @@
     const note=windows
       ? '鼠标模式将小猫合成到系统光标中，尺寸上限为 256 像素。遇到应用专用指针时会暂时改用透明浮层。'
       : 'macOS 仅在喵步试玩区内使用原生合成光标。在其他应用中保留系统指针，毛线球贴着箭头尖端，鼠标模式使用紧贴指针的小浮层。';
-    const toys=[toggleRow('toys_enabled','桌面玩具','球独立于鼠标存在，小猫走近时可以把球碰走。',renderCurrentPage)];
+    const toys=[toggleRow('toys_enabled','桌面玩具','按住球可以连续推行。停稳后松开放下，快速甩动再松开抛球。',renderCurrentPage)];
     if(s.toys_enabled) {
       toys.push(
         sliderRow('toy_count','玩具数量',1,24,1,'个',{integer:true}),
         toggleRow('toy_mixed','混合球款','按毛线球、网球和足球的顺序摆放。关闭后使用当前球款。'),
         sliderRow('toy_inertia','滚动惯性',0.3,3,0.05,'倍',{hint:'数值越大，松开后滚得越远。'}),
-        toggleRow('toy_autoplay','小猫自己玩','暂停跟随后，小猫会随机选球，走过去推一段再停下观察。'),
+        toggleRow('toy_fetch','抛球巡回','桌宠模式下，猫会把甩出去的球推回鼠标旁，等你再抛。'),
+        toggleRow('toy_autoplay','小猫自己玩','暂停跟随后，小猫会主动挑球。开着巡回时送到鼠标旁，关掉时朝随机方向推。'),
         toggleRow('follow_enabled','跟随鼠标','关掉跟随即可让猫自己玩。恢复跟随后仍保留桌面上的球。',()=>renderCurrentPage())
       );
     }

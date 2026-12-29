@@ -882,6 +882,18 @@ impl Renderer {
                         (root.z + 9.).max(head.o.z + cat.head[2] + 5.) * hit.up
                             + (root.z + 9.) * (1. - hit.up),
                     );
+                    // Ball contact cannot lengthen an arm. For a remote
+                    // target leave the remaining gap for the next step.
+                    if self.paw_support > 0. && hit.raised.is_none() {
+                        let delta = goal - root;
+                        let span = delta.x.hypot(delta.y);
+                        let reach = 26. * long + 4. * cat.paw;
+                        if span > reach {
+                            let amount = 1. - self.paw_support * (1. - reach / span);
+                            goal.x = root.x + delta.x * amount;
+                            goal.y = root.y + delta.y * amount;
+                        }
+                    }
                     if self.drag_view > 0. && hit.raised.is_none() && self.paw_support == 0. {
                         // Rest each pad on the same desk plane as its shadow.
                         let depth = (4.8 * cat.paw - (goal.y - shift.y) * pitch_c) / pitch_s;

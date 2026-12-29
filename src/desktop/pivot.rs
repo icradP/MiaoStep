@@ -173,13 +173,17 @@ impl Step {
         smooth(self.t / 0.19) * smooth((1. - self.t) / 0.27)
     }
 
-    // A planted foot stays put in desktop space until the forepaws
-    // establish the new stance. If the user outruns the cat, take up only
-    // the excess reach instead of stretching the legs indefinitely.
+    // Retreat a fraction of a paw length along the incoming line before
+    // crossing the shoulders. The second rear foot takes over the load.
+    fn retreat(self) -> Vec2 {
+        let t = smooth((self.t - 0.05) / 0.38);
+        self.turn.axis * (5.6 * self.scale * t)
+    }
+
     pub fn place(self, goal: Vec2, tip: Vec2, foot: Vec2, pitch: f32, held: bool) -> Vec2 {
         let pivot = self.turn.plant;
         let heel = projected(self.yaw, pivot.toe, self.scale, pitch);
-        let origin = pivot.point - tip - heel - foot;
+        let origin = pivot.point + self.retreat() - tip - heel - foot;
         let correction = origin - goal;
         // During a grip the regular contact solution changes sides at
         // mid-turn. Let the heel own that interval in full. Bound the
@@ -201,9 +205,12 @@ impl Step {
         let sign = self.turn.arc.signum();
         let plant = self.turn.plant;
         let transfer = smooth((1. - self.t) / 0.42);
-        p.paws[plant.index] = p.paws[plant.index].lerp(plant.toe, transfer);
+        let lift = (((self.t - 0.05) / 0.38).clamp(0., 1.) * PI).sin().max(0.);
+        let toe = plant.toe + Vec3::Y * (2.8 * lift);
+        p.paws[plant.index] = p.paws[plant.index].lerp(toe, transfer);
         let other = 5 - plant.index;
-        p.paws[other] = p.paws[other].lerp(vec3(-plant.toe.x, 6. * (self.t * PI).sin(), -16.), w);
+        let set_down = (((self.t - 0.43) / 0.42).clamp(0., 1.) * PI).sin().max(0.);
+        p.paws[other] = p.paws[other].lerp(vec3(-plant.toe.x, 4.2 * set_down, -16.), w);
         p.root_yaw *= 1. - w;
         p.pelvis.x -= sign * w * 3.;
         p.chest.x += sign * w * 5.6;
@@ -272,7 +279,17 @@ mod tests {
                 let support =
                     org + projected(step.yaw, p.paws[step.turn.plant.index], 1., GROUND_Y);
                 if step.t < 0.5 {
-                    assert!((support - anchor).length() < 0.01);
+                    let floor = support
+                        + vec2(
+                            0.,
+                            p.paws[step.turn.plant.index].y * (1. - GROUND_Y * GROUND_Y).sqrt(),
+                        );
+                    let delta = floor - anchor;
+                    assert!((delta - step.retreat()).length() < 0.02);
+                    assert!(delta.length() < 5.61);
+                    if step.t > 0.4 {
+                        assert!(delta.dot(axis) < -4.8);
+                    }
                 }
                 for k in 0..2 {
                     swings[k] = swings[k].max(p.paws[k].y);
