@@ -68,6 +68,7 @@ const CMD: u32 = WM_APP + 17;
 const CURSOR_REFRESH: u32 = WM_APP + 18;
 const RECORD_SHORTCUT: u32 = WM_APP + 19;
 const SHORTCUT_FAILURE: u32 = WM_APP + 20;
+const TOY_ROUND: u32 = WM_APP + 21;
 const CAT: usize = 100;
 const CLASS: *const u16 = w!("MiaoStep_NativeCursor_2");
 const PET_CLASS: *const u16 = w!("MiaoStep_TransparentPet");
@@ -311,6 +312,23 @@ pub(crate) fn tray_recording(active: bool) {
             PostMessageW(h, RECORD_SHORTCUT, usize::from(active), 0);
         }
     }
+}
+
+// The separately launched settings window forwards a single game choice
+// to the running desktop. No command is persisted in the settings file.
+pub(crate) fn request_tray_game(request: crate::panel::ToyRequest) -> Result<(), String> {
+    use crate::panel::ToyRequest;
+    let game = match request {
+        ToyRequest::Hunt => 1,
+        ToyRequest::Tidy => 2,
+    };
+    unsafe {
+        let h = FindWindowW(CLASS, null());
+        if h.is_null() || PostMessageW(h, TOY_ROUND, game, 0) == 0 {
+            return Err("请先启动喵步桌宠。".into());
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn tray_key_failures() -> Vec<u32> {
@@ -2136,6 +2154,15 @@ pub fn run(smoke: bool) -> Result<(), String> {
                     match msg.message {
                         WM_QUIT => break 'frames,
                         WM_HOTKEY if msg.wParam == 1 => break 'frames,
+                        TOY_ROUND => {
+                            let game = match msg.wParam {
+                                1 => crate::panel::ToyRequest::Hunt,
+                                2 => crate::panel::ToyRequest::Tidy,
+                                _ => continue,
+                            };
+                            PANEL_DIRTY.store(true, std::sync::atomic::Ordering::Release);
+                            engine.toys.request(game);
+                        }
                         RECORD_SHORTCUT => {
                             crate::panel::set_recording(msg.wParam != 0);
                             shortcuts.refresh(&engine.scene);

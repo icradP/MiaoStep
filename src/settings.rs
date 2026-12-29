@@ -91,6 +91,18 @@ pub struct Settings {
     #[serde(deserialize_with = "whole_number")]
     pub toy_tries: u8,
     pub toy_fallback: bool,
+    pub toy_push: bool,
+    pub toy_push_weight: f32,
+    pub toy_bat: bool,
+    pub toy_bat_weight: f32,
+    pub toy_hunt: bool,
+    pub toy_hunt_weight: f32,
+    #[serde(deserialize_with = "whole_number")]
+    pub toy_hunt_rounds: u8,
+    pub toy_tidy: bool,
+    pub toy_tidy_weight: f32,
+    #[serde(deserialize_with = "whole_number")]
+    pub toy_corner: u8,
     pub toy_walk_weight: f32,
     pub toy_run_weight: f32,
     pub toy_dash_weight: f32,
@@ -326,10 +338,20 @@ impl Default for Settings {
             toy_invite: true,
             toy_meow: true,
             toy_bubble: true,
-            toy_message: "喵，再丢一次".into(),
+            toy_message: "mewo".into(),
             toy_wait_s: 4.5,
             toy_tries: 2,
             toy_fallback: true,
+            toy_push: true,
+            toy_push_weight: 22.,
+            toy_bat: true,
+            toy_bat_weight: 30.,
+            toy_hunt: true,
+            toy_hunt_weight: 36.,
+            toy_hunt_rounds: 3,
+            toy_tidy: true,
+            toy_tidy_weight: 12.,
+            toy_corner: 0,
             toy_walk_weight: 44.,
             toy_run_weight: 35.,
             toy_dash_weight: 16.,
@@ -732,6 +754,12 @@ impl Settings {
         self.toy_idle_s = self.toy_idle_s.clamp(1., 90.);
         self.toy_interest = self.toy_interest.clamp(0., 100.);
         self.toy_delivery = self.toy_delivery.clamp(0., 100.);
+        self.toy_push_weight = self.toy_push_weight.clamp(0., 100.);
+        self.toy_bat_weight = self.toy_bat_weight.clamp(0., 100.);
+        self.toy_hunt_weight = self.toy_hunt_weight.clamp(0., 100.);
+        self.toy_hunt_rounds = self.toy_hunt_rounds.clamp(1, 6);
+        self.toy_tidy_weight = self.toy_tidy_weight.clamp(0., 100.);
+        self.toy_corner = self.toy_corner.clamp(0, 4);
         self.toy_wait_s = self.toy_wait_s.clamp(1., 30.);
         self.toy_tries = self.toy_tries.clamp(1, 5);
         self.toy_walk_weight = self.toy_walk_weight.clamp(0., 100.);
@@ -855,14 +883,24 @@ impl Settings {
             }
         }
     }
+    fn from_profile(text: &str) -> Option<Self> {
+        let text = text.trim_start_matches('\u{feff}');
+        let mut cfg = serde_json::from_str::<Self>(text).ok()?;
+        // Older panels wrote all defaults to disk. Migrate just the legacy
+        // default, keeping custom labels and explicit edits in newer files.
+        if cfg.toy_message == "喵，再丢一次" && !text.contains("\"toy_hunt_rounds\"") {
+            cfg.toy_message = Self::default().toy_message;
+        }
+        Some(cfg.validated())
+    }
     pub fn load_or_desktop() -> Self {
         let path = profile_path();
         let mut profile = fs::metadata(&path)
             .ok()
             .filter(|m| m.len() <= PROFILE_LIMIT)
             .and_then(|_| fs::read_to_string(&path).ok())
-            .and_then(|text| serde_json::from_str::<Self>(text.trim_start_matches('\u{feff}')).ok())
-            .map_or_else(Self::desktop, Self::validated);
+            .and_then(|text| Self::from_profile(&text))
+            .unwrap_or_else(Self::desktop);
         // Present a numeric slider value even for pre-slider profiles.
         profile.size_points = profile.base_points();
         profile
@@ -931,10 +969,10 @@ impl Watch {
         if self.snapshot == text && self.modified == modified {
             return None;
         }
-        let value = serde_json::from_str::<Settings>(text.trim_start_matches('\u{feff}')).ok()?;
+        let value = Settings::from_profile(&text)?;
         self.snapshot = text;
         self.modified = modified;
-        Some(value.validated())
+        Some(value)
     }
 }
 #[cfg(test)]
@@ -1163,6 +1201,38 @@ mod tests {
             assert_eq!(profile.validated().reverse_px, expected);
         }
     }
+    #[test]
+    fn only_legacy_default_invites_change_and_solo_controls_round_trip() {
+        for (json, expected) in [
+            (r#"{}"#, "mewo"),
+            (r#"{"toy_message":"喵，再丢一次"}"#, "mewo"),
+            (r#"{"toy_message":"我来接！"}"#, "我来接！"),
+            (
+                r#"{"toy_message":"喵，再丢一次","toy_hunt_rounds":3}"#,
+                "喵，再丢一次",
+            ),
+        ] {
+            assert_eq!(Settings::from_profile(json).unwrap().toy_message, expected);
+        }
+        let cfg = Settings::from_profile(
+            r#"{"toy_tidy_weight":106,"toy_corner":9,"toy_hunt_rounds":0,"toy_bat":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                cfg.toy_corner,
+                cfg.toy_hunt_rounds,
+                cfg.toy_tidy_weight,
+                cfg.toy_bat
+            ),
+            (4, 1, 100., false)
+        );
+        assert_eq!(
+            Settings::from_profile(&serde_json::to_string(&cfg).unwrap()).unwrap(),
+            cfg
+        );
+    }
+
     #[test]
     fn toy_preferences_round_trip_and_clamp_without_changing_global_actions() {
         let s:Settings=serde_json::from_str(r#"{"toy_watch_s":0.001,"toy_wait_s":200,"toy_interest":-30,

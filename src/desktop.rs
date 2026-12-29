@@ -627,6 +627,11 @@ impl Pet {
         let pointer = vec2(input.x, input.y);
         let foot = vec2(95., 126.) * (input.points / 190.);
         self.toys.perceive(&self.scene);
+        if input.paint != 0
+            && let Some(request) = crate::panel::take_toy_request()
+        {
+            self.toys.request(request);
+        }
         self.toys.update(
             &self.scene.motion.settings,
             input,

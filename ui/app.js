@@ -3037,6 +3037,38 @@
     return [toysBlock, ...(s.toys_enabled ? buildToyBehavior(s) : [])].filter(Boolean);
   }
 
+  function buildSoloPlay(s) {
+    const rows = [
+      sliderRow('toy_push_weight','推着球走',0,100,1,'权重',{integer:true,toggleKey:'toy_push'}),
+      sliderRow('toy_bat_weight','左右爪拨球',0,100,1,'权重',{
+        integer:true,toggleKey:'toy_bat',hint:'轻拍一到三次，停下来观察。需要开启动作里的拍击。'
+      }),
+      sliderRow('toy_hunt_weight','捕猎练习',0,100,1,'权重',{
+        integer:true,toggleKey:'toy_hunt',hint:'后退蓄力，扑住后再放开。关闭飞扑时贴地靠近。'
+      }),
+      sliderRow('toy_hunt_rounds','每轮扑抓次数',1,6,1,'次',{integer:true}),
+      sliderRow('toy_tidy_weight','把球收好',0,100,1,'权重',{
+        integer:true,toggleKey:'toy_tidy',hint:'放两个以上的球时，偶尔会把它们逐个推到角落。'
+      }),
+      selectRow('toy_corner','收球位置',[['远离鼠标的角落',0],['左上角',1],['右上角',2],['左下角',3],['右下角',4]])
+    ];
+    const once = (label, game) => h('button',{type:'button',class:'btn btn-sm btn-quiet',onClick:async()=>{
+      try {
+        if (pendingSave) scheduleSave(true);
+        await saveQueue;
+        await rpc('toy_round',{game});
+        toast('已安排一轮，等小猫清醒且空闲时开始。');
+      } catch (e) { toast(e.message); }
+    }},label);
+    const actions=h('div',{class:'setting-row'},
+      h('div',{class:'row-label'},h('span',{class:'row-title'},'指定下一轮'),
+        h('span',{class:'row-hint'},'暂停跟随后使用。单个球也可以手动整理。')),
+      h('div',{class:'row-ctrl'},once('练习捕猎','hunt'),once('整理到角落','tidy')));
+    actions.dataset.search='指定下一轮 练习捕猎 整理到角落';
+    rows.push(actions);
+    return makeSection('自己玩什么',rows,'权重影响自己挑选玩法的频率。小猫会优先换着玩。设为 0 仍可手动安排，关闭开关后停用。');
+  }
+
   function buildToyBehavior(s) {
     const interest = [
       toggleRow('toy_no_wake','睡觉时不追球','打盹和熟睡时暂停邀玩。此时抛球仍会滚动。'),
@@ -3065,6 +3097,7 @@
       makeSection('观察与兴趣',interest),
       makeSection('追球方式',modes,'开关与「动作开关」同步。权重越高，追球时越常选中。设为 0 只停用这一种追球方式，全部为 0 时不追球。')
     ];
+    if (s.toy_autoplay) blocks.push(buildSoloPlay(s));
     if (!s.toy_fetch) return blocks;
     const invitation = [toggleRow('toy_invite','送到后邀请我','球停在鼠标旁时，小猫会抬头等你接球。',renderCurrentPage)];
     if (s.toy_invite) {
@@ -3089,7 +3122,7 @@
       invitation.push(
         sliderRow('toy_wait_s','每次等你多久',1,30,0.5,'秒'),
         sliderRow('toy_tries','最多邀请几次',1,5,1,'次',{integer:true}),
-        toggleRow('toy_fallback','没人接球就自己玩','暂停跟随并开启「小猫自己玩」时，先独自推一轮，再恢复随机选择。')
+        toggleRow('toy_fallback','没人接球就自己玩','暂停跟随并开启「小猫自己玩」时，先独自玩一轮，再恢复随机选择。')
       );
     }
     blocks.push(makeSection('送球与邀请',invitation));

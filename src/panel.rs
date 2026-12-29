@@ -28,6 +28,19 @@ use std::{
 static LIVE_PREVIEW_OVER_PANEL: AtomicBool = AtomicBool::new(false);
 static LAST_PING_MS: AtomicU64 = AtomicU64::new(0);
 static CLOSE_SIGNAL_MS: AtomicU64 = AtomicU64::new(0);
+
+// One-shot controls never become saved preferences. Only the live
+// desktop simulation consumes them, not the panel's pose previews.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ToyRequest {
+    Hunt,
+    Tidy,
+}
+static TOY_REQUEST: Mutex<Option<ToyRequest>> = Mutex::new(None);
+
+pub(crate) fn take_toy_request() -> Option<ToyRequest> {
+    TOY_REQUEST.lock().ok()?.take()
+}
 static LOOPBACK: OnceLock<LoopbackEndpoint> = OnceLock::new();
 
 #[derive(Clone)]
@@ -976,6 +989,34 @@ impl PanelService {
                     crate::win::tray_recording(active);
                 }
                 fire_notify(&self.settings);
+                Ok(Value::Null)
+            }
+            "toy_round" => {
+                let cfg = &self.settings;
+                if !cfg.toys_enabled
+                    || !cfg.pet_visible
+                    || !cfg.actions_enabled
+                    || !cfg.toy_autoplay
+                    || cfg.follow_enabled
+                {
+                    return Err(
+                        "请先显示小猫、打开动作和桌面玩具，暂停跟随并开启「小猫自己玩」。".into(),
+                    );
+                }
+                if !(cfg.run && cfg.toy_run_weight > 0. || cfg.walk && cfg.toy_walk_weight > 0.) {
+                    return Err("请启用走路或跑步，并把对应追球权重调到 0 以上。".into());
+                }
+                let round = match a["game"].as_str() {
+                    Some("hunt") if cfg.toy_hunt => ToyRequest::Hunt,
+                    Some("tidy") if cfg.toy_tidy => ToyRequest::Tidy,
+                    _ => return Err("请先打开对应的玩球方式。".into()),
+                };
+                #[cfg(windows)]
+                if NOTIFY.get().is_none() && !cfg!(test) {
+                    crate::win::request_tray_game(round)?;
+                    return Ok(Value::Null);
+                }
+                *TOY_REQUEST.lock().map_err(|_| "无法安排玩球")? = Some(round);
                 Ok(Value::Null)
             }
             "desktop_state" => {

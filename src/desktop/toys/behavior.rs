@@ -144,7 +144,7 @@ impl Behavior {
         wrap(yaw + arc)
     }
 
-    fn footwork(&mut self, distance: f32, yaw_delta: f32, dt: f32, running: bool) {
+    fn footwork(&mut self, distance: f32, yaw_delta: f32, dt: f32, running: bool, backward: bool) {
         let turn = (yaw_delta.abs() / dt / 2.8).clamp(0., 1.);
         let moving = smooth(distance / dt / 0.52);
         let fade = 1. - (-dt * 16.).exp();
@@ -154,7 +154,8 @@ impl Behavior {
         // Drive the planted length from actual displacement, including
         // rotation in place. Throttle animation on fast catch-up frames.
         let cycles = distance / (0.32 + self.pace * 0.38) + yaw_delta.abs() * 0.57;
-        self.stride = (self.stride + cycles.min(dt * (3.1 + 1.5 * self.pace))).fract();
+        let delta = cycles.min(dt * (3.1 + 1.5 * self.pace));
+        self.stride = (self.stride + if backward { -delta } else { delta }).rem_euclid(1.);
     }
 }
 
@@ -210,6 +211,7 @@ impl World {
             step.eye_open = p.eye_open;
             *p = p.lerp(&step, b.stepping);
         }
+        self.solo.pose(p);
         if let Some(jump) = &b.flight {
             jump.apply(scene, p);
         }
@@ -224,12 +226,21 @@ impl World {
         scene.render.gaze.toy_yaw = action.gaze;
     }
 
-    fn decide(&mut self, cfg: &Settings, ground: Vec2, yaw: f32, points: f32) -> bool {
-        if self.age < self.delay.max(cfg.toy_idle_s) {
+    fn decide(
+        &mut self,
+        cfg: &Settings,
+        ground: Vec2,
+        yaw: f32,
+        points: f32,
+        board: Board,
+        mouse: Vec2,
+    ) -> bool {
+        let request = self.pending.take();
+        if request.is_none() && self.age < self.delay.max(cfg.toy_idle_s) {
             return false;
         }
         let next_wait = cfg.toy_idle_s * (1. + 0.55 * self.next());
-        if self.next() * 100. >= cfg.toy_interest {
+        if request.is_none() && self.next() * 100. >= cfg.toy_interest {
             self.rest(next_wait);
             return false;
         }
@@ -246,7 +257,12 @@ impl World {
                 self.which = j;
             }
         }
-        self.behavior.deliver = cfg.toy_fetch && self.next() * 100. < cfg.toy_delivery;
+        self.behavior.deliver =
+            request.is_none() && cfg.toy_fetch && self.next() * 100. < cfg.toy_delivery;
+        if !self.behavior.deliver && !self.start_solo(cfg, board, mouse, points, request) {
+            self.rest(next_wait);
+            return false;
+        }
         self.yaw = yaw;
         self.enter(Phase::Notice);
         true
@@ -263,11 +279,30 @@ impl World {
         cfg: &Settings,
     ) {
         self.age += dt;
-        if self.phase == Phase::Rest && !self.decide(cfg, ground, prev_yaw, points) {
+        if self.phase == Phase::Rest && !self.decide(cfg, ground, prev_yaw, points, board, mouse) {
             return;
+        }
+        if self.phase == Phase::Next {
+            let more = if self.solo.game.is_none() && self.pending.is_none() {
+                self.start_solo(cfg, board, mouse, points, None)
+            } else {
+                self.another_contact()
+            };
+            if more {
+                self.behavior.chase = None;
+                self.behavior.fixated = 0.;
+                self.behavior.from = Vec2::ZERO;
+                self.behavior.landing = Vec2::ZERO;
+                self.enter(Phase::Notice);
+            } else {
+                self.enter(Phase::Finish);
+            }
         }
         self.behavior.rise += dt;
         self.behavior.call = 0.;
+        self.solo.crouch = 0.;
+        self.solo.wiggle = 0.;
+        self.solo.swipe = 0.;
         let phase = self.phase;
         if matches!(phase, Phase::Notice | Phase::Track) && self.behavior.chase.is_none() {
             let distance = (self.balls[self.which].pos - ground).length() / points;
@@ -285,7 +320,9 @@ impl World {
                 }
             }
         }
-        if phase != Phase::Flight && self.behavior.chase.is_some_and(|kind| !kind.allowed(cfg)) {
+        if !matches!(phase, Phase::Flight | Phase::Spring)
+            && self.behavior.chase.is_some_and(|kind| !kind.allowed(cfg))
+        {
             self.rest(cfg.toy_idle_s);
             return;
         }
@@ -300,6 +337,7 @@ impl World {
         let mut at = ground;
         let mut paw = 0.;
         let mut weight = 1.;
+        let mut paw_mask = 3;
         let mut next = None;
         // Yaw is measured on the ground plane, while the eyes pitch
         // towards the centre of the elevated sphere.
@@ -346,6 +384,10 @@ impl World {
                 {
                     self.destination = if deliver {
                         handoff(b.pos)
+                    } else if let Some(slot) = self.solo.target() {
+                        slot
+                    } else if self.solo.practicing() {
+                        b.pos + self.solo.direction(board, ground, b, points) * points
                     } else {
                         let angle = (self.random % 360) as f32 * std::f32::consts::TAU / 360.;
                         board.limit(
@@ -485,6 +527,13 @@ impl World {
                         self.release_point = b.pos;
                         self.rescue = home;
                         next = Some(Phase::Hook);
+                    } else if self.solo.practicing() {
+                        self.solo.prepare(at, self.dir, board, points, cfg);
+                        next = Some(if self.solo.game == Some(Game::Hunt) {
+                            Phase::Retreat
+                        } else {
+                            Phase::Swat
+                        });
                     } else {
                         next = Some(Phase::Reach);
                     }
@@ -508,7 +557,110 @@ impl World {
                 at = approach(ground, stand(area, b.pos, -inward), dt * points * 1.65);
                 if age > 0.84 {
                     b.lift = 0.;
+                    if self.solo.practicing() {
+                        self.destination =
+                            b.pos + self.solo.direction(board, at, b, points) * points;
+                    }
                     next = Some(Phase::Approach);
+                }
+            }
+            Phase::Retreat => {
+                // Back away without turning away from the ball.
+                let hunt = &mut self.solo;
+                let t = (age / hunt.duration).min(1.);
+                at = hunt.start.lerp(hunt.retreat, smooth(t));
+                hunt.crouch = 0.72 * smooth(t);
+                if t >= 1. {
+                    hunt.duration = 0.36 + 0.43 * hunt.flick;
+                    next = Some(Phase::Stalk);
+                }
+            }
+            Phase::Stalk => {
+                let hunt = &mut self.solo;
+                let t = (age / hunt.duration).min(1.);
+                hunt.crouch = 0.72 + 0.28 * smooth(t / 0.35);
+                hunt.wiggle = (TAU * (1.7 + hunt.tension) * t).sin() * (PI * t).sin();
+                if t >= 1. {
+                    hunt.start = ground;
+                    hunt.landing = stand(board, b.pos, self.dir);
+                    let span = (ground - hunt.landing).length() / points;
+                    hunt.airborne = Chase::Jump.allowed(cfg) && span > 0.32;
+                    hunt.duration = if hunt.airborne {
+                        (0.15 + 0.16 * span) / cfg.dash_speed
+                    } else {
+                        span / if cfg.run { 2.65 } else { 1.34 }
+                    };
+                    hunt.duration = hunt.duration.clamp(0.18, 0.95);
+                    next = Some(Phase::Spring);
+                }
+            }
+            Phase::Spring => {
+                // Both the paws and the hips commit at takeoff. A moved
+                // target is re-acquired after landing, never magnetised.
+                let hunt = &mut self.solo;
+                let t;
+                let done;
+                if hunt.airborne {
+                    let (jump, pos, landed) = Pounce::for_toy(
+                        hunt.start,
+                        hunt.landing,
+                        age,
+                        hunt.duration,
+                        cfg.dash_brake,
+                    );
+                    brain.flight = Some(jump);
+                    at = pos;
+                    t = ((age - 0.13) / hunt.duration).clamp(0., 1.);
+                    hunt.crouch = smooth(1. - age / 0.085);
+                    done = landed;
+                } else {
+                    t = (age / hunt.duration).min(1.);
+                    at = hunt.start.lerp(hunt.landing, smooth(t));
+                    hunt.crouch = 1. - smooth(t);
+                    running = cfg.run;
+                    done = t >= 1.;
+                }
+                let miss = (hunt.landing - stand(board, b.pos, self.dir)).length();
+                if miss < r * 0.86 {
+                    paw = smooth((t - 0.72) / 0.28);
+                    if t >= 1. {
+                        b.velocity = Vec2::ZERO;
+                    }
+                }
+                if done {
+                    brain.flight = None;
+                    if paw >= 0.99 {
+                        b.velocity = Vec2::ZERO;
+                        next = Some(Phase::Catch);
+                    } else {
+                        brain.fixated = 0.;
+                        next = Some(Phase::Turn);
+                    }
+                }
+            }
+            Phase::Catch | Phase::Swat => {
+                let solo = &mut self.solo;
+                if phase == Phase::Swat {
+                    paw_mask = solo.paw;
+                    let t = age / (0.24 + solo.tension * 0.14);
+                    solo.swipe = (PI * (t / 0.74).min(1.)).sin();
+                    paw = smooth((t - 0.43) / 0.57);
+                } else {
+                    paw = 1.;
+                    solo.wiggle = 0.34 * (age * TAU * 3.).sin();
+                }
+                if (phase == Phase::Catch && age > 0.28 + 0.34 * solo.tension)
+                    || phase == Phase::Swat && paw >= 1.
+                {
+                    // Let the last catch succeed. Only release moving
+                    // prey when there is another stalk to follow.
+                    b.velocity = if phase == Phase::Catch && solo.remaining == 1 {
+                        Vec2::ZERO
+                    } else {
+                        solo.bat(self.dir, points, cfg)
+                    };
+                    self.release_point = b.pos;
+                    next = Some(Phase::Release);
                 }
             }
             Phase::Reach => {
@@ -550,10 +702,19 @@ impl World {
                             .max(0.));
                 at = approach(ground, stand(board, b.pos, self.dir), dt * points * 2.4);
                 aim = self.dir;
-                if dist < 3. || age > 10. {
+                // A moving cursor may outrun a delivery. A corner slot is
+                // stationary, even across a very wide screen. Never mark a
+                // ball as packed before it actually reaches its own slot.
+                if dist < 3. || (deliver && age > 10.) {
                     b.lift = 0.;
                     b.velocity = self.dir
-                        * if deliver {
+                        * if self.solo.target().is_some() {
+                            b.pos = self.destination;
+                            // Protect this slot as soon as the paws come
+                            // off, including the pause to watch the ball.
+                            self.solo.park(self.which);
+                            0.
+                        } else if deliver {
                             // Integrate the same exponential drag as step().
                             // Leave about a quarter-radius gap to the tip,
                             // even with the slipperiest toy setting.
@@ -567,6 +728,9 @@ impl World {
                 }
             }
             Phase::Release => {
+                if self.solo.game == Some(Game::Bat) {
+                    paw_mask = self.solo.paw;
+                }
                 paw = smooth(1. - age / 0.2);
                 if age > 0.21 {
                     next = Some(Phase::Watch);
@@ -577,6 +741,8 @@ impl World {
                     next = Some(
                         if deliver && cfg.toy_invite && (b.pos - mouse).length() < 3.5 * r + 10. {
                             Phase::Offer
+                        } else if self.solo.game.is_some() {
+                            Phase::Next
                         } else {
                             Phase::Finish
                         },
@@ -610,15 +776,10 @@ impl World {
                             brain.called = false;
                             next = Some(Phase::Offer);
                         } else if cfg.toy_fallback && cfg.toy_autoplay && !cfg.follow_enabled {
-                            // One independent push breaks the invitation
-                            // cycle. The next rest starts a fresh decision.
+                            // A solo round breaks the invitation cycle.
                             brain.deliver = false;
-                            brain.fixated = 0.;
-                            brain.chase = None;
-                            brain.from = Vec2::ZERO;
-                            brain.landing = Vec2::ZERO;
                             self.fetching = false;
-                            next = Some(Phase::Notice);
+                            next = Some(Phase::Next);
                         } else {
                             next = Some(Phase::Finish);
                         }
@@ -632,7 +793,7 @@ impl World {
                     next = Some(Phase::Rest);
                 }
             }
-            Phase::Rest => return,
+            Phase::Rest | Phase::Next => return,
         }
         let rate = match phase {
             Phase::Flight => 0.,
@@ -641,12 +802,18 @@ impl World {
         } * cfg.turn_rate.sqrt();
         let before = self.yaw;
         self.yaw = brain.turn(before, aim, rate, dt);
-        let travel = if phase == Phase::Flight {
+        let travel = if phase == Phase::Flight || phase == Phase::Spring && self.solo.airborne {
             0.
         } else {
             (at - ground).length() / points
         };
-        brain.footwork(travel, wrap(self.yaw - before), dt, running);
+        brain.footwork(
+            travel,
+            wrap(self.yaw - before),
+            dt,
+            running,
+            phase == Phase::Retreat || phase == Phase::Hook,
+        );
         let visible = b.pos - vec2(0., b.lift);
         let contact = if phase == Phase::Release {
             self.release_point
@@ -674,6 +841,7 @@ impl World {
             bubble,
             radius: r,
             pose: paw,
+            paw_mask,
         });
         if let Some(next) = next {
             if next == Phase::Rest {

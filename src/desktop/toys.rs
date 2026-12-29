@@ -3,6 +3,7 @@
 //! in desktop points. No play action generates an OS mouse or keyboard event.
 use super::Input;
 mod behavior;
+mod solo;
 use crate::{
     model::{Renderer, Strike},
     motion::{GROUND_Y, wrap},
@@ -12,6 +13,7 @@ use crate::{
     yarn::{Design, Pointer, Style},
 };
 use behavior::Behavior;
+use solo::{Game, Solo};
 
 // A crouched cat viewed from behind occupies less room above its feet
 // than a standing one. The host and approach use the same extra space.
@@ -225,6 +227,12 @@ enum Phase {
     Track,
     Turn,
     Flight,
+    Retreat,
+    Stalk,
+    Spring,
+    Catch,
+    Swat,
+    Next,
     Finish,
     Hook,
     Offer,
@@ -245,6 +253,7 @@ pub(super) struct Action {
     pose: f32,
     pub gaze: Option<f32>,
     pub bubble: f32,
+    pub paw_mask: u8,
 }
 impl Action {
     pub fn clearance(self) -> Vec2 {
@@ -276,8 +285,8 @@ impl Action {
             target: spot + mid,
             pad_offset: offset,
             clip: (0., 0., 1e5, 1e5),
-            mask: 3,
-            partner: 1.,
+            mask: self.paw_mask,
+            partner: if self.paw_mask == 3 { 1. } else { 0. },
             reach: k,
             up: 0.14,
             windup: (1. - k) * k * 0.8,
@@ -292,6 +301,9 @@ pub(crate) struct World {
     pub balls: Vec<Toy>,
     pub(super) action: Option<Action>,
     behavior: Behavior,
+    solo: Solo,
+    pending: Option<Game>,
+    last_game: Option<Game>,
     pub(super) portal: Option<super::portal::Portal>,
     board: Option<Board>,
     previous: Option<(Vec2, Vec2)>,
@@ -327,6 +339,7 @@ impl World {
         self.reset_tracking();
     }
     pub fn reset_tracking(&mut self) {
+        self.pending = None;
         self.previous = None;
         self.grab = None;
         self.protected = None;
@@ -336,6 +349,7 @@ impl World {
         self.rest(2.2);
     }
     fn rest(&mut self, wait: f32) {
+        self.solo = Solo::default();
         self.portal = None;
         self.behavior.clear();
         self.phase = Phase::Rest;
@@ -537,6 +551,14 @@ impl World {
         }
         let board = *self.board.get_or_insert(current);
         self.populate(cfg, i, ground, board);
+        if cfg.follow_enabled || !cfg.toy_autoplay || !cfg.actions_enabled {
+            self.pending = None;
+        }
+        if !self.solo.valid(cfg, self.balls.len(), i.points)
+            && !matches!(self.phase, Phase::Flight | Phase::Spring)
+        {
+            self.rest(1.);
+        }
         let (old_cat, old_mouse) = self
             .previous
             .replace((ground, point))
@@ -554,13 +576,17 @@ impl World {
         let held = self.grab.as_ref().map(|g| g.index);
         let protected = self.protected.map(|p| p.0);
         let controlled = held.or_else(|| {
-            matches!(self.phase, Phase::Hook | Phase::Carry | Phase::Reach).then_some(self.which)
+            matches!(
+                self.phase,
+                Phase::Hook | Phase::Carry | Phase::Reach | Phase::Catch | Phase::Swat
+            )
+            .then_some(self.which)
         });
         let steps = (dt * 120.).ceil() as usize;
         for tick in 1..=steps {
             let u = tick as f32 / steps as f32;
             for (index, b) in self.balls.iter_mut().enumerate() {
-                if controlled == Some(index) {
+                if controlled == Some(index) || self.solo.parked(index) {
                     continue;
                 }
                 // Hovering near a ball should let the player get hold of
@@ -580,9 +606,17 @@ impl World {
             for k in 1..self.balls.len() {
                 let (left, right) = self.balls.split_at_mut(k);
                 for (j, a) in left.iter_mut().enumerate() {
-                    if controlled == Some(j) {
+                    let fixed_a = self.solo.parked(j);
+                    let fixed_b = self.solo.parked(k);
+                    if (fixed_a && fixed_b)
+                        || (fixed_a && controlled == Some(k))
+                        || (fixed_b && controlled == Some(j))
+                    {
+                        continue;
+                    }
+                    if controlled == Some(j) || fixed_a {
                         bump_free(a, &mut right[0], (a.pos - before[j]) / dt);
-                    } else if controlled == Some(k) {
+                    } else if controlled == Some(k) || fixed_b {
                         bump_free(&right[0], a, (right[0].pos - before[k]) / dt);
                     } else {
                         collide(a, &mut right[0]);
@@ -753,6 +787,234 @@ mod tests {
                 }
             }
             assert!(moved);
+        }
+    }
+
+    #[test]
+    fn hunting_backs_up_then_grabs_the_same_ball_for_the_selected_number_of_rounds() {
+        for (dash, backstep) in [(true, true), (false, true), (true, false)] {
+            let mut p = player();
+            let s = &mut p.scene.motion.settings;
+            s.toy_hunt_rounds = 3;
+            s.toy_hunt_weight = 0.;
+            s.toy_interest = 0.;
+            s.backstep = backstep;
+            s.dash = dash;
+            s.toy_dash_weight = 19.;
+            p.toys.balls[0].pos = vec2(355., 320.);
+            p.toys.request(crate::panel::ToyRequest::Hunt);
+            let mut contacts = 0;
+            let mut lifted = false;
+            let mut distance = 0f32;
+            let mut retreat = 0f32;
+            let mut stance = false;
+            for _ in 0..2400 {
+                let old = p.toys.phase;
+                p.sample(scene());
+                let w = &p.toys;
+                assert!(!w.behavior.deliver && w.action.is_none_or(|act| act.bubble == 0.));
+                if old == Phase::Retreat {
+                    let a = w.action.unwrap();
+                    let facing = vec2(a.yaw.sin(), a.yaw.cos() * GROUND_Y).normalize_or_zero();
+                    let to_ball = w.balls[0].pos - a.ground;
+                    assert!(
+                        facing.dot(to_ball.normalize_or_zero()) > 0.1,
+                        "facing {facing:?}, target {to_ball:?}"
+                    );
+                    distance = distance.max((a.ground - w.solo.start).length());
+                    retreat = retreat.max((w.solo.start - a.ground).dot(facing));
+                }
+                if old == Phase::Stalk && w.solo.crouch > 0.9 && w.solo.wiggle.abs() > 0.35 {
+                    stance = true;
+                }
+                if old == Phase::Spring {
+                    lifted |= p.scene.render.lift > 10.;
+                }
+                if old != Phase::Catch && w.phase == Phase::Catch {
+                    contacts += 1;
+                }
+                if old == Phase::Catch {
+                    let arm = p.scene.render.strike.unwrap();
+                    assert!(arm.reach >= 0.98 && arm.mask == 3);
+                }
+                if w.phase == Phase::Rest {
+                    break;
+                }
+            }
+            assert_eq!(contacts, 3, "{dash} {backstep} {:?}", p.toys.phase);
+            assert!(stance);
+            if backstep {
+                assert!(distance > 45. && retreat > 30.);
+            } else {
+                assert!(distance < 0.1);
+            }
+            assert_eq!(lifted, dash && backstep);
+            assert_eq!(p.toys.phase, Phase::Rest);
+        }
+    }
+
+    #[test]
+    fn each_swat_has_one_paw_and_no_invitation_or_teleport() {
+        let mut p = player();
+        let cfg = &mut p.scene.motion.settings;
+        cfg.toy_delivery = 0.;
+        cfg.toy_push = false;
+        cfg.toy_hunt = false;
+        cfg.toy_tidy = false;
+        let mut paws = Vec::new();
+        let mut before = p.toys.balls[0].pos;
+        for _ in 0..2400 {
+            let old = p.toys.phase;
+            p.sample(scene());
+            assert!(p.toys.take_invitation().is_none());
+            let b = &p.toys.balls[0];
+            assert!((b.pos - before).length() < 7.);
+            before = b.pos;
+            if old == Phase::Swat && p.toys.phase == Phase::Release {
+                let strike = p.scene.render.strike.unwrap();
+                assert!(matches!(strike.mask, 1 | 2) && strike.partner == 0.);
+                assert!(b.velocity.length() > 40.);
+                paws.push(strike.mask);
+            }
+            if p.toys.phase == Phase::Rest {
+                break;
+            }
+        }
+        assert!(!paws.is_empty() && paws.len() <= 3);
+        assert!(paws.windows(2).all(|p| p[0] != p[1]));
+    }
+
+    #[test]
+    fn tidying_every_corner_moves_each_toy_in_turn_and_keeps_the_previous_ones_still() {
+        for corner in 0..=4 {
+            let mut cfg = config();
+            cfg.toy_count = if corner == 0 { 24 } else { 5 };
+            cfg.follow_enabled = false;
+            cfg.toy_corner = corner;
+            cfg.toy_tidy_weight = 0.;
+            cfg.toy_interest = 0.;
+            cfg.toy_idle_s = 30.;
+            cfg.toy_mixed = false;
+            cfg.yarn_model.tail = false;
+            let mut w = world(&cfg);
+            let mut ground = vec2(460., 320.);
+            let mut stable = vec![None; w.balls.len()];
+            let mut moved = 0;
+            w.request(crate::panel::ToyRequest::Tidy);
+            for _ in 0..(cfg.toy_count as usize * 1450) {
+                let old = w.phase;
+                w.update(&cfg, scene(), ground, 0.);
+                if let Some(act) = w.action {
+                    assert!(act.bubble == 0. && !w.behavior.deliver);
+                    assert!((act.ground - ground).length() < 6.);
+                    ground = act.ground;
+                }
+                if old == Phase::Carry && w.phase == Phase::Release {
+                    stable[w.which] = Some(w.balls[w.which].pos);
+                    moved += 1;
+                }
+                for (i, slot) in stable.iter().enumerate() {
+                    if let Some(pos) = slot {
+                        assert!((w.balls[i].pos - *pos).length() < 0.1);
+                    }
+                }
+                if w.phase == Phase::Rest {
+                    break;
+                }
+            }
+            assert_eq!(
+                w.phase,
+                Phase::Rest,
+                "{corner} placed {moved}, ball {} at {:?} going to {:?}, cat {ground:?}",
+                w.which,
+                w.balls[w.which].pos,
+                w.destination
+            );
+            assert_eq!(moved, cfg.toy_count as i32);
+            for (i, b) in w.balls.iter().enumerate() {
+                let dx = if matches!(corner, 2 | 4) {
+                    920. - b.pos.x
+                } else {
+                    b.pos.x
+                };
+                let dy = if matches!(corner, 0 | 3 | 4) {
+                    640. - b.pos.y
+                } else {
+                    b.pos.y
+                };
+                assert!(
+                    dx < 169. && dy < 179. && b.velocity == Vec2::ZERO,
+                    "{corner} {i} {dx} {dy}"
+                );
+                for other in &w.balls[..i] {
+                    assert!((other.pos - b.pos).length() >= other.radius + b.radius);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_cat_finishes_packing_even_when_the_push_lasts_over_ten_seconds() {
+        let mut cfg = config();
+        cfg.toy_count = 1;
+        cfg.follow_enabled = false;
+        cfg.toy_corner = 4;
+        cfg.toy_interest = 0.;
+        cfg.yarn_model.tail = false;
+        cfg.toy_mixed = false;
+        let i = Input {
+            right: 3380.,
+            bottom: 580.,
+            points: 72.,
+            ..scene()
+        };
+        let mut w = World::default();
+        let mut at = vec2(460., 320.);
+        w.update(&cfg, i, at, 0.);
+        w.balls[0].pos = vec2(600., 320.);
+        w.request(crate::panel::ToyRequest::Tidy);
+        let mut travel = 0.;
+        for _ in 0..3600 {
+            w.update(&cfg, i, at, 0.);
+            if let Some(a) = w.action {
+                at = a.ground;
+            }
+            if w.phase == Phase::Carry {
+                travel += i.dt;
+            }
+            if w.phase == Phase::Rest {
+                break;
+            }
+        }
+        let toy = &w.balls[0];
+        assert!(
+            travel > 10. && toy.pos.x > 3800. && toy.pos.y > 860. && toy.velocity == Vec2::ZERO
+        );
+        assert_eq!(w.phase, Phase::Rest);
+    }
+
+    #[test]
+    fn taking_a_ball_overrides_a_hunt_or_corner_round() {
+        for request in [
+            crate::panel::ToyRequest::Tidy,
+            crate::panel::ToyRequest::Hunt,
+        ] {
+            let mut p = player();
+            p.toys.request(request);
+            for _ in 0..620 {
+                p.sample(scene());
+                if matches!(p.toys.phase, Phase::Carry | Phase::Stalk) {
+                    break;
+                }
+            }
+            assert!(matches!(p.toys.phase, Phase::Carry | Phase::Stalk));
+            let ball = p.toys.balls[0].pos;
+            p.sample(at(ball, 1));
+            assert_eq!(p.toys.phase, Phase::Rest);
+            assert!(p.toys.held().is_some() && !p.toys.solo.parked(0));
+            p.sample(at(ball - vec2(21., 0.), 1));
+            assert!(p.toys.balls[0].pos.x < ball.x - 19.);
+            assert_eq!(p.toys.balls[0].velocity, Vec2::ZERO);
         }
     }
 
