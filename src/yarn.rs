@@ -697,6 +697,14 @@ impl Pointer {
         }
     }
 
+    pub(crate) fn hit_flash(&mut self, r: f32, normal: Vec2, strength: f32) {
+        fx::toy_contact(&mut self.pixels, self.side, r, normal, strength);
+        // The next raster must start with clean stitches even for a
+        // captured ball which does not move while the flash fades.
+        self.cached = None;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     pub fn compose(
         &mut self,
         cfg: &Settings,

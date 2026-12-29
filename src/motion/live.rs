@@ -138,6 +138,7 @@ impl Motion {
         }
         if !cfg.loading {
             self.loading = false;
+            self.thinking = false;
             self.effects.loading = 0.;
         }
         if !cfg.wake {

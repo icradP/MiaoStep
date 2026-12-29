@@ -665,6 +665,37 @@ impl Canvas<'_> {
         }
     }
 }
+/// A tight contact star on the moving ball. The streaks radiate from
+/// the surface under the pad, independently of the cursor and cat layer.
+pub(crate) fn toy_contact(pixels: &mut [u32], n: usize, r: f32, normal: P, strength: f32) {
+    if r <= 0. || n < 4 || strength <= 0. {
+        return;
+    }
+    let mut brush = Canvas {
+        buf: pixels,
+        n,
+        scale: 1.,
+        t: 0.,
+        below: false,
+    };
+    let at = P::splat(n as f32 * 0.5) + normal * (r * 0.70);
+    let angle = normal.y.atan2(normal.x);
+    let age = 1. - strength;
+    let alpha = fade(strength / 0.55);
+    let width = (r * 0.1).clamp(0.85, 2.8);
+    let inner = r * (0.13 + 0.39 * age);
+    for j in 0..7 {
+        let (sn, cs) = (angle + TAU * j as f32 / 7.).sin_cos();
+        let dir = p(cs, sn);
+        let len = r * (if j % 2 == 0 { 0.70 } else { 0.54 } + 0.15 * age);
+        let line = [at + dir * inner, at + dir * len];
+        brush.stroke(&line, 2.7 * width, 0x302538, 0.87 * alpha);
+        brush.stroke(&line, 1.36 * width, 0xfff6da, alpha);
+    }
+    let dot = (0.17 * r).max(1.1) * strength;
+    brush.shape(at, P::splat(dot + 1.), PAPER, alpha, |q| q.length() - dot);
+}
+
 /// Emit one burst around the footprint of the planted paw(s). A raised
 /// pat can end far short of the cursor, even outside its canvas.
 pub(crate) fn paw_contact(

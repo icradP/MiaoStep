@@ -363,7 +363,7 @@ impl Motion {
             doze: self.dozing().is_some() && self.effects.sleep < 0.5,
             sleep: self.effects.sleep > 0.5,
             wake: self.wake > 0.,
-            wait: self.loading,
+            wait: self.loading || self.thinking,
             shake: self.purr > 0. || self.fall > 0.,
         };
         let s = &mut self.speech;

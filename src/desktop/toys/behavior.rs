@@ -311,11 +311,7 @@ impl World {
         }
         // Keep the return point for this round. Editing text or clicking
         // elsewhere cannot redirect a fetch, its last glance or an offer.
-        let mouse = if cfg.follow_enabled {
-            mouse
-        } else {
-            *self.behavior.player.get_or_insert(mouse)
-        };
+        let mouse = *self.behavior.player.get_or_insert(mouse);
         if self.phase == Phase::Next {
             let more = if self.solo.game.is_none() && self.pending.is_none() {
                 self.start_solo(cfg, board, mouse, points, None)
@@ -377,11 +373,6 @@ impl World {
                 .rally
                 .plan(&self.balls[self.which], board, points, self.dir, rolls, cfg);
         }
-        self.solo.impact = if cfg.strike_enabled && cfg.impact_fx {
-            (self.solo.impact - dt * 1000. / cfg.impact_ms).max(0.)
-        } else {
-            0.
-        };
         let deliver = self.behavior.deliver;
         let mut bubble = 0.;
         let mut running = false;
@@ -389,7 +380,6 @@ impl World {
             self.solo.deflection = self.next();
             self.solo.power = self.next();
         }
-        let mut deflect = false;
         let brain = &mut self.behavior;
         let age = self.age;
         let b = &mut self.balls[self.which];
@@ -711,24 +701,11 @@ impl World {
                     running = cfg.run;
                     done = t >= 1.;
                 }
-                // Cross the landing edge once. The paws stay at the
-                // committed mark even if the toy escapes between them.
+                // Only schedule the test here. The displayed paws and
+                // clipped canvas are known after the model has been posed.
                 paw = smooth((t - 0.72) / 0.28);
-                if t >= 1. && !hunt.landed {
-                    hunt.landed = true;
-                    let in_reach = (hunt.mark - b.pos).length() < r * 0.86;
-                    hunt.escaped = !in_reach
-                        || (hunt.airborne
-                            && cfg.toy_miss
-                            && hunt.slip * 100. < cfg.toy_miss_chance);
-                    self.release_point = hunt.mark;
-                    if cfg.strike_enabled && cfg.impact_fx {
-                        hunt.impact = 1.;
-                    }
-                    if in_reach {
-                        deflect = hunt.escaped;
-                        b.velocity = Vec2::ZERO;
-                    }
+                if paw > 0. && !hunt.landed {
+                    self.contact.probe = Some(contact::Probe::Hunt { last: t >= 1. });
                 }
                 if hunt.landed {
                     let since = (age - 0.13 - hunt.duration).max(0.);
@@ -742,7 +719,7 @@ impl World {
                         };
                     }
                 }
-                if done {
+                if done && hunt.landed {
                     brain.flight = None;
                     if !hunt.escaped {
                         b.velocity = Vec2::ZERO;
@@ -844,7 +821,7 @@ impl World {
                 // A moving cursor may outrun a delivery. A corner slot is
                 // stationary, even across a very wide screen. Never mark a
                 // ball as packed before it actually reaches its own slot.
-                if dist < 3. || (deliver && cfg.follow_enabled && age > 10.) {
+                if dist < 3. {
                     b.lift = 0.;
                     b.velocity = self.dir
                         * if self.solo.target().is_some() {
@@ -899,10 +876,7 @@ impl World {
                     mouse - ground
                 };
                 let call = age - 0.27;
-                if !cfg.toy_invite
-                    || !deliver
-                    || (cfg.follow_enabled && (mouse - b.pos).length() > points)
-                {
+                if !cfg.toy_invite || !deliver {
                     next = Some(Phase::Finish);
                 } else {
                     if call >= 0. && !brain.called {
@@ -952,13 +926,6 @@ impl World {
         } * cfg.turn_rate.sqrt();
         let before = self.yaw;
         self.yaw = brain.turn(before, aim, rate, dt);
-        if deflect {
-            b.velocity = self.solo.miss_velocity(self.yaw, points, cfg);
-            // Show separation on the very first contact frame. Keep the
-            // impulse independent of the subsequent landing and recovery.
-            let instant = dt.min(b.radius * 0.8 / b.velocity.length().max(1.));
-            b.step(instant, board, 2.65 / cfg.toy_inertia);
-        }
         let travel = if phase == Phase::Flight || phase == Phase::Spring && self.solo.airborne {
             0.
         } else {
@@ -981,7 +948,7 @@ impl World {
         } else {
             visible
         };
-        let look = if cfg.follow_enabled || phase == Phase::Offer {
+        let look = if phase == Phase::Offer {
             mouse.lerp(visible, weight)
         } else {
             visible

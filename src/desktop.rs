@@ -370,6 +370,8 @@ pub(crate) struct Pet {
     pub(crate) pointer: crate::yarn::Pointer,
     pivot: pivot::Pivot,
     ball_approach: grab::Approach,
+    following_hand: bool,
+    deferred_ball_buttons: u8,
     pub(crate) toys: toys::World,
     pub(crate) focus: focus::Focus,
     attached: bool,
@@ -424,6 +426,8 @@ impl Pet {
             pointer: Default::default(),
             pivot: Default::default(),
             ball_approach: Default::default(),
+            following_hand: false,
+            deferred_ball_buttons: 0,
             toys: Default::default(),
             focus: Default::default(),
             attached: false,
@@ -534,6 +538,8 @@ impl Pet {
         self.silhouette = Default::default();
         self.parked_press = None;
         self.ball_approach = Default::default();
+        self.following_hand = false;
+        self.deferred_ball_buttons = 0;
         self.pursuit = Pursuit::default();
         self.pounce = pounce::Pounce::default();
         self.air_pat = actions::AirPat::default();
@@ -708,6 +714,7 @@ impl Pet {
             self.last_ground.unwrap_or(pointer),
             self.scene.motion.heading(),
             self.displays.play_areas(),
+            self.pointer.center,
         );
         let play = self.toys.action;
         if input.paint != 0 && self.scene.motion.settings.yarn() {
@@ -718,9 +725,11 @@ impl Pet {
                 obstacles[0] = (ground - vec2(0., input.points * 0.07), input.points * 0.115);
                 count = 1;
             }
-            for b in &self.toys.balls {
-                obstacles[count] = (b.pos, b.radius);
-                count += 1;
+            if cfg.yarn_collision {
+                for b in &self.toys.balls {
+                    obstacles[count] = (b.pos, b.radius);
+                    count += 1;
+                }
             }
             self.pointer.simulate_thread(
                 &cfg.yarn_model,
@@ -733,7 +742,48 @@ impl Pet {
                 &obstacles[..count],
             );
         }
+        let mut input = input;
+        // Native mouse events can precede the first painted drag frame.
+        // Let the toy classify this press before the pursuit can consume
+        // its follow gap. Replay a complete between-frame tap exactly once.
+        if !pinned && input.paint == 0 && self.toys.queued_ball_press() {
+            self.deferred_ball_buttons |= input.buttons;
+            input.buttons = 0;
+            input.peak = 0.;
+        } else if input.paint != 0 {
+            let deferred = std::mem::take(&mut self.deferred_ball_buttons);
+            if input.buttons == 0 && self.toys.waiting_for_paw() {
+                input.buttons = deferred;
+            }
+        }
         let held = self.toys.held().filter(|_| !pinned);
+        // Hand input has already moved the independent ball. While it
+        // travels, give the cat the same unpressed sample as free pursuit.
+        let moving = held.is_some()
+            && (self.toys.hand_moving()
+                || self.following_hand
+                    && (self.pounce.active()
+                        || self.portal.is_some()
+                        || !self.scene.motion.settings.hold));
+        if moving {
+            if !self.following_hand {
+                self.scene.motion.follow_hand();
+                self.pursuit.contact_left = 0.;
+                self.ball_approach.release();
+                self.press = None;
+            }
+            input.buttons = 0;
+            input.peak = 0.;
+        } else if self.following_hand && held.is_some() && input.buttons != 0 {
+            self.scene.motion.rest_on_ball(input.buttons);
+            self.press = Some(pointer);
+        }
+        if moving || self.following_hand || held.is_some() && !self.toys.pending_tap() {
+            self.scene.motion.primary_offsets(None, None);
+            self.scene.motion.primary_peaks(0., 0.);
+        }
+        self.following_hand = moving;
+        let held = held.filter(|_| !moving);
         self.pointer.held = held.map(|(_, r)| r);
         if let Some((target, _)) = held {
             self.pointer.center = target - pointer;
@@ -811,6 +861,8 @@ impl Pet {
             self.render_sample(input, None)
         };
         if frame.pixels != 0 {
+            self.toys
+                .finish_contact(&self.scene, &frame, input, self.displays.play_areas());
             if self.toys.moving()
                 || self.handoff.active()
                 || self.pickup.armed()
@@ -950,6 +1002,7 @@ impl Pet {
             self.press = None;
         }
         let moving_press = motion.prioritize_travel(point, buttons, input.role == 1);
+        motion.toy_windup = down && self.toys.pending_tap();
         if moving_press {
             self.pursuit.contact_left = 0.;
         }
@@ -1027,8 +1080,7 @@ impl Pet {
             || (moving_press && down)
             || motion.is_dragging()
             || motion.effects.dizzy > 0.
-            || motion.effects.happy > 0.
-            || input.loading != 0 && !self.pounce.airborne() && self.portal.is_none();
+            || motion.effects.happy > 0.;
         let at_top = input.paint != 0 && input.top < input.points * 0.34;
         if interrupted || !motion.settings.portal {
             self.portal = None;
@@ -1190,7 +1242,6 @@ impl Pet {
             && !scene.motion.rolling()
             && !scene.motion.fallen()
             && scene.motion.effects.happy == 0.
-            && input.loading == 0
             && !holding_fall;
         let transfer = self
             .pivot
@@ -1427,13 +1478,20 @@ impl Pet {
         }
         // Apply the paw on top of the airborne pose, after drawing the
         // trailing half of a portal so it never receives a second impact.
+        let tap = self.toys.tap_target(&scene.motion);
+        // Consume the ordinary cursor pulse for the entire toy stroke,
+        // even if its effect would have outlived the retracting paw.
+        if tap.is_some() {
+            scene.motion.effects.impact = 0.;
+        }
+        let target = tap.map_or(cursor, |(mark, _)| cursor + (mark - point) * density);
         let striking = self.toys.action.is_none()
             && !(ball && load > 0.001 && touch <= 0.)
             && actions::strike(
                 scene,
                 &mut state.0,
                 state.1,
-                cursor,
+                target,
                 input,
                 n as usize,
                 swing,
@@ -1444,8 +1502,18 @@ impl Pet {
         {
             hit.reach *= touch;
         }
-        self.pointer
-            .contact(scene, &mut state.0, cursor, input, n as usize);
+        if let Some((_, r)) = tap {
+            if let Some(hit) = scene.render.strike.as_mut() {
+                let spread = if hit.mask == 3 { 1. } else { 0. };
+                let (mid, pair) =
+                    crate::yarn::pads(foot * density - target, n as f32, r * density, spread, 0.);
+                hit.target = target + mid;
+                hit.pad_offset = pair;
+            }
+        } else {
+            self.pointer
+                .contact(scene, &mut state.0, cursor, input, n as usize);
+        }
         scene.render.gaze.pivot = transfer.map_or(0., |step| step.weight());
         if let Some(play) = self.toys.action {
             play.paint(&mut state.0, &mut scene.render, foot, density);
@@ -1464,13 +1532,23 @@ impl Pet {
         }
         self.pickup
             .draw(&mut state.0, &mut state.1, &mut scene.render);
+        if fx.loading > 0.001 {
+            // Apply after locomotion, IK, turning and landing. The busy
+            // animation cannot move the feet or replace the body pose.
+            let t = scene.time as f32;
+            state.0.head_roll += 0.17 * (2.6 * t).sin() * fx.loading;
+            state.0.head_pitch -= 0.115 * fx.loading;
+            state.0.look += vec2(0.64 * (4. * t).sin(), 0.45 * (4. * t).cos()) * fx.loading;
+        }
         scene.paint_body_into(&mut self.pixels, state, n as usize);
         // Capture the body before letters, captions, shadows and the cursor.
         self.silhouette
             .update(&self.pixels, input.points, &scene.motion.settings);
-        scene.paint_overlays(&mut self.pixels, n as usize);
-        self.toys
-            .paint_impact(&mut self.pixels, n as usize, &scene.render);
+        scene.paint_overlays(
+            &mut self.pixels,
+            n as usize,
+            tap.is_none() && self.toys.action.is_none(),
+        );
         if let Some(portal) = self.portal.as_ref().or(self.toys.portal.as_ref()) {
             portal.paint(&mut self.pixels, n as usize, &scene.render, subpixel);
         }
@@ -3577,6 +3655,58 @@ mod tests {
                 }
                 assert_ne!(hit, drag);
             }
+        }
+    }
+
+    #[test]
+    fn thinking_keeps_the_regular_footpath_turns_and_click_clock() {
+        for skin in 0..3 {
+            let mut baseline = Pet::new();
+            let mut busy = Pet::new();
+            let mut step_seen = false;
+            let mut turns = false;
+            let mut hit = false;
+            let mut roll = false;
+            for t in 0..295 {
+                let x = match t {
+                    0..=39 => 350.,
+                    40..=69 => 350. + (t - 39) as f32 * 1.4,
+                    70..=119 => 392. + (t - 69) as f32 * 9.,
+                    120..=174 => 842. - (t - 119) as f32 * 6.,
+                    _ => 512.,
+                };
+                let input = Input {
+                    skin,
+                    points: 112.,
+                    paint: 1,
+                    buttons: u8::from((196..200).contains(&t)),
+                    wheel: if t == 234 { 120 } else { 0 },
+                    ..at(x, 375.)
+                };
+                baseline.sample(input);
+                busy.sample(Input {
+                    loading: 1,
+                    ..input
+                });
+                let a = &baseline.scene.motion;
+                let b = &busy.scene.motion;
+                if t > 25 {
+                    assert!(b.effects.loading > 0.9, "{t}");
+                }
+                assert!(
+                    (busy.last_ground.unwrap() - baseline.last_ground.unwrap()).length() < 0.08,
+                    "{skin} {t}"
+                );
+                assert!((a.heading() - b.heading()).abs() < 0.002, "{skin} {t}");
+                assert!((a.travel_speed() - b.travel_speed()).abs() < 0.05);
+                assert_eq!(a.strike(), b.strike());
+                assert_eq!(a.rolling(), b.rolling());
+                step_seen |= b.travel_speed() > 200.;
+                turns |= b.heading().sin() < -0.6;
+                hit |= b.contact().is_some();
+                roll |= b.rolling();
+            }
+            assert!(step_seen && turns && hit && roll);
         }
     }
 

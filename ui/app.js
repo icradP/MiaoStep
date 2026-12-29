@@ -187,7 +187,7 @@
     ['走路', '小幅慢移，朝移动方向转身，四肢交替迈步'],
     ['奔跑', '快速横扫，前后爪交替蹬地起伏，减速转回走路'],
     ['坐下', '静止约 6 秒后坐下，随后抬爪洗脸理毛'],
-    ['加载忙碌', '系统忙碌指针时坐下看头顶旋转指示轮'],
+    ['加载忙碌', '头部轻轻摆动，头顶显示加载转轮，移动和拍击照常进行'],
     ['趴下', '伸懒腰后前爪收拢，胸腹贴地并逐渐眯眼打盹'],
     ['睡觉', '长时间静止后闭眼蜷缩，头顶飘起 Zzz'],
     ['轻推睡醒', '入睡后轻移几像素停住，睁眼张望、伸腰起身'],
@@ -520,7 +520,7 @@
       h('div', { class: 'row-label' }, h('span', { class: 'row-title' }, title), hint && h('span', { class: 'row-hint' }, hint)),
       seg
     );
-    row.dataset.search = `${title} ${hint} ${key}`.toLowerCase();
+    row.dataset.search = `${title} ${options.map(([name]) => name).join(' ')} ${hint} ${key}`.toLowerCase();
     return row;
   }
 
@@ -973,7 +973,7 @@
         .then((buf) => paintRgbaCanvas(canvas, buf, 384))
         .catch(() => { preview.hidden = true; });
     }
-    appearanceRows.push(h('div',{class:'setting-row','data-search':'鼠标模式 毛线球 指针 碰撞'},
+    appearanceRows.push(h('div',{class:'setting-row','data-search':'全局透明层绘制 鼠标绘制 毛线球 指针 碰撞'},
       h('span',{class:'row-title'},'鼠标与毛线球'),
       h('button',{class:'link-btn',type:'button',onClick:()=>document.querySelector('[data-page="pointer"]').click()},'指针设置与涂装 ›')));
     out.push(makeSection('外观与显示', appearanceRows));
@@ -1027,7 +1027,7 @@
     ]],
     ['其他反应', [
       ['soft_shake', '轻摇呼噜转身'], ['hard_shake', '重摇眩晕摔倒'],
-      ['loading', '等待时坐下'], ['volume', '音量变化时喵叫'],
+      ['loading', '忙碌时摆头并显示转轮'], ['volume', '音量变化时喵叫'],
       ['resize_pose', '窗口缩放时伸爪'], ['forbidden_pose', '禁止操作时收爪'],
     ]],
   ];
@@ -1322,7 +1322,7 @@
         [
           toggleRow('resize_pose', '窗口移动/边框缩放指针时俯身伸爪'),
           toggleRow('forbidden_pose', '禁止操作指针时收爪垂耳避让'),
-          toggleRow('loading', '系统忙碌/后台加载指针时坐下看旋转轮'),
+          toggleRow('loading', '系统忙碌时显示加载转轮', '头部轻轻摆动，走跑、转身和拍击照常进行。'),
           toggleRow('volume', '系统输出音量变化或静音时张嘴喵叫'),
         ]
       )
@@ -3053,29 +3053,29 @@
     const shapes=[['原生鼠标','native'],[style,'yarn']];
     if (windows) shapes.push(['空心定位环','ring'],['金色点击点','dot']);
     const config=[
-      segmentedRow('cursor_mode','显示方式',[['桌宠模式',false],['鼠标模式',true]],
-        s.cursor_mode ? '猫与指针同步移动，暂停远距离追赶、飞扑和黑洞。' : '小猫可以落后、追赶，停下后走到待机位置。',renderCurrentPage),
+      segmentedRow('cursor_mode','绘制方式',[['全局透明层绘制',false],['鼠标绘制',true]],
+        s.cursor_mode ? '跟随时小猫紧贴指针，同步移动。' : '用透明窗口绘制小猫，跟随时可设置距离和延迟。',renderCurrentPage),
       selectRow('cursor','鼠标外观',shapes,yarn ? '球会沿移动方向滚动，涂装随球面一起旋转。' : '鼠标外观与碰撞设置可以独立调整。',renderCurrentPage),
       toggleRow(yarn?'yarn_collision':'cursor_collision','指针碰撞体积',
-        yarn?'按球的大小留出空间，长按时双爪搭在球上。':'给指针留出圆形空间，不改变实际点击位置。',renderCurrentPage)
+        yarn?'开启后，球形指针能撞动桌面上的球。关闭后可直接穿过。':'给指针留出圆形空间，不改变实际点击位置。',renderCurrentPage)
     ];
     if (!yarn && s.cursor_collision) config.push(sliderRow('cursor_radius','碰撞半径',2,24,1,'点',{integer:true,hint:'小尺寸猫咪的有效半径会按爪子能触及的距离缩小。'}));
     const note=windows
-      ? '鼠标模式将小猫合成到系统光标中，尺寸上限为 256 像素。遇到应用专用指针时会暂时改用透明浮层。'
-      : 'macOS 仅在喵步试玩区内使用原生合成光标。在其他应用中保留系统指针，毛线球贴着箭头尖端，鼠标模式使用紧贴指针的小浮层。';
+      ? '鼠标绘制将小猫合成到系统光标中，尺寸上限为 256 像素。遇到应用专用指针时会暂时改用透明浮层。'
+      : 'macOS 仅在喵步试玩区内使用原生合成光标。在其他应用中，鼠标绘制保留系统指针，用小浮层贴着指针显示小猫。';
     return [makeSection('鼠标设置',config,note), buildYarnStudio(yarn), ...buildToyOptions(s)];
   }
 
   function buildToyOptions(s) {
-    const toys=[toggleRow('toys_enabled','桌面玩具','按住球可以连续推行。停稳后松开放下，快速甩动再松开抛球。',renderCurrentPage)];
+    const toys=[toggleRow('toys_enabled','桌面玩具','拖球时小猫正常跟随，按住停稳后搭爪。快速甩动再松手可以抛球。',renderCurrentPage)];
     if(s.toys_enabled) {
       toys.push(
         sliderRow('toy_count','玩具数量',1,24,1,'个',{integer:true}),
         toggleRow('toy_mixed','混合球款','按毛线球、网球和足球的顺序摆放。关闭后使用当前球款。'),
         sliderRow('toy_inertia','滚动惯性',0.3,3,0.05,'倍',{hint:'数值越大，松开后滚得越远。'}),
-        toggleRow('toy_fetch','抛球巡回','快速甩球后松手，小猫立即追球，捡到后推回松手的位置。', renderCurrentPage),
+        toggleRow('toy_fetch','抛球巡回','仅在暂停跟随后生效。小猫会追球，再把球送回松手的位置。', renderCurrentPage),
         toggleRow('toy_autoplay','小猫自己玩','暂停跟随后，小猫会自己挑球，也可能邀请你一起玩。', renderCurrentPage),
-        toggleRow('follow_enabled','跟随鼠标','关掉跟随即可让猫自己玩。恢复跟随后仍保留桌面上的球。',()=>renderCurrentPage())
+        toggleRow('follow_enabled','跟随鼠标','两种绘制方式都可以跟随。开启跟随时，小猫不会自主巡回或玩球。',()=>renderCurrentPage())
       );
     }
     const toysBlock=makeSection('桌面玩具',toys,s.toys_enabled?'暂停跟随后，点击猫和球不会穿透。跟随模式下点击会传给下方窗口。':'');
@@ -3105,7 +3105,7 @@
       }),
       sliderRow('toy_hunt_rounds','每轮扑抓次数',1,6,1,'次',{integer:true,hint:'开启随机次数时，这是每轮上限。'}),
       sliderRow('toy_miss_chance','飞扑失误概率',0,100,1,'%',{
-        integer:true,toggleKey:'toy_miss',hint:'没按稳时球会弹开。落点线条由「拍击特效」控制。'
+        integer:true,toggleKey:'toy_miss',hint:'爪子碰到球但没按稳时，球会弹开。球面上的线条由「拍击特效」控制。'
       }),
       sliderRow('toy_tidy_weight','把球收好',0,100,1,'权重',{
         integer:true,toggleKey:'toy_tidy',hint:'放两个以上的球时，偶尔会把它们逐个推到角落。'

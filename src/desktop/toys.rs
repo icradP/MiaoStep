@@ -4,6 +4,7 @@
 use super::{Input, layout::DisplayRect};
 mod behavior;
 mod board;
+mod contact;
 mod depth;
 mod mood;
 mod rally;
@@ -309,6 +310,7 @@ impl Action {
 #[derive(Default)]
 pub(crate) struct World {
     pub balls: Vec<Toy>,
+    contact: contact::Contact,
     pub(super) action: Option<Action>,
     pub(super) epoch: u32,
     behavior: Behavior,
@@ -320,6 +322,7 @@ pub(crate) struct World {
     last_game: Option<Game>,
     pub(super) portal: Option<super::portal::Portal>,
     previous: Option<(Vec2, Vec2)>,
+    cursor_ball: Option<Vec2>,
     phase: Phase,
     grab: Option<Grab>,
     down_edge: Option<Vec2>,
@@ -356,8 +359,10 @@ impl World {
         self.reset_tracking();
     }
     pub fn reset_tracking(&mut self) {
+        self.contact = Default::default();
         self.pending = None;
         self.previous = None;
+        self.cursor_ball = None;
         self.grab = None;
         self.protected = None;
         self.down = false;
@@ -469,6 +474,19 @@ impl World {
     pub(super) fn pending_tap(&self) -> bool {
         self.grab.as_ref().is_some_and(|g| g.tap.is_some())
     }
+    pub(super) fn queued_ball_press(&self) -> bool {
+        self.down_edge
+            .is_some_and(|point| self.balls.iter().any(|b| b.contains(point)))
+    }
+    pub(super) fn waiting_for_paw(&self) -> bool {
+        self.contact.waiting_ball().is_some()
+    }
+
+    pub(super) fn hand_moving(&self) -> bool {
+        self.grab
+            .as_ref()
+            .is_some_and(|g| g.tap.is_none() && g.travel > 0.5 && g.quiet < 0.15)
+    }
 
     fn control(
         &mut self,
@@ -502,10 +520,12 @@ impl World {
                 || cfg.follow_enabled
                     && (!self.fetching || (point - start).length_squared() > 0.01))
             && board.inside(if pressed.is_some() { start } else { point })
-            && let Some(index) = (if cfg.follow_enabled {
+            && let Some(index) = (if cfg.follow_enabled && !cfg.yarn() {
                 nearest(&self.balls, start, release)
-            } else {
+            } else if !self.down {
                 self.balls.iter().position(|b| b.contains(start))
+            } else {
+                None
             })
             && !(self.fetching
                 && self
@@ -515,6 +535,7 @@ impl World {
                 && self.balls[index].velocity.length() > 145.)
         {
             let b = &self.balls[index];
+            self.contact.cancel_tap();
             // Preserve the initial grab location. A swept acquisition takes
             // the point of impact instead of a stale frame's displacement.
             let delta = b.pos - vec2(0., b.lift) - start;
@@ -547,6 +568,9 @@ impl World {
                 grab.time += dt;
                 grab.classify(point, cfg);
                 grab.move_to(b, point, board, dt);
+                if cfg.follow_enabled && grab.travel >= cfg.move_px.clamp(1., 4.) {
+                    grab.tap = None;
+                }
                 return;
             }
             grab.classify(release, cfg);
@@ -562,15 +586,12 @@ impl World {
                 grab.throw_velocity(b.radius)
             };
             self.grab = None;
-            self.balls[index].velocity = if let Some(heading) = tap {
-                // Use the projected facing direction at contact. Jitter
-                // only the bearing, never the strength of the swat.
-                let angle = (heading.cos() * GROUND_Y).atan2(heading.sin())
-                    + (2. * self.next() - 1.) * std::f32::consts::FRAC_PI_6;
-                vec2(angle.cos(), angle.sin()) * 420.
-            } else {
-                launch
-            };
+            // Mouse-up distinguishes a tap from a drag. Only a rendered
+            // paw can give a tapped ball its impulse.
+            self.balls[index].velocity = launch;
+            if let Some(heading) = tap {
+                self.contact.arm(index, self.balls[index].pos, heading);
+            }
             if !self.lure.committed() {
                 self.rest(1.8);
             }
@@ -579,7 +600,7 @@ impl World {
             if cfg.toy_fetch
                 && cfg.actions_enabled
                 && self.mood.rest <= 0.
-                && !cfg.attached()
+                && !cfg.follow_enabled
                 && !self.behavior.blocked
                 && launch != Vec2::ZERO
             {
@@ -595,7 +616,7 @@ impl World {
 
     #[cfg(test)]
     fn update(&mut self, cfg: &Settings, i: Input, ground: Vec2, yaw: f32) {
-        self.update_on(cfg, i, ground, yaw, &[]);
+        self.update_on(cfg, i, ground, yaw, &[], Vec2::ZERO);
     }
 
     pub(super) fn update_on(
@@ -605,6 +626,7 @@ impl World {
         ground: Vec2,
         yaw: f32,
         areas: &[DisplayRect],
+        cursor_offset: Vec2,
     ) {
         if !cfg.toys_enabled || !cfg.pet_visible {
             if !self.balls.is_empty() {
@@ -631,6 +653,7 @@ impl World {
         // Crossing an internal seam must preserve the same ball and grab.
         let board = Board::desktop(i, areas);
         self.populate(cfg, i, ground, board);
+        self.contact.advance(cfg, self.balls.len(), dt);
         if cfg.follow_enabled || !cfg.toy_autoplay || !cfg.actions_enabled {
             self.pending = None;
         }
@@ -665,8 +688,13 @@ impl World {
             .advance(cfg, dt, self.phase == Phase::Rest && self.action.is_none());
         self.control(cfg, i, board, dt, point, old_mouse, yaw);
         let held = self.grab.as_ref().map(|g| g.index);
+        // The visible ball is kinematic. Its centre includes clipping
+        // and the platform's arrow offset, independent of display mode.
+        let cursor =
+            (cfg.yarn() && cfg.yarn_collision && held.is_none()).then_some(point + cursor_offset);
+        let previous = std::mem::replace(&mut self.cursor_ball, cursor);
         let protected = self.protected.map(|p| p.0);
-        let controlled = held.or_else(|| {
+        let controlled = held.or_else(|| self.contact.waiting_ball()).or_else(|| {
             (matches!(
                 self.phase,
                 Phase::Hook
@@ -696,7 +724,7 @@ impl World {
                 // it. Do not spend the same input again as a cat impact.
                 let hover = (point - b.pos).length() < b.radius + i.points * 0.18;
                 if cfg.follow_enabled
-                    && !self.fetching
+                    && !cfg.yarn()
                     && !self.down
                     && !hover
                     && Some(index) != protected
@@ -705,6 +733,18 @@ impl World {
                     b.kick(old_cat.lerp(ground, u), velocity, i.points * 0.12);
                 }
                 b.step(dt / steps as f32, board, 2.65 / cfg.toy_inertia);
+                if let Some(to) = cursor
+                    && Some(index) != protected
+                {
+                    let from = previous.unwrap_or(to);
+                    b.cursor_contact(
+                        from.lerp(to, (tick - 1) as f32 / steps as f32),
+                        from.lerp(to, u),
+                        cfg.collision(i.points),
+                        dt / steps as f32,
+                        board,
+                    );
+                }
                 if !cfg.follow_enabled
                     && !self.behavior.carried
                     && (self.action.is_none() || self.which != index)
@@ -759,12 +799,13 @@ impl World {
             }
         } else if held.is_none()
             && cfg.actions_enabled
+            && !cfg.follow_enabled
             && !self.behavior.blocked
             && board.inside(ground)
             && if self.fetching {
-                cfg.toy_fetch && !cfg.attached()
+                cfg.toy_fetch
             } else {
-                !cfg.follow_enabled && cfg.toy_autoplay
+                cfg.toy_autoplay
             }
         {
             self.play(dt, ground, yaw, i.points, board, point, cfg);
@@ -808,22 +849,7 @@ impl World {
     }
 
     pub fn moving(&self) -> bool {
-        self.moving
-    }
-
-    pub(super) fn paint_impact(&self, pixels: &mut [u32], n: usize, render: &Renderer) {
-        if self.solo.impact > 0.
-            && let Some(action) = self.action
-            && let Some(hit) = render.strike
-        {
-            crate::fx::paw_contact(
-                pixels,
-                n,
-                hit,
-                render.forepaws,
-                (self.solo.impact, action.yaw),
-            );
-        }
+        self.moving || self.contact.active()
     }
 }
 
@@ -1664,6 +1690,7 @@ mod tests {
     #[test]
     fn a_second_press_before_the_next_paint_cannot_drag_the_throw_to_a_new_app() {
         let mut cfg = config();
+        cfg.follow_enabled = false;
         cfg.toy_count = 1;
         cfg.toy_autoplay = false;
         let mut w = world(&cfg);
@@ -1781,9 +1808,9 @@ mod tests {
 
     #[test]
     fn unrelated_mouse_edges_during_a_throw_never_cancel_retrieval() {
-        for following in [false, true] {
+        for cursor_mode in [false, true] {
             let mut p = player();
-            p.scene.motion.settings.follow_enabled = following;
+            p.scene.motion.settings.cursor_mode = cursor_mode;
             p.scene.motion.settings.toy_autoplay = false;
             p.sample(scene());
             let start = vec2(460., 320.);
@@ -1824,7 +1851,7 @@ mod tests {
                 p.sample(at(dest, 0));
                 assert!(
                     p.toys.fetching && p.toys.held().is_none(),
-                    "{following} {t} {:?}",
+                    "{cursor_mode} {t} {:?}",
                     p.toys.phase
                 );
             }
@@ -1893,6 +1920,38 @@ mod tests {
     }
 
     #[test]
+    fn a_pounce_at_a_vacated_mark_never_hits_or_flashes_on_empty_floor() {
+        let mut p = player();
+        let s = &mut p.scene.motion.settings;
+        s.dash = true;
+        s.toy_hunt_rounds = 1;
+        s.toy_miss = false;
+        s.toy_interest = 0.;
+        p.toys.balls[0].pos = vec2(355., 320.);
+        p.toys.request(crate::panel::ToyRequest::Hunt);
+        for _ in 0..850 {
+            p.sample(scene());
+            if p.toys.phase == Phase::Spring && p.scene.render.lift > 3. {
+                break;
+            }
+        }
+        assert_eq!(p.toys.phase, Phase::Spring);
+        let elsewhere = vec2(820., 120.);
+        p.toys.balls[0].pos = elsewhere;
+        for _ in 0..90 {
+            p.sample(scene());
+            assert!(p.toys.contact.flash.is_none());
+            assert_eq!(p.toys.balls[0].pos, elsewhere);
+            assert_eq!(p.toys.balls[0].velocity, Vec2::ZERO);
+            if p.toys.phase != Phase::Spring {
+                break;
+            }
+        }
+        assert_eq!(p.toys.phase, Phase::Watch);
+        assert!(p.toys.solo.escaped);
+    }
+
+    #[test]
     fn a_missed_pounce_hits_the_fixed_mark_once_and_deflects_the_toy() {
         for (miss, fx) in [(true, true), (true, false), (false, true)] {
             let mut p = player();
@@ -1912,13 +1971,31 @@ mod tests {
             for _ in 0..1950 {
                 let phase = p.toys.phase;
                 let last = p.toys.solo.landed;
-                let previous = p.toys.solo.impact;
-                p.sample(scene());
+                let frame = p.sample(scene());
                 let w = &p.toys;
-                if w.solo.impact > previous {
+                if let Some(flash) = w.contact.flash.filter(|f| f.strength == 1.) {
                     flashes += 1;
-                    let mut ink = vec![0; 112 * 112];
-                    w.paint_impact(&mut ink, 112, &p.scene.render);
+                    assert!(!last && w.solo.landed);
+                    assert_eq!(flash.index, 0);
+                    let origin = vec2(frame.x + scene().x, frame.y + scene().y);
+                    let gap = p
+                        .scene
+                        .render
+                        .forepaws
+                        .into_iter()
+                        .map(|(x, y)| (origin + vec2(x, y) - w.solo.mark).length())
+                        .fold(f32::MAX, f32::min);
+                    assert!(gap <= w.balls[0].radius + 3., "pounce hit at {gap}");
+                    let b = &w.balls[0];
+                    assert!(flash.normal.length() > 0.99);
+                    let mut ink = vec![0; b.art.side * b.art.side];
+                    crate::fx::toy_contact(
+                        &mut ink,
+                        b.art.side,
+                        b.radius,
+                        flash.normal,
+                        flash.strength,
+                    );
                     assert!(ink.iter().any(|px| *px != 0));
                 }
                 if phase == Phase::Spring && w.solo.landed {
@@ -1976,10 +2053,10 @@ mod tests {
 
     #[test]
     fn a_throw_starts_the_chase_at_release_even_with_a_long_watch_setting() {
-        for follow in [false, true] {
+        for cursor_mode in [false, true] {
             let mut p = player();
             let s = &mut p.scene.motion.settings;
-            s.follow_enabled = follow;
+            s.cursor_mode = cursor_mode;
             s.toy_autoplay = false;
             s.toy_tease = false;
             s.toy_watch = true;
@@ -2317,37 +2394,73 @@ mod tests {
         cfg.toy_count = 1;
         cfg.follow_enabled = true;
         cfg.toy_fetch = true;
-        let mut w = world(&cfg);
+        cfg.cursor = "native".to_string();
+        cfg.cursor_collision = false;
         let pos = vec2(460., 320.);
         let mut low = 1f32;
         let mut high = -1f32;
         for k in 0..48 {
             let yaw = k as f32 * std::f32::consts::TAU / 8.;
-            w.balls[0].pos = pos;
-            w.balls[0].velocity = Vec2::ZERO;
-            let mut press = at(pos, 1 << (k % 3));
+            let mut p = Pet::new();
+            p.scene.motion.settings = cfg.clone();
+            p.scene.motion.settings.impact_fx = k % 4 != 3;
+            p.sync_tracking();
+            let sample = Input {
+                skin: (k % 3) as u32,
+                ..at(pos, 0)
+            };
+            p.sample(sample);
+            p.toys.random = 0x9e3779b97f4a7c15u64.wrapping_mul((k + 13) as u64);
+            p.toys.balls[0].pos = pos;
+            let mut press = Input {
+                buttons: 1 << (k % 3),
+                ..sample
+            };
+            p.scene.motion.step_around_heel(yaw, yaw);
             if k % 2 == 0 {
                 press.paint = 0;
-                w.update(&cfg, press, pos, yaw);
-                w.update(
-                    &cfg,
-                    Input {
-                        buttons: 0,
-                        ..press
-                    },
-                    pos,
-                    yaw,
-                );
+                p.sample(press);
+                p.sample(Input {
+                    buttons: 0,
+                    ..press
+                });
+                p.scene.motion.step_around_heel(yaw, yaw);
             } else {
                 for _ in 0..1 + k % 6 {
-                    w.update(&cfg, press, pos, yaw);
+                    p.sample(press);
                 }
             }
-            w.update(&cfg, at(pos, 0), pos, yaw);
-            let velocity = w.balls[0].velocity;
+            let mut velocity = Vec2::ZERO;
+            for tick in 0..60 {
+                let frame = p.sample(sample);
+                let b = &p.toys.balls[0];
+                if tick == 0 {
+                    assert_eq!(b.pos, pos, "kick on mouse up {k}");
+                }
+                if b.velocity == Vec2::ZERO {
+                    assert!(p.toys.contact.flash.is_none());
+                    assert_eq!(b.pos, pos);
+                    continue;
+                }
+                velocity = b.velocity;
+                let hit = p.scene.render.strike.expect("must be a rendered strike");
+                let origin = pos + vec2(frame.x, frame.y);
+                let gap = p
+                    .scene
+                    .render
+                    .forepaws
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| hit.mask & (1 << j) != 0)
+                    .map(|(_, &(x, y))| (origin + vec2(x, y) - pos).length())
+                    .fold(f32::MAX, f32::min);
+                assert!(hit.reach > 0. && gap <= b.radius + 4., "{k} gap={gap}");
+                assert_eq!(p.toys.contact.flash.is_some(), k % 4 != 3);
+                break;
+            }
             let forward = vec2(yaw.sin(), yaw.cos() * GROUND_Y);
             let angle = wrap(velocity.y.atan2(velocity.x) - forward.y.atan2(forward.x));
-            let expected = 420. * (-2.65 * scene().dt / cfg.toy_inertia).exp();
+            let expected = 420.;
             assert!(
                 (velocity.length() - expected).abs() < 0.01,
                 "{k} {velocity:?}"
@@ -2355,11 +2468,12 @@ mod tests {
             assert!(angle.abs() <= std::f32::consts::FRAC_PI_6 + 0.0001);
             low = low.min(angle);
             high = high.max(angle);
-            assert!(!w.fetching && w.held().is_none());
-            w.update(&cfg, at(pos, 0), pos, yaw);
-            assert!(w.balls[0].velocity.length() < velocity.length());
+            assert!(!p.toys.fetching && p.toys.held().is_none());
+            p.sample(sample);
+            assert!(p.toys.balls[0].velocity.length() < velocity.length());
         }
         assert!(low < -0.20 && high > 0.20);
+        let mut w = world(&cfg);
         for (follow, ticks) in [(true, 40), (false, 3)] {
             cfg.follow_enabled = follow;
             w.balls[0].pos = pos;
@@ -2467,7 +2581,7 @@ mod tests {
     }
 
     #[test]
-    fn a_moving_grip_reaches_the_near_face_on_all_eight_bearings() {
+    fn all_eight_drags_free_the_legs_and_only_plant_the_pads_after_stopping() {
         for bearing in 1..=8 {
             let mut pet = Pet::new();
             let cfg = &mut pet.scene.motion.settings;
@@ -2480,10 +2594,14 @@ mod tests {
             let p = vec2(460., 320.);
             pet.toys.balls[0].pos = p;
             let axis = crate::settings::direction(bearing).unwrap();
-            for t in 0..96 {
-                let input = at(p + axis * (t as f32 - 41.).max(0.) * 2.8, 1);
+            for t in 0..185 {
+                let input = at(p + axis * (t as f32 - 41.).clamp(0., 54.) * 2.8, 1);
                 let f = pet.sample(input);
-                if t > 91 {
+                if (62..94).contains(&t) {
+                    assert!(pet.following_hand && pet.scene.render.paw_support < 0.01);
+                    assert!(!pet.scene.motion.is_dragging());
+                }
+                if t > 180 {
                     let (center, r) = pet.toys.held().unwrap();
                     assert_eq!(center, vec2(input.x, input.y));
                     let skin = &pet.scene.render;
@@ -2494,15 +2612,6 @@ mod tests {
                             (contact.length() - r).abs() < 0.15 * r,
                             "{bearing} {contact:?}"
                         );
-                        if bearing == 7 {
-                            assert!(
-                                contact.y > 0. && skin.head_pos.1 + f.y > 1.4 * r,
-                                "upward {contact:?}, head {}, r {r}, pitch {}, heading {}",
-                                skin.head_pos.1 + f.y,
-                                skin.drag_view,
-                                pet.scene.motion.heading()
-                            );
-                        }
                     }
                 }
             }
@@ -2545,21 +2654,159 @@ mod tests {
     }
 
     #[test]
-    fn fetch_after_a_throw_works_while_following_or_parked_and_can_repeat() {
-        for follow in [true, false] {
+    fn a_manual_ball_drag_uses_the_same_travel_and_turns_as_an_empty_pointer() {
+        for cursor_mode in [false, true] {
+            let mut reference = Pet::new();
+            let mut p = Pet::new();
+            for pet in [&mut reference, &mut p] {
+                let s = &mut pet.scene.motion.settings;
+                s.cursor_mode = cursor_mode;
+                s.follow_enabled = true;
+                s.toys_enabled = true;
+                s.toy_count = 1;
+                s.cursor = "native".into();
+                s.cursor_collision = false;
+                s.follow_gap = 48.;
+                s.follow_ms = 85;
+                s.follow_speed = 0.7;
+                s.toy_autoplay = true;
+                s.toy_fetch = true;
+                pet.sync_tracking();
+                for _ in 0..32 {
+                    pet.sample(scene());
+                }
+            }
+            let start = vec2(460., 320.);
+            p.toys.balls[0].pos = start;
+            reference.toys.balls[0].pos = vec2(80., 80.);
+            // The first move can arrive between two painted samples.
+            p.sample(Input {
+                paint: 0,
+                ..at(start, 1)
+            });
+            reference.sample(Input {
+                paint: 0,
+                ..at(start, 0)
+            });
+            let mut pos = start;
+            let mut max_delta = 0f32;
+            let mut max_turn = 0f32;
+            for t in 0..260 {
+                pos += match t {
+                    0..=49 => vec2(5., 0.),
+                    50..=139 => vec2(-5., 1.1),
+                    140..=199 => vec2(1., -3.),
+                    _ => vec2(1.5, 0.4),
+                };
+                p.sample(at(pos, 1));
+                reference.sample(at(pos, 0));
+                assert!(p.toys.held().is_some() && !p.toys.fetching);
+                if t > 8 {
+                    max_delta = max_delta
+                        .max((reference.last_ground.unwrap() - p.last_ground.unwrap()).length());
+                    max_turn = max_turn.max(
+                        wrap(reference.scene.motion.heading() - p.scene.motion.heading()).abs(),
+                    );
+                    assert!(!p.scene.motion.is_dragging() && p.scene.render.paw_support < 0.01);
+                }
+            }
+            assert!(
+                max_delta < 2. && max_turn < 0.07,
+                "{cursor_mode} {max_delta} {max_turn}"
+            );
+        }
+    }
+
+    #[test]
+    fn following_never_fetches_or_chooses_an_autonomous_round() {
+        for cursor_mode in [false, true] {
+            let mut p = Pet::new();
+            let s = &mut p.scene.motion.settings;
+            s.cursor_mode = cursor_mode;
+            s.follow_enabled = true;
+            s.toys_enabled = true;
+            s.toy_count = 1;
+            s.toy_autoplay = true;
+            s.toy_interest = 100.;
+            s.toy_tease = true;
+            s.toy_fetch = true;
+            s.toy_idle_s = 1.;
+            p.sync_tracking();
+            p.sample(scene());
+            let start = vec2(460., 320.);
+            p.toys.balls[0].pos = start;
+            for tick in 0..14 {
+                p.sample(at(start + vec2(tick as f32 * 10., 0.), 1));
+                assert!(p.toys.action.is_none());
+            }
+            let release = start + vec2(130., 0.);
+            p.sample(at(release, 0));
+            assert!(p.toys.balls[0].velocity.x > 220.);
+            for tick in 0..191 {
+                p.sample(at(release - vec2((tick as f32 * 9.).min(400.), 0.), 0));
+                assert!(!p.toys.fetching && p.toys.action.is_none() && p.toys.phase == Phase::Rest);
+                assert!(p.toys.take_invitation().is_none());
+            }
+            assert!(p.last_ground.unwrap().x < 300.);
+        }
+    }
+
+    #[test]
+    fn the_cursor_ball_sweeps_free_toys_only_when_collision_is_on() {
+        for mode in [false, true] {
+            for enabled in [false, true] {
+                for keep_arrow in [false, true] {
+                    let mut pet = Pet::new();
+                    let s = &mut pet.scene.motion.settings;
+                    s.cursor_mode = mode;
+                    s.follow_enabled = true;
+                    s.cursor = "yarn".into();
+                    s.toys_enabled = true;
+                    s.toy_count = 1;
+                    s.yarn_collision = enabled;
+                    s.toy_autoplay = false;
+                    pet.sync_tracking();
+                    pet.pointer.keep_arrow = keep_arrow;
+                    let start = vec2(230., 320.);
+                    pet.sample(at(start, 0));
+                    let ball = vec2(435., 320.) + pet.pointer.center;
+                    pet.toys.balls[0].pos = ball;
+                    pet.sample(at(vec2(627., 320.), 0));
+                    let b = &pet.toys.balls[0];
+                    if enabled {
+                        assert!(
+                            b.velocity.x > 150. && b.velocity.x < 540. && b.velocity.y.abs() < 0.01,
+                            "{mode} {keep_arrow} {:?}",
+                            b.velocity
+                        );
+                    } else {
+                        assert_eq!(b.velocity, Vec2::ZERO);
+                        assert_eq!(b.pos, ball);
+                    }
+                    pet.sample(at(vec2(627., 320.), 0));
+                    assert_eq!(pet.toys.balls[0].pos.x > ball.x, enabled);
+                    assert!(pet.toys.held().is_none() && !pet.toys.fetching);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_parked_pet_retrieves_throws_in_either_presentation_mode() {
+        for cursor_mode in [true, false] {
             let mut pet = Pet::new();
             let cfg = &mut pet.scene.motion.settings;
             cfg.toy_random = false;
             cfg.toys_enabled = true;
             cfg.toy_count = 1;
             cfg.toy_fetch = true;
-            cfg.follow_enabled = follow;
-            cfg.cursor_mode = false;
+            cfg.follow_enabled = false;
+            cfg.cursor_mode = cursor_mode;
             cfg.toy_autoplay = false;
             cfg.toy_wait_s = 1.;
             cfg.toy_tries = 1;
             cfg.cursor = "native".into();
-            cfg.toy_inertia = if follow { 1. } else { 3. };
+            cfg.toy_inertia = if cursor_mode { 1. } else { 3. };
             pet.sync_tracking();
             pet.sample(scene());
             pet.toys.balls[0].pos = vec2(460., 320.);
@@ -2578,7 +2825,7 @@ mod tests {
                     let ground = pet.last_ground.unwrap();
                     assert!(
                         (ground - last).length() < 8.,
-                        "{follow} frame {t} {:?} {last:?} {ground:?}",
+                        "{cursor_mode} frame {t} {:?} {last:?} {ground:?}",
                         pet.toys.phase
                     );
                     last = ground;
@@ -2594,7 +2841,7 @@ mod tests {
                         && pet.toys.phase == Phase::Offer
                         && gap < 3. * b.radius
                         && gap > b.radius,
-                    "{follow} {:?} {gap} {carry}",
+                    "{cursor_mode} {:?} {gap} {carry}",
                     pet.toys.phase
                 );
                 if dir.x < 0. {
@@ -2603,7 +2850,7 @@ mod tests {
                         let ground = pet.last_ground.unwrap();
                         assert!(
                             (ground - last).length() < 11.,
-                            "end of fetch {follow} {t} {last:?} {ground:?}"
+                            "end of fetch {cursor_mode} {t} {last:?} {ground:?}"
                         );
                         last = ground;
                     }

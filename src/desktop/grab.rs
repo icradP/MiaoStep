@@ -19,6 +19,15 @@ pub(super) struct Approach {
 }
 
 impl Approach {
+    pub fn release(&mut self) {
+        // Preserve only the previous stride budget until the free path
+        // catches up to the last visible hold. No extended drag timer.
+        self.settle = 0.;
+        self.contact = 0.;
+        self.holding = false;
+        self.anchor = None;
+    }
+
     // At overlap the visible feet are a better starting point than the
     // cursor hotspot. Let the first step grow from that exact position.
     pub fn transfer(

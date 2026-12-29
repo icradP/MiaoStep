@@ -187,7 +187,9 @@ impl Scene {
         };
         self.sleep_letters += (letters - self.sleep_letters) * (1. - (-dt * 17.).exp());
         let sit_at = self.motion.sit_at();
-        let can_sit = cfg.sit && self.motion.rest_visible() && fx.loading < 0.01;
+        let can_sit = cfg.sit
+            && self.motion.rest_visible()
+            && (self.motion.desktop_overlay || fx.loading < 0.01);
         let until = self.motion.seated_until();
         if cat.style == cat::Style::Columbia {
             // Change only her joints. Steering and the planted paws keep the
@@ -276,10 +278,10 @@ impl Scene {
     }
     fn paint_frame_into(&mut self, pix: &mut Vec<u32>, state: (pose::Pose, f32, f32), n: usize) {
         self.paint_body_into(pix, state, n);
-        self.paint_overlays(pix, n);
+        self.paint_overlays(pix, n, true);
     }
 
-    fn paint_overlays(&mut self, pix: &mut [u32], n: usize) {
+    fn paint_overlays(&mut self, pix: &mut [u32], n: usize, pointer_impact: bool) {
         let (amount, time) = self.dream();
         if amount > 0.01 {
             let (x, y) = self.render.head_pos;
@@ -295,7 +297,7 @@ impl Scene {
                 0.,
             );
         }
-        if let Some(impact) = self.motion.contact() {
+        if pointer_impact && let Some(impact) = self.motion.contact() {
             if let Some(hit) = self.render.strike {
                 fx::paw_contact(pix, n, hit, self.render.forepaws, impact);
             } else {
@@ -410,7 +412,9 @@ impl Scene {
         let mut overlay = fx;
         // Floating letters get their own path once the body has been placed.
         overlay.sleep = 0.;
-        if let Some(voice) = self.message() {
+        if !self.motion.desktop_overlay
+            && let Some(voice) = self.message()
+        {
             overlay.loading *= 1. - voice.amount;
         }
         overlay.meow = 0.;

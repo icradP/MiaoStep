@@ -156,7 +156,6 @@ pub(super) struct Solo {
     pub landed: bool,
     pub escaped: bool,
     pub mark: Vec2,
-    pub impact: f32,
     pub game: Option<Game>,
     rack: Option<Rack>,
     pub remaining: u8,

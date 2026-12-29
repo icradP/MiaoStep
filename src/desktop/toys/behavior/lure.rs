@@ -39,7 +39,7 @@ pub(in crate::desktop::toys) struct Lure {
     mark: Vec2,
     from: Vec2,
     landing: Vec2,
-    caught: bool,
+    pub(in crate::desktop::toys) caught: bool,
     touched: bool,
     jump: bool,
     duration: f32,
@@ -232,7 +232,6 @@ impl World {
         game.total += dt;
         self.solo.crouch = 0.;
         self.solo.wiggle = 0.;
-        self.solo.impact = (self.solo.impact - dt * 1000. / cfg.impact_ms).max(0.);
         let out_of_time = game.total >= cfg.toy_tease_seconds.min(game.patience);
         if game.attempts > 0 && out_of_time && matches!(game.stage, Stage::Look | Stage::Travel) {
             game.enter(Stage::Sit);
@@ -412,16 +411,12 @@ impl World {
                     done = progress >= 1.;
                 }
                 reach = smooth((progress - 0.42) / 0.58);
+                if reach > 0. && !game.touched && !game.caught {
+                    self.contact.probe = Some(contact::Probe::Lure);
+                }
                 if progress >= 1. && !game.touched {
                     game.touched = true;
                     game.attempts += 1;
-                    let pad = game.landing
-                        - crate::yarn::stance(self.yaw, radius, n, smooth(-self.yaw.cos()));
-                    game.caught = (point - game.mark).length() < radius * 1.35
-                        && (point - pad).length() < radius * 1.6;
-                    if cfg.strike_enabled && cfg.impact_fx {
-                        self.solo.impact = 1.;
-                    }
                 }
                 if done {
                     brain.flight = None;

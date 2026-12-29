@@ -787,6 +787,8 @@ pub struct Motion {
     drag_mix: f32,
     drag_rebound: f32,
     pending: VecDeque<Press>,
+    pub(crate) toy_windup: bool,
+    pub(crate) swing_id: u32,
     repeat_tap: bool,
     source: u8,
     fresh_press: bool,
@@ -801,6 +803,9 @@ pub struct Motion {
     on_caret: bool,
     text_press: bool,
     loading: bool,
+    // On the desktop the busy cursor is a head cue over the current
+    // animation. Only the standalone pose preview owns the seated pose.
+    thinking: bool,
     edge: Vec2,
     top_side: f32,
     pub(crate) next_rim_right: Option<bool>,
@@ -899,6 +904,8 @@ impl Motion {
             pending: VecDeque::with_capacity(3),
             repeat_tap: false,
             source: 0,
+            toy_windup: false,
+            swing_id: 0,
             fresh_press: false,
             press_after_wheel: false,
             held_anchor: false,
@@ -909,6 +916,7 @@ impl Motion {
             on_caret: false,
             text_press: false,
             loading: false,
+            thinking: false,
             edge: Vec2::ZERO,
             top_side: -1.,
             next_rim_right: None,
@@ -1059,7 +1067,9 @@ impl Motion {
         // Disabling text avoidance must not turn a selection into a file drag.
         self.on_caret = text;
         self.text = text && self.settings.text;
-        self.loading = loading && self.settings.loading;
+        let busy = loading && self.settings.loading;
+        self.loading = busy && !self.desktop_overlay;
+        self.thinking = busy && self.desktop_overlay;
         self.edge = vec2(edge_x.clamp(-1., 1.), edge_y.clamp(-1., 1.));
         // Leave space to the right of the ring by default, and mirror
         // near the right corner. A dead band avoids alternating forepaws.
@@ -1120,6 +1130,7 @@ impl Motion {
             return;
         };
         self.source = press.source;
+        self.swing_id = self.swing_id.wrapping_add(1);
         self.paw = press.source.min(3);
         self.repeat_tap = press.repeat;
         self.strike_aim = Some(self.yaw);
@@ -1286,6 +1297,49 @@ impl Motion {
         self.paw = 0;
         self.strike_aim = None;
         self.effects.hold = 0.;
+        self.effects.impact = 0.;
+    }
+
+    // The player owns the toy while it is moving. Cancel only the input
+    // gesture, preserving normal gait, pursuit, braking and turn clocks.
+    pub(crate) fn follow_hand(&mut self) {
+        self.cancel_strike();
+        self.buttons = 0;
+        self.press_time = 0.;
+        self.strike_origin = None;
+        self.moving_press = false;
+        self.drag = Vec2::ZERO;
+        self.dragging = false;
+        self.released_drag = None;
+        self.text_press = false;
+        self.drag_turn = Default::default();
+        self.hold = Default::default();
+        self.push = Default::default();
+        self.drag_mix = 0.;
+        self.drag_rebound = 0.;
+        self.effects.drag = 0.;
+        self.speech.interrupt_click();
+    }
+
+    pub(crate) fn rest_on_ball(&mut self, buttons: u8) {
+        if !self.settings.hold || !self.settings.accepts_buttons(buttons) {
+            return;
+        }
+        self.buttons = buttons;
+        self.source = if buttons & 3 == 3 && self.settings.chord {
+            3
+        } else if buttons & 1 != 0 && self.settings.left_click {
+            1
+        } else if buttons & 2 != 0 && self.settings.right_click {
+            2
+        } else {
+            4
+        };
+        self.press_time = self.settings.hold_delay;
+        self.paw = 3;
+        self.held_anchor = true;
+        self.tap = PLANTED;
+        self.hold_stretch = 0.;
         self.effects.impact = 0.;
     }
 
@@ -1929,6 +1983,7 @@ impl Motion {
             && let Some(press) = self.pending.pop_front()
         {
             self.source = press.source;
+            self.swing_id = self.swing_id.wrapping_add(1);
             self.repeat_tap = press.repeat;
             self.paw = press.source.min(3);
             self.hold_stretch = 0.;
@@ -1976,6 +2031,11 @@ impl Motion {
                 recovery = recovery.min((PLANTED - CONTACT) * 30.);
             }
             let mut next = old + windup * rate + (dt - windup) * recovery;
+            // Keep a possible long hold above the sphere until the hand
+            // commits to a push or releases into the downstroke.
+            if self.toy_windup && bound && old < CONTACT {
+                next = next.min(0.29);
+            }
             if bound && cfg.hold && old <= PLANTED {
                 next = next.min(PLANTED);
                 self.held_anchor = self.press_time >= cfg.hold_delay && next >= CONTACT;
@@ -2064,7 +2124,9 @@ impl Motion {
         );
         follow(
             &mut fx.loading,
-            if self.loading && buttons == 0 && self.tap >= 1. && self.fall == 0. {
+            if self.thinking {
+                1.
+            } else if self.loading && buttons == 0 && self.tap >= 1. && self.fall == 0. {
                 free
             } else {
                 0.
@@ -2933,7 +2995,7 @@ impl Motion {
             p.look.y -= 0.62 * lean;
             p.tail_curl_up += 0.17 * (t * 4.).sin() * lean;
         }
-        if fx.loading > 0. {
+        if fx.loading > 0. && !self.desktop_overlay {
             let mut watch = pose::sit(1.);
             watch.head_roll += 0.17 * (2.6 * t).sin();
             watch.head_pitch -= 0.115;

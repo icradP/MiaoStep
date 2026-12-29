@@ -4,6 +4,56 @@
 use super::*;
 
 impl Toy {
+    /// Sweep the cursor sphere across this physics step. A fast mouse can
+    /// cross an entire toy between frames. Resolve the first contact, not
+    /// the far side of the ball, and never move the system cursor.
+    pub(super) fn cursor_contact(
+        &mut self,
+        from: Vec2,
+        to: Vec2,
+        radius: f32,
+        dt: f32,
+        board: Board,
+    ) {
+        if radius <= 0. {
+            return;
+        }
+        let span = to - from;
+        let start = self.pos - from;
+        let gap = radius + self.radius;
+        let length = span.length();
+        let dir = span.normalize_or_zero();
+        let along = start.dot(dir);
+        let side = start - dir * along;
+        let chord = gap * gap - side.length_squared();
+        if chord <= 0. {
+            return;
+        }
+        let enter = along - chord.sqrt();
+        if enter > length || along + chord.sqrt() < 0. {
+            return;
+        }
+        let delta = start - dir * enter.max(0.);
+        let normal = if delta.length_squared() > 0.0001 {
+            delta.normalize_or_zero()
+        } else if length > 0. {
+            dir
+        } else {
+            vec2(1., 0.)
+        };
+        // Cap the transferred speed, not the per-step impulse. Resting
+        // contact must not accumulate energy at high pointer speeds.
+        let speed = self.velocity.dot(normal);
+        let approach = (span / dt).dot(normal).min(520.) - speed;
+        if approach > 0. {
+            self.velocity += normal * (approach + (-speed).max(0.) * 0.58);
+        }
+        let overlap = gap - (self.pos - to).dot(normal);
+        if overlap > 0. && (self.pos - to).length() < gap {
+            self.pos = board.limit(self.pos + normal * overlap, self.radius + 2.);
+        }
+    }
+
     pub(super) fn body_contact(&mut self, feet: Vec2, speed: Vec2, n: f32, dt: f32, board: Board) {
         // The ground projects into a shallow ellipse. A ball can pass
         // behind the head without colliding with the face in screen space.
