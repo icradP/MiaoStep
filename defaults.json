@@ -14,6 +14,7 @@
   "pet_visible": true,
   "hotkeys": {},
   "auto_pause": true,
+  "auto_check_updates": true,
   "actions_enabled": true,
   "strike_enabled": true,
   "gaze_enabled": true,

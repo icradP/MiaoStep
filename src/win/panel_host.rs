@@ -87,6 +87,7 @@ pub fn run_standalone() -> Result<(), String> {
             return Ok(());
         }
         let ep = panel::ensure_loopback()?;
+        crate::updates::start(|_| {});
         open_panel_window(&ep.url())?;
         panel::wait_for_standalone_close();
         CloseHandle(mutex);

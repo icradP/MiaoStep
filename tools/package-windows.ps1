@@ -12,7 +12,9 @@ try {
     $target = 'x86_64-pc-windows-msvc'
     # Preserve custom flags and keep local source paths out of panic messages.
     $flags = if ($originalFlags) { $originalFlags -split [char]31 } else { $env:RUSTFLAGS -split '\s+' }
-    $prefixes = @($HOME, $env:CARGO_HOME, $env:RUSTUP_HOME, $metadata.target_directory, $root)
+    $sysroot = rustc --print sysroot
+    if ($LASTEXITCODE -ne 0) { throw "Cannot locate Rust's toolchain" }
+    $prefixes = @($HOME, $env:CARGO_HOME, $env:RUSTUP_HOME, $sysroot, $metadata.target_directory, $root)
     $maps = $prefixes | Where-Object { $_ } | ForEach-Object { "--remap-path-prefix=$_=." }
     $env:CARGO_ENCODED_RUSTFLAGS = (@($flags | Where-Object { $_ }) + @($maps)) -join [char]31
     cargo build --release --locked --target $target

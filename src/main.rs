@@ -24,6 +24,7 @@ mod preview;
 mod raster;
 mod settings;
 mod skins;
+mod updates;
 #[cfg(windows)]
 mod win;
 use cat::Cat;

@@ -4,6 +4,12 @@ import QuartzCore
 
 private weak var sharedDelegate: MiaoStep?
 
+@_cdecl("miaostep_update_available")
+public func miaostepUpdateAvailable(_ tag: UnsafePointer<CChar>) {
+    let version = String(cString: tag)
+    DispatchQueue.main.async { sharedDelegate?.offerUpdate(version) }
+}
+
 @_cdecl("miaostep_notify_settings_changed")
 public func miaostepNotifySettingsChanged() {
     DispatchQueue.main.async {
@@ -197,6 +203,32 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
     private var lastButtons: UInt8 = 0
     private var fps: UInt32 = 120
     private var appliedLinkFps: UInt32 = 0
+    private var updateVersion: String?
+
+    func offerUpdate(_ version: String) {
+        updateVersion = version
+        guard let button = status.button else { return }
+        button.toolTip = "喵步 \(version) 可用，点按菜单查看更新"
+        button.image = NSImage(systemSymbolName: "arrow.down.circle.fill", accessibilityDescription: button.toolTip)
+        status.length = NSStatusItem.variableLength
+        button.imagePosition = .imageLeading
+        button.title = " 喵步有更新"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
+            self?.status.button?.title = ""
+            self?.status.length = NSStatusItem.squareLength
+        }
+    }
+
+    @objc private func showUpdates() {
+        miaostep_show_updates()
+        if let button = status.button {
+            button.title = ""
+            button.image = NSImage(systemSymbolName: "cat.fill", accessibilityDescription: "喵步 MiaoStep")
+            button.toolTip = "喵步 · 左键快捷菜单，右键打开统一面板与 3D 工坊"
+        }
+        status.length = NSStatusItem.squareLength
+        showSettings()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         sharedDelegate = self
@@ -343,6 +375,8 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
                           action: #selector(toggleVisibility), keyEquivalent: "").target = self
         shortcuts.addItem(.separator())
         shortcuts.addItem(withTitle: "设置与 3D 角色工坊…", action: #selector(showSettings), keyEquivalent: ",").target = self
+        let updates = updateVersion.map { "查看喵步 \($0) 更新…" } ?? "检查更新…"
+        shortcuts.addItem(withTitle: updates, action: #selector(showUpdates), keyEquivalent: "").target = self
         shortcuts.addItem(withTitle: "退出喵步", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q").target = NSApp
     }
 

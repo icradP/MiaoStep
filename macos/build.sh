@@ -30,7 +30,9 @@ flags="${CARGO_ENCODED_RUSTFLAGS:-}"
 if [[ -z "$flags" && -n "${RUSTFLAGS:-}" ]]; then
     flags="${RUSTFLAGS// /$'\x1f'}"
 fi
-for prefix in "$HOME" "${CARGO_HOME:-$HOME/.cargo}" "$scratch" "$PWD"; do
+# The Rust toolchain may live on a different volume from Cargo and HOME.
+sysroot="$(rustc --print sysroot)"
+for prefix in "$HOME" "${CARGO_HOME:-$HOME/.cargo}" "$sysroot" "$scratch" "$PWD"; do
     flags="${flags:+$flags$'\x1f'}--remap-path-prefix=$prefix=."
 done
 export CARGO_ENCODED_RUSTFLAGS="$flags"

@@ -33,6 +33,7 @@ pub fn run_panel() -> Result<(), String> {
 
 static CURSOR_STRANDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static PANEL_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static UPDATE_NOTICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn cursor_stranded() -> bool {
     CURSOR_STRANDED.load(std::sync::atomic::Ordering::Acquire)
@@ -394,6 +395,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             }
             TRAY => {
                 match l as u32 {
+                    NIN_BALLOONUSERCLICK => {
+                        PostMessageW(h, CMD, UPDATES, 0);
+                    }
                     WM_LBUTTONUP => {
                         PostMessageW(h, CMD, 1, 0);
                     }
@@ -409,6 +413,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
     }
 }
 const AUTO_SIZE: usize = 13;
+const UPDATES: usize = 18;
 const SIZE_CHOICES: [(usize, u32); 6] =
     [(14, 64), (15, 88), (2, 112), (3, 152), (4, 192), (16, 224)];
 
@@ -455,6 +460,7 @@ fn menu(h: HWND, scene: &Scene, auto: bool) -> usize {
             false,
         );
         add(10, "打开控制面板…", false);
+        add(UPDATES, "检查更新…", false);
         add(0, "", false);
         let names = scene.names();
         for (i, name) in names.iter().enumerate() {
@@ -2009,6 +2015,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
         }
         let result = (|| -> Result<(), String> {
             let mut engine = desktop::live();
+            crate::updates::start(|_| UPDATE_NOTICE.store(true, std::sync::atomic::Ordering::Release));
             let mut frames = CursorFrames::default();
             let mut coordinate_dpi = 0;
             let mut cursor_mode = engine.scene.motion.settings.cursor.clone();
@@ -2037,6 +2044,23 @@ pub fn run(smoke: bool) -> Result<(), String> {
             let mut swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
             let mut msg = MSG::default();
             'frames: loop {
+                if UPDATE_NOTICE.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    let mut notice = NOTIFYICONDATAW {
+                        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                        hWnd: h,
+                        uID: 1,
+                        uFlags: NIF_INFO,
+                        dwInfoFlags: NIIF_INFO,
+                        ..Default::default()
+                    };
+                    for (dst, c) in notice.szInfoTitle.iter_mut().zip("喵步有新版本".encode_utf16()) {
+                        *dst = c;
+                    }
+                    for (dst, c) in notice.szInfo.iter_mut().zip("点击查看 GitHub 正式版并下载更新。".encode_utf16()) {
+                        *dst = c;
+                    }
+                    Shell_NotifyIconW(NIM_MODIFY, &notice);
+                }
                 // Drain bounded batches. High-rate gaming mice must not starve
                 // drawing by filling the thread queue with WM_INPUT messages.
                 for _ in 0..384 {
@@ -2098,7 +2122,10 @@ pub fn run(smoke: bool) -> Result<(), String> {
                                     }
                                     .into();
                                 }
-                                10 => {
+                                10 | UPDATES => {
+                                    if action == UPDATES {
+                                        crate::updates::request_panel();
+                                    }
                                     crate::panel::set_notify_hook(|_| {
                                         PANEL_DIRTY.store(true, std::sync::atomic::Ordering::Release);
                                     });

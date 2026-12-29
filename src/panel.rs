@@ -926,6 +926,23 @@ impl PanelService {
         let req: Req = serde_json::from_str(request_json).map_err(|e| e.to_string())?;
         let a = &req.args;
         match req.cmd.as_str() {
+            "update_status" => Ok(crate::updates::status()),
+            "check_update" => {
+                crate::updates::check(false);
+                Ok(crate::updates::status())
+            }
+            "download_update" => {
+                crate::updates::download()?;
+                Ok(crate::updates::status())
+            }
+            "show_update" => {
+                open_folder_in_os(&crate::updates::folder()?)?;
+                Ok(Value::Null)
+            }
+            "release_page" => {
+                open_folder_in_os(Path::new(crate::updates::RELEASES))?;
+                Ok(Value::Null)
+            }
             "init" => {
                 let clips = atlas::clips_info(&self.settings);
                 Ok(json!({

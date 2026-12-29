@@ -100,6 +100,7 @@ button, input, select, textarea {
 
 /* --- Left Translucent Sidebar (Reference Match) --- */
 .sidebar {
+  min-height: 0;
   background: var(--bg-sidebar-fallback);
   border-right: 1px solid var(--line-hairline);
   display: flex;
@@ -114,6 +115,7 @@ html.is-macos .sidebar {
 }
 
 .nav-list {
+  min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -170,6 +172,7 @@ html.is-macos .sidebar {
 }
 
 .sidebar-bottom {
+  flex: none;
   display: flex;
   flex-direction: column;
   gap: 9px;
@@ -1338,3 +1341,40 @@ textarea.json-editor {
 }
 .clear-key:disabled { visibility: hidden; }
 .key-error { color: var(--danger); }
+
+/* Software updates */
+#updatesNav { gap: 7px; padding-inline: 8px; white-space: nowrap; }
+.update-badge {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-left: auto;
+  background: var(--ink-strong);
+  color: var(--ink-on-strong);
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: 12px;
+}
+.update-hero {
+  display: grid;
+  justify-items: center;
+  text-align: center;
+  padding: 30px 0 38px;
+}
+.update-hero canvas { width: 112px; height: 112px; }
+.update-hero h2 { margin: 8px 0 4px; font-size: 24px; letter-spacing: -0.03em; }
+.update-desc, .update-hint { margin: 4px auto; font-size: 13px; color: var(--text-secondary); }
+.update-hint { max-width: 400px; margin: 12px auto; }
+.update-hero progress { width: 240px; max-width: 100%; margin-top: 14px; accent-color: var(--focus-border); }
+.update-buttons { display: flex; justify-content: center; gap: 10px; margin-top: 18px; }
+@media (max-height: 610px) {
+  .update-hero { padding: 4px 0 18px; }
+  .update-hero canvas { width: 84px; height: 84px; }
+  .nav-item { padding-block: 5px; }
+  .sidebar-bottom { gap: 6px; }
+  .nav-rule { margin-block: 7px; }
+}
+@media (prefers-color-scheme: dark) {
+  .update-buttons .btn { transition: none; }
+}

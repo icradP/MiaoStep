@@ -117,6 +117,7 @@
 
   // --- Metadata Constants ---
   const PAGE_META = {
+    updates: ['软件更新', '检查 GitHub 正式版并下载适合当前系统的更新包。'],
     general: ['角色与常规', '选择或管理桌面猫咪，调整画布尺寸、落地投影、指针样式与分级帧率。'],
     actions: ['动作开关', '开关立即生效。黑洞和飞扑可以分别开启，距离与速度在「动作参数」中调节。'],
     motion: ['动作参数', '分别调节黑洞穿梭、跳跃飞扑、滚轮翻滚和摇晃反应。'],
@@ -2890,6 +2891,101 @@
     requestAnimationFrame(galleryAnimationLoop);
   }
 
+  // The desktop host owns the release source, download URL and output path.
+  let update = { phase: 'idle' };
+  let updateTimer = 0;
+  let updateRequest = 0;
+
+  function displayUpdateInfo() {
+    const badge = $('updateBadge');
+    badge.hidden = !update.latest;
+    badge.textContent = update.phase === 'ready' ? '已下载' : update.latest || '';
+    const card = $('updateStatus');
+    if (!card) return;
+    const { phase, latest, total, received, error } = update;
+    const progress = total ? Math.min(100, Math.floor(100 * received / total)) : 0;
+    const platform = state.platform === 'macos' ? 'macOS 通用版' : 'Windows x64 便携版';
+    const current = '当前版本 v' + state.version + ' · ' + platform;
+    const size = (bytes) => (bytes / 1048576).toFixed(1) + ' MB';
+    const titles = {
+      idle:'检查新版本', checking:'正在检查更新…', current:'已是最新版本',
+      available:'发现新版本 ' + latest, downloading:'正在下载 ' + latest,
+      ready:'更新包已校验', error:latest ? '更新未完成' : '检查失败',
+    };
+    const detail = {
+      idle:current, checking:'正在查询 GitHub Releases，请稍候。', current,
+      available:'从 v' + state.version + ' 更新到 ' + latest + ' · ' + platform + ' · ' + size(total),
+      downloading:size(received) + ' / ' + size(total) + ' · ' + progress + '%',
+      ready:update.file + ' · SHA-256 校验通过',
+      error,
+    };
+    const control = (text, cmd, primary = false) => h('button', {
+      class:'btn ' + (primary ? 'btn-ink' : 'btn-quiet'), type:'button',
+      onClick: () => performUpdate(cmd),
+    }, text);
+    const actions = [];
+    if (phase === 'ready') {
+      actions.push(control('打开所在文件夹', 'show_update', true));
+    } else if (latest && ['available','error'].includes(phase)) {
+      actions.push(control(phase === 'error' ? '重试下载' : '下载更新', 'download_update', true));
+    }
+    if (!['downloading','checking'].includes(phase)) {
+      actions.push(control(phase === 'error' ? '重新检查' : '检查更新', 'check_update', !actions.length));
+    }
+    card.replaceChildren(
+      h('h2', {}, titles[phase]),
+      h('p', {class:'update-desc'}, detail[phase]),
+      ...(phase === 'downloading' ? [h('progress', { value:progress, max:100, 'aria-label':'下载进度' })] : []),
+      ...(phase === 'ready' ? [h('p', {class:'update-hint'}, state.platform === 'macos'
+        ? '退出喵步，解压后将新版应用拖到“应用程序”替换旧版。'
+        : '退出喵步，完整解压到新文件夹。保留旧版的 settings.json 和自定义角色。')] : []),
+      ...(actions.length ? [h('div', {class:'update-buttons'}, ...actions)] : [])
+    );
+  }
+
+  async function performUpdate(cmd = 'update_status') {
+    const request = ++updateRequest;
+    clearTimeout(updateTimer);
+    try {
+      const next = await rpc(cmd);
+      if (!next) return;
+      // Focus and native menu events may arrive together. The first
+      // response owns the one-shot request to navigate to this page.
+      if (next.open) $('updatesNav').click();
+      if (request !== updateRequest) return;
+      const previous = JSON.stringify(update);
+      update = next;
+      if (previous !== JSON.stringify(next)) displayUpdateInfo();
+    } catch (e) {
+      if (cmd !== 'update_status') toast(e.message);
+    } finally {
+      if (request === updateRequest) {
+        const active = ['checking','downloading'].includes(update.phase);
+        updateTimer = setTimeout(() => performUpdate(), active ? 300 : (state.page === 'updates' ? 3000 : 15000));
+      }
+    }
+  }
+
+  function buildUpdatesPage() {
+    const avatar = h('canvas', {width:160, height:160, 'aria-hidden':'true'});
+    const index = Math.max(0, state.skins.findIndex((s) => s.name === state.settings.skin));
+    if (state.skins.length) loadThumbInto(avatar, index);
+    const source = h('div', {class:'setting-row'},
+      h('div', {class:'row-label'}, h('span', {class:'row-title'}, 'GitHub Releases'),
+        h('span', {class:'row-hint'}, 'icradP / MiaoStep · 仅检查正式版')),
+      h('button', {type:'button', class:'link-btn', onClick:() => performUpdate('release_page')}, '查看发布页 ↗'));
+    return h('div', {class:'content-column'},
+      h('section', {class:'update-hero'}, avatar, h('div', {id:'updateStatus',role:'status','aria-live':'polite'})),
+      makeSection('更新设置', [
+        toggleRow('auto_check_updates', '自动检查更新', '启动时检查，保持运行时每 24 小时检查一次。发现新版时提醒。'),
+        source,
+      ], '只有点击下载后才会获取安装包。校验通过后可以打开文件夹手动安装。')
+    );
+  }
+
+  window.addEventListener('miaostep-controls', () => { if (state.settings) performUpdate(); });
+  window.addEventListener('focus', () => { if (state.settings) performUpdate(); });
+
   // --- Page Router & Global Shortcuts ---
   function switchPage(page) {
     state.page = page;
@@ -2949,6 +3045,9 @@
     if (state.page === 'general') {
       blocks = buildGeneralPage();
       container.append(h('div', { class: 'content-column' }, ...blocks));
+    } else if (state.page === 'updates') {
+      container.append(buildUpdatesPage());
+      displayUpdateInfo();
     } else if (state.page === 'actions') {
       container.append(h('div', { class: 'content-column' },
         h('div', { class: 'page-intro' }, h('div', {}, h('h2', {}, title), h('p', {}, sub))),
@@ -3090,6 +3189,7 @@
       state.skinRev = init.skin_rev;
       state.clips = init.clips;
       state.workshop = init.workshop;
+      performUpdate();
       document.documentElement.classList.toggle('is-macos', state.platform === 'macos');
       $('winQuickBar').hidden = state.platform !== 'windows';
       updateSidebarHeader();

@@ -41,6 +41,15 @@ fn on_panel_settings_changed(_settings: &Settings) {
 
 #[cfg(all(target_os = "macos", feature = "macos-app"))]
 pub fn run() -> Result<(), String> {
+    crate::updates::start(|tag| {
+        unsafe extern "C" {
+            fn miaostep_update_available(version: *const c_char);
+        }
+        if let Ok(tag) = CString::new(tag) {
+            // Swift copies the string before hopping to the main thread.
+            unsafe { miaostep_update_available(tag.as_ptr()) };
+        }
+    });
     panel::set_notify_hook(on_panel_settings_changed);
     unsafe extern "C" {
         fn miaostep_run();
@@ -48,6 +57,11 @@ pub fn run() -> Result<(), String> {
     // Called once on the process main thread.
     unsafe { miaostep_run() };
     Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn miaostep_show_updates() {
+    let _ = catch_unwind(crate::updates::request_panel);
 }
 
 struct HostState {

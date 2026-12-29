@@ -44,6 +44,7 @@ uint8_t miaostep_allow_cat_over_panel(void);
 void miaostep_select_skin(uint32_t index);
 void miaostep_select_size(uint32_t points);
 void miaostep_reload_profile(void);
+void miaostep_show_updates(void);
 void miaostep_reset_tracking(void);
 void miaostep_reset(void);
 MiaoFrame miaostep_frame(MiaoInput input, float short_edge);
