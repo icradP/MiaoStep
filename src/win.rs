@@ -66,13 +66,13 @@ use windows_sys::{
     w,
 };
 const TRAY: u32 = WM_APP + 16;
-const CMD: u32 = WM_APP + 17;
+pub(crate) const CMD: u32 = WM_APP + 17;
 const CURSOR_REFRESH: u32 = WM_APP + 18;
 const RECORD_SHORTCUT: u32 = WM_APP + 19;
 const SHORTCUT_FAILURE: u32 = WM_APP + 20;
 const TOY_ROUND: u32 = WM_APP + 21;
 const CAT: usize = 100;
-const CLASS: *const u16 = w!("MiaoStep_NativeCursor_2");
+pub(crate) const CLASS: *const u16 = w!("MiaoStep_NativeCursor_2");
 const PET_CLASS: *const u16 = w!("MiaoStep_TransparentPet");
 const END: usize = 1;
 const LOCK: usize = 2;
@@ -303,6 +303,10 @@ impl Drop for Surface {
             DeleteObject(self.mask);
         }
     }
+}
+
+pub(crate) fn tray_running() -> bool {
+    unsafe { !FindWindowW(CLASS, null()).is_null() }
 }
 
 // A separately launched --panel has a different address space. The
@@ -1227,7 +1231,10 @@ impl Overlays {
                     x: at.x.round() as i32,
                     y: at.y.round() as i32,
                 };
-                panel.draw(point, &toy.art.pixels, toy.art.side, true)?;
+                // A stationary toy can miss a foreground change. Its next
+                // repaint must stay under the cat's per-pixel depth pass.
+                let below = self.main.as_ref().filter(|p| p.visible).map(|p| p.h);
+                panel.draw_layer(point, &toy.art.pixels, toy.art.side, true, below)?;
                 *revision = toy.art.revision;
             }
         }
@@ -1349,6 +1356,16 @@ impl Pet {
         }
     }
     fn draw(&mut self, pos: POINT, pixels: &[u32], n: usize, show: bool) -> Result<(), String> {
+        self.draw_layer(pos, pixels, n, show, None)
+    }
+    fn draw_layer(
+        &mut self,
+        pos: POINT,
+        pixels: &[u32],
+        n: usize,
+        show: bool,
+        below: Option<HWND>,
+    ) -> Result<(), String> {
         if self.canvas.n != n {
             self.canvas = Canvas::new(n)?;
         }
@@ -1359,7 +1376,7 @@ impl Pet {
                 if !self.visible || app != self.last_foreground {
                     if SetWindowPos(
                         self.h,
-                        HWND_TOPMOST,
+                        below.unwrap_or(HWND_TOPMOST),
                         0,
                         0,
                         0,

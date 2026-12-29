@@ -8,15 +8,19 @@ mod contact;
 mod depth;
 mod mood;
 mod rally;
+pub(super) mod roam;
+pub(crate) mod showcase;
 mod solo;
 mod wait;
+#[cfg(test)]
+use crate::yarn::Style;
 use crate::{
     model::{Renderer, Strike},
-    motion::{GROUND_Y, wrap},
+    motion::{GROUND_HEIGHT, GROUND_Y, wrap},
     pose::{Pose, Vec2, vec2, vec3},
     raster::smooth,
     settings::Settings,
-    yarn::{Design, Pointer, Style},
+    yarn::{Design, Pointer},
 };
 use behavior::Behavior;
 use solo::{Game, Solo};
@@ -26,6 +30,70 @@ use solo::{Game, Solo};
 const CROUCH_ROOM: Vec2 = vec2(0.04, 0.18);
 
 use board::Board;
+
+// Classify by the selected diameter, before any perspective shrink.
+// A landing on a large or awkwardly sized ball glances off immediately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Landing {
+    Pin,
+    Hug,
+    Deflect,
+}
+
+fn landing(size: f32) -> Landing {
+    match size.round() as i32 {
+        5..=12 => Landing::Pin,
+        18 => Landing::Hug,
+        _ => Landing::Deflect,
+    }
+}
+
+// Stop at the instant the chest settles onto the ball. Keeping some
+// weight on the hind paws leaves the back arched and the tail raised.
+const CHEST_LOAD: f32 = 0.775;
+
+fn hug_ground(approach: Vec2, center: Vec2, radius: f32, load: f32) -> Vec2 {
+    approach.lerp(center + vec2(0., radius * GROUND_HEIGHT), load * CHEST_LOAD)
+}
+
+// Reuse the push stance and paired pad spacing. Move the stance by
+// exactly the change in the contact midpoint so the shoulders follow
+// the paws. The arm reach and the distance between pads stay unchanged.
+fn pin_placement(yaw: f32, r: f32, points: f32) -> (Vec2, Vec2, Vec2) {
+    let back = smooth(-yaw.cos());
+    let body = crate::yarn::stance(yaw, r, points, back);
+    let (push, _) = crate::yarn::pads(body, points, r, 1., back);
+    let (top, pair) = crate::yarn::pads(body * 0.28, points, r, 1., 0.);
+    (body + (top - push), top, pair)
+}
+
+const FLIGHT_TIME: f32 = 0.44;
+
+fn flight_height(t: f32, peak: f32) -> f32 {
+    let u = (t / FLIGHT_TIME).clamp(0., 1.);
+    4. * u * (1. - u) * peak
+}
+
+// Keep the paws on top. Both the coat and the ball texture use the same
+// small angle along the pounce direction, independent of the landing slide.
+const SETTLE: f32 = 0.18;
+const ROCK_TIME: f32 = 1.36;
+const DISMOUNT: f32 = 0.28;
+const HOLD_TIME: f32 = SETTLE + ROCK_TIME + DISMOUNT;
+
+// The landing can nudge the 18% toy by a quarter of its diameter.
+// The tilt is shared by the fur and ball, with no change of heading.
+fn landing_slide(age: f32, points: f32) -> f32 {
+    points * 0.045 * smooth(age / 0.32)
+}
+
+fn hug_tilt(age: f32) -> f32 {
+    let t = (age - SETTLE).clamp(0., ROCK_TIME);
+    0.245
+        * (std::f32::consts::TAU * t / 0.8).sin()
+        * (-1.55 * t).exp()
+        * smooth((ROCK_TIME - t) / 0.26)
+}
 
 impl Board<'_> {
     // Follow a short arc when the intended pushing side is behind the
@@ -58,6 +126,7 @@ impl Board<'_> {
 pub(crate) struct Toy {
     pub pos: Vec2,
     pub lift: f32,
+    flight_left: f32,
     pub art: Pointer,
     pub size: f32,
     velocity: Vec2,
@@ -104,6 +173,12 @@ impl Toy {
             self.velocity.y *= -0.70;
         }
         self.pos = clamped;
+        if self.flight_left > 0. {
+            self.flight_left = (self.flight_left - dt).max(0.);
+            let ceiling = (clamped.y - board.local(clamped).min.y - self.radius - 2.).max(0.);
+            self.lift =
+                flight_height(FLIGHT_TIME - self.flight_left, 3.4 * self.radius).min(ceiling);
+        }
         self.velocity *= (-drag * dt).exp();
         if self.velocity.length() < 2.5 {
             self.velocity = Vec2::ZERO;
@@ -147,6 +222,7 @@ impl Grab {
         b.pos = next;
         b.velocity = Vec2::ZERO;
         b.lift = 0.;
+        b.flight_left = 0.;
     }
 
     fn throw_velocity(&self, radius: f32) -> Vec2 {
@@ -244,13 +320,22 @@ pub(super) struct Action {
     pub bubble: f32,
     pub paw_mask: u8,
     hug: f32,
+    pin: bool,
+    tilt: Vec2,
 }
 impl Action {
     pub fn clearance(self) -> Vec2 {
-        CROUCH_ROOM * self.pose
+        CROUCH_ROOM * (self.pose * (1. - self.hug))
     }
 
-    pub fn paint(self, pose: &mut Pose, render: &mut Renderer, foot: Vec2, density: f32) {
+    pub fn paint(
+        self,
+        pose: &mut Pose,
+        render: &mut Renderer,
+        foot: Vec2,
+        density: f32,
+        cat: &crate::cat::Cat,
+    ) {
         let k = self.pose;
         if k <= 0. {
             return;
@@ -262,35 +347,79 @@ impl Action {
         pose.tail_lift += (1.04 - pose.tail_lift) * k;
         let radius = self.radius * density;
         let spot = (foot + self.contact - self.ground) * density;
-        let (mut mid, mut offset) = crate::yarn::pads(
-            foot * density - spot,
-            foot.x * 2. * density,
-            radius,
-            1.,
-            back,
-        );
+        let (mut mid, mut offset) = if self.pin {
+            pose.look.y = -1.8 * k;
+            pose.head_pitch += 0.18 * k;
+            pose.head_yaw -= self.yaw.sin() * 0.32 * k;
+            render.gaze.toy_yaw = Some(self.yaw + pose.head_yaw);
+            let (_, top, pair) = pin_placement(self.yaw, radius, foot.x * 2. * density);
+            (top, pair)
+        } else {
+            crate::yarn::pads(
+                foot * density - spot,
+                foot.x * 2. * density,
+                radius,
+                1.,
+                back,
+            )
+        };
         if self.hug > 0. {
-            // Keep the wrists over opposite sides of the ball as the
-            // belly settles onto the desk and the chin comes down.
-            let h = self.hug;
-            let mut low = crate::pose::loaf(1.);
-            let height = (radius * 95. / (foot.x * density)).clamp(10., 29.);
-            low.chest = vec3(0., 14. + height * 0.28, 13.);
-            low.head = vec3(0., 25. + height * 0.70, 21. - back * 10.);
-            low.head_pitch = 0.22;
-            low.eye_open = pose.eye_open;
-            low.eye_happy = 0.25;
-            low.pelvis.y = 13.;
-            low.tail_lift = 0.12;
-            low.tail_curl_up = 0.32;
-            low.paws[2].z -= 4.;
-            low.paws[3].z -= 4.;
-            *pose = pose.lerp(&low, h);
+            let h = self.hug * CHEST_LOAD;
+            // Account for the renderer's skin scale, height adjustment and
+            // chest pivot. Sink the belly slightly into the top of the ball.
+            let zoom = cat.cursor_scale;
+            let r = (self.radius * 95. / foot.x).clamp(10., 47.5);
+            let belly = (cat.body[0] + cat.body[1]) * 0.5;
+            let height = ((1.82 * r + belly * zoom).min(118. - belly * zoom) - 30. * (1. - zoom))
+                / (GROUND_HEIGHT * zoom)
+                - (cat.height - 1.) * 16.;
+            let reach = r / zoom;
+            let span = (reach * 0.75 + 6.).clamp(17., 36.);
+            let mut hold = crate::pose::stand();
+            hold.spine_arch = (reach * 0.4 + 3.5).clamp(9., 20.);
+            let shoulder = height - hold.spine_arch - 2.;
+            hold.pelvis = vec3(0., shoulder + 1., -span);
+            hold.chest = vec3(0., shoulder - 2., span);
+            // Let the cheek rest against the shoulder while the belly
+            // carries the weight. The tilt never changes which side is near.
+            hold.head = vec3(0., shoulder + 6., span + 8.);
+            hold.head_pitch = 0.60;
+            hold.head_yaw = -0.79 * self.yaw.sin();
+            hold.head_roll = -0.16 * self.yaw.sin();
+            hold.eye_open = pose.eye_open;
+            hold.look = vec2(-self.yaw.sin() * 0.78, -2.4);
+            hold.tail_side = 0.33;
+            hold.tail_lift = 0.18;
+            hold.tail_curl_up = 2.15;
+            // Bring the paws inward from opposite sides, just above the
+            // equator of the sphere. The elbow stays outside the wrist.
+            let center = reach - 30. * (1. - zoom) / zoom;
+            for (index, foot) in hold.paws.iter_mut().enumerate() {
+                let side = if index < 2 { 1. } else { -1. };
+                foot.x = foot.x.signum() * (0.96 * reach).max(10.);
+                foot.y = center + 0.14 * reach - 4.8 * cat.paw;
+                foot.z = side * (0.36 * reach).max(10.);
+            }
+            hold.paw_curl = [2.77, 2.77, -0.33, -0.33];
+            *pose = pose.lerp(&hold, h);
+            pose.eye_happy *= 1. - self.hug;
+            // Pivot the whole curled pose about the centre of the ball.
+            // Its diameter and the skin scale are independent.
+            render.toy_grip = Some(crate::model::ToyGrip {
+                tilt: crate::motion::Rotation::from_vector(vec3(self.tilt.y, 0., -self.tilt.x)),
+                radius: self.radius * 95. / (foot.x * zoom),
+                center: vec2(
+                    self.contact.x - self.ground.x,
+                    self.ground.y - self.contact.y,
+                ) * (95. / (foot.x * zoom)),
+                grip: h,
+                load: self.hug,
+            });
             let (sn, cs) = self.yaw.sin_cos();
-            mid = mid.lerp(vec2(-sn * 0.12, -0.14 + 0.44 * back) * radius, h);
-            offset = offset.lerp(vec2(cs * 0.81, -sn * 0.25) * radius, h);
+            mid = mid.lerp(vec2(sn * 0.64, cs * GROUND_Y * 0.64 + 0.28) * radius, h);
+            offset = offset.lerp(vec2(cs, -sn * GROUND_Y) * (0.80 * radius), h);
         }
-        render.drag_view = GROUND_Y + (0.10 + 0.47 * back) * k;
+        render.drag_view = GROUND_Y + (0.10 + 0.47 * back) * k * (1. - self.hug * CHEST_LOAD);
         render.paw_support = k;
         render.strike = Some(Strike {
             target: spot + mid,
@@ -387,6 +516,7 @@ impl World {
         self.action = None;
         for b in &mut self.balls {
             b.lift = 0.;
+            b.flight_left = 0.;
         }
     }
     fn enter(&mut self, phase: Phase) {
@@ -407,12 +537,10 @@ impl World {
         ((self.random >> 40) as u32) as f32 / 16777216.
     }
     fn design(&self, cfg: &Settings, index: usize) -> Design {
-        if cfg.toy_mixed {
-            cfg.yarn_model
-                .preset([Style::Yarn, Style::Tennis, Style::Soccer][index % 3])
-        } else {
-            cfg.yarn_model.clone()
-        }
+        let slot = cfg.placed_toy(index);
+        let mut model = cfg.yarn_model.preset(slot.style);
+        model.size = slot.size;
+        model
     }
     pub fn sync(&mut self, cfg: &Settings) {
         for i in 0..self.balls.len() {
@@ -461,6 +589,7 @@ impl World {
                 model,
                 velocity: Vec2::ZERO,
                 lift: 0.,
+                flight_left: 0.,
                 size: 0.,
             });
         }
@@ -706,6 +835,15 @@ impl World {
             ) || (self.phase == Phase::Spring && self.solo.landed && !self.solo.escaped))
                 .then_some(self.which)
         });
+        let previous_tilt = self.action.map_or(Vec2::ZERO, |a| a.tilt);
+        if held.is_none() && self.phase == Phase::Catch {
+            let b = &mut self.balls[self.which];
+            if landing(b.model.size) == Landing::Hug {
+                let slide = |t| landing_slide(t, i.points);
+                let delta = self.dir * (slide(self.age + dt) - slide(self.age));
+                b.pos = board.limit(b.pos + delta, b.radius + 2.);
+            }
+        }
         // A forceful miss can cross a small ball between rendered
         // frames. Keep individual collision steps within one radius.
         let steps = self
@@ -819,14 +957,23 @@ impl World {
         }
         self.moving = self.action.is_some() || held.is_some() || self.waiting.weight > 0.;
         let mut colliders = [(Vec2::ZERO, 0.); 25];
+        let mut projected = [(Vec2::ZERO, 0.); 24];
         for (j, b) in self.balls.iter_mut().enumerate() {
             b.pos = board.limit(b.pos, b.radius + 2.);
             colliders[j] = (b.pos, b.radius);
+            projected[j] = b.circle();
         }
         let count = self.balls.len();
         let body = (ground - vec2(0., i.points * 0.07), i.points * 0.115);
         for (index, (b, old)) in self.balls.iter_mut().zip(before).enumerate() {
-            b.art.roll(b.pos - old, b.radius);
+            let travel = b.pos - old;
+            // Keep the texture under the paws through the shared tilt.
+            let travel = if index == self.which && self.phase == Phase::Catch {
+                (self.action.map_or(Vec2::ZERO, |a| a.tilt) - previous_tilt) * b.radius
+            } else {
+                travel
+            };
+            b.art.roll(travel, b.radius);
             let other = colliders[index];
             colliders[index] = body;
             let local = board.local(b.pos);
@@ -841,6 +988,15 @@ impl World {
                 &colliders[..count],
             );
             colliders[index] = other;
+            let others = projected[..index]
+                .iter()
+                .chain(&projected[index + 1..count])
+                .copied();
+            b.art.contacts(
+                projected[index],
+                i.scale,
+                others.chain(cursor.map(|c| (c, cfg.radius(i.points)))),
+            );
             self.moving |= b.velocity.length_squared() > 0.;
             b.art
                 .raster_on_floor(&b.model, b.radius * i.scale, Some(cfg.shadow_strength));
@@ -923,6 +1079,252 @@ mod tests {
         pet.toys.balls[0].pos = vec2(782., 278.);
         pet.toys.age = 2.5;
         pet
+    }
+
+    #[test]
+    fn rear_ball_cannot_repaint_the_head_during_an_uphill_push() {
+        let mut p = player();
+        let feet = p.last_ground.unwrap();
+        let n = p.pixels.len().isqrt();
+        let (x, y) = p.scene.render.head_pos;
+        let head = feet + vec2(x, y) - vec2(0.5, 126. / 190.) * n as f32;
+        let b = &mut p.toys.balls[0];
+        b.pos = head;
+        b.art.pixels.fill(0xffff0000);
+        assert!(head.y + b.radius < feet.y);
+        let mut canvas = p.pixels.clone();
+        p.toys
+            .depth(&mut canvas, n, feet, n as f32, &p.scene.render, 100);
+        assert!(canvas == p.pixels);
+    }
+
+    #[test]
+    fn different_sizes_and_styles_survive_adding_and_removing_toys() {
+        use crate::controls::{ADD_TOY, REMOVE_TOY, apply};
+        let mut cfg = Settings::desktop();
+        let pointer = cfg.yarn_model.clone();
+        cfg.toys_enabled = false;
+        cfg.toy_size = 9.;
+        cfg.toy_style = Some(Style::Tennis);
+        apply(&mut cfg, &[], ADD_TOY);
+        cfg.toy_size = 35.;
+        cfg.toy_style = Some(Style::Soccer);
+        apply(&mut cfg, &[], ADD_TOY);
+        let saved = serde_json::to_string(&cfg).unwrap();
+        let mut cfg: Settings = serde_json::from_str(&saved).unwrap();
+        let mut w = world(&cfg);
+        assert_eq!(
+            (w.balls[0].model.size, w.balls[0].model.style),
+            (9., Style::Tennis)
+        );
+        assert_eq!(
+            (w.balls[1].model.size, w.balls[1].model.style),
+            (35., Style::Soccer)
+        );
+        cfg.toy_slots[0].size = 13.;
+        w.sync(&cfg);
+        assert_eq!(w.balls[0].model.size, 13.);
+        assert_eq!(w.balls[1].model.size, 35.);
+        apply(&mut cfg, &[], REMOVE_TOY);
+        assert_eq!(cfg.toy_slots.len(), 1);
+        assert_eq!(cfg.toy_slots[0].size, 13.);
+        assert_eq!(cfg.yarn_model, pointer);
+    }
+
+    #[test]
+    fn the_grip_is_specific_to_the_selected_diameter() {
+        for size in 5..=50 {
+            let impact = landing(size as f32);
+            assert_eq!(impact == Landing::Hug, size == 18);
+            assert_eq!(impact == Landing::Pin, size <= 12);
+        }
+    }
+
+    #[test]
+    fn pinning_preserves_the_push_reach_and_spacing() {
+        for i in 0..24 {
+            let yaw = std::f32::consts::TAU * i as f32 / 24.;
+            let back = smooth(-yaw.cos());
+            for r in [4.75, 8., 11.4] {
+                let push = crate::yarn::stance(yaw, r, 190., back);
+                let (pad, spacing) = crate::yarn::pads(push, 190., r, 1., back);
+                let (body, top, pair) = pin_placement(yaw, r, 190.);
+                assert!((body - top - (push - pad)).length() < 0.001);
+                assert!((spacing.length() - pair.length()).abs() < 0.001);
+                assert!(top.y + pair.y.abs() < -0.79 * r);
+                assert!(top.x.abs() < pair.x.abs());
+            }
+        }
+    }
+
+    #[test]
+    fn both_front_paws_pin_a_tiny_ball_on_the_upper_arc() {
+        for size in [5., 8., 12.] {
+            let mut p = player();
+            let s = &mut p.scene.motion.settings;
+            s.toy_size = size;
+            s.toy_miss = false;
+            s.toy_hunt_rounds = 1;
+            s.toy_interest = 0.;
+            p.sync_tracking();
+            let start = vec2(355., 320.);
+            p.toys.balls[0].pos = start;
+            p.toys.request(crate::panel::ToyRequest::Hunt);
+            let mut frames = 0;
+            for _ in 0..800 {
+                let i = scene();
+                let out = p.sample(i);
+                let w = &p.toys;
+                if w.phase == Phase::Catch && w.age > 0. {
+                    let a = w.action.unwrap();
+                    assert!(a.pin && a.hug == 0.);
+                    assert_eq!(w.balls[0].pos, start);
+                    assert_eq!(w.balls[0].velocity, Vec2::ZERO);
+                    let hit = p.scene.render.strike.unwrap();
+                    assert_eq!((hit.mask, hit.partner), (3, 1.));
+                    let origin = vec2(i.x + out.x, i.y + out.y);
+                    let pads =
+                        p.scene.render.forepaws.map(|(x, y)| {
+                            origin + vec2(x, y) * (i.points / out.pixels as f32) - start
+                        });
+                    for pad in pads {
+                        assert!(pad.y < -0.5 * a.radius, "size {size} {pad:?}");
+                        assert!((pad.length() - a.radius).abs() < 1.2, "size {size} {pad:?}");
+                    }
+                    assert!(pads[0].x > pads[1].x);
+                    frames += 1;
+                }
+                if w.phase == Phase::Release {
+                    break;
+                }
+            }
+            assert!(frames > 10, "size {size}, frames {frames}");
+        }
+    }
+
+    #[test]
+    fn other_sizes_fly_along_the_pounce_without_a_hug() {
+        for size in [13., 17., 19., 22., 35., 50.] {
+            let mut p = player();
+            let s = &mut p.scene.motion.settings;
+            s.toy_size = size;
+            s.toy_miss = false;
+            s.toy_hunt_rounds = 1;
+            s.toy_interest = 0.;
+            s.dash = true;
+            p.sync_tracking();
+            p.toys.balls[0].pos = vec2(355., 320.);
+            p.toys.request(crate::panel::ToyRequest::Hunt);
+            let mut flew = false;
+            for _ in 0..800 {
+                p.sample(scene());
+                let w = &p.toys;
+                assert!(w.phase != Phase::Catch && w.action.is_none_or(|a| a.hug == 0.));
+                let b = &w.balls[0];
+                if b.lift > 0.5 && !flew {
+                    let incoming = (w.solo.landing - w.solo.start).normalize_or_zero();
+                    assert!(b.velocity.normalize_or_zero().dot(incoming) > 0.995);
+                    flew = true;
+                }
+                if flew && b.lift == 0. {
+                    break;
+                }
+            }
+            assert!(flew && p.toys.balls[0].lift == 0., "size {size}");
+        }
+    }
+
+    #[test]
+    fn a_catch_rocks_on_top_without_turning_back() {
+        let size = 18.;
+        let mut p = player();
+        let s = &mut p.scene.motion.settings;
+        s.toy_hunt_rounds = 1;
+        s.toy_miss = false;
+        s.toy_interest = 0.;
+        s.toy_size = size;
+        p.sync_tracking();
+        p.toys.balls[0].pos = vec2(355., 320.);
+        p.toys.request(crate::panel::ToyRequest::Hunt);
+        let mut contact = None;
+        let mut peaks = [0.0_f32; 3];
+        let mut heading = None;
+        let mut released = None;
+        let mut strolled = false;
+        for _ in 0..800 {
+            p.sample(scene());
+            let w = &p.toys;
+            if w.phase == Phase::Catch {
+                let start = *contact.get_or_insert(w.balls[0].pos);
+                let center = start + w.dir * landing_slide(w.age, scene().points);
+                assert!((w.balls[0].pos - center).length() < 0.01);
+                assert_eq!(w.balls[0].velocity, Vec2::ZERO);
+                let a = w.action.unwrap();
+                let tilt = a.tilt.dot(w.dir);
+                assert!(a.tilt.length() < 0.20);
+                if tilt.abs() > 0.001 {
+                    assert!(a.hug > 0.999);
+                    let yaw = *heading.get_or_insert(a.yaw);
+                    assert!(wrap(yaw - a.yaw).abs() < 0.001);
+                    let half_wave = ((w.age - SETTLE) / 0.4) as usize;
+                    if half_wave < 3 {
+                        let sign = if half_wave == 1 { -1. } else { 1. };
+                        peaks[half_wave] = peaks[half_wave].max(sign * tilt);
+                    }
+                }
+                if a.hug >= 0.999 {
+                    let floor = hug_ground(w.solo.catch_feet, center, a.radius, a.hug);
+                    assert!((a.ground - floor).length() < 0.1);
+                }
+            }
+            if w.phase == Phase::Release && released.is_none() {
+                assert_eq!(w.balls[0].velocity, Vec2::ZERO);
+                released = Some(w.balls[0].pos);
+            }
+            if p.roam.active() {
+                strolled = true;
+                break;
+            }
+        }
+        let distance = (contact.unwrap() - released.unwrap()).length();
+        let expected = scene().points * 0.045;
+        assert!((distance - expected).abs() < 0.01, "{size}: {distance}");
+        assert!(
+            peaks[0] > peaks[1] && peaks[1] > peaks[2] && peaks[2] > 0.02,
+            "{peaks:?}"
+        );
+        assert!(strolled);
+    }
+
+    #[test]
+    fn free_walk_needs_no_toys_and_can_be_disabled() {
+        let mut p = Pet::new();
+        let s = &mut p.scene.motion.settings;
+        s.follow_enabled = false;
+        s.toys_enabled = false;
+        s.roam_enabled = true;
+        s.roam_interval = 4.;
+        s.roam_interest = 1;
+        p.sync_tracking();
+        p.sample(scene());
+        let start = p.last_ground.unwrap();
+        for _ in 0..450 {
+            p.sample(at(vec2(840., 500.), 0));
+            if (p.last_ground.unwrap() - start).length() > 35. {
+                break;
+            }
+        }
+        assert!(p.toys.balls.is_empty() && p.roam.active());
+        assert!((p.last_ground.unwrap() - start).length() > 35.);
+        p.scene.motion.settings.roam_enabled = false;
+        for _ in 0..35 {
+            p.sample(scene());
+        }
+        let end = p.last_ground.unwrap();
+        for _ in 0..310 {
+            p.sample(scene());
+        }
+        assert!(!p.roam.active() && (p.last_ground.unwrap() - end).length() < 0.1);
     }
 
     fn teaser() -> Pet {
@@ -1120,7 +1522,13 @@ mod tests {
                 air |= p.scene.render.lift > 4.;
                 if let Some(a) = w.action {
                     paw |= a.pose > 0.85;
-                    caught |= a.hug > 0.32;
+                    if a.hug >= 0.999 {
+                        assert!(
+                            (a.ground - mark - vec2(0., a.radius * GROUND_HEIGHT)).length()
+                                < a.radius
+                        );
+                        caught = true;
+                    }
                     assert_eq!(a.bubble, 0.);
                 }
                 if w.lure.sitting() {
@@ -2002,12 +2410,14 @@ mod tests {
                     if !last {
                         landings += 1;
                         assert_eq!(w.solo.escaped, miss);
-                        if w.balls[0].velocity.length() > 20. {
+                        if w.solo.escaped && w.balls[0].velocity.length() > 20. {
                             assert!((w.balls[0].pos - w.solo.mark).length() > 0.1);
                             escaped += 1;
                         }
                     }
-                    assert_eq!(w.action.unwrap().contact, w.solo.mark);
+                    if w.solo.escaped {
+                        assert_eq!(w.action.unwrap().contact, w.solo.mark);
+                    }
                 }
                 if phase == Phase::Spring && w.phase == Phase::Catch {
                     assert!(w.action.unwrap().hug > 0.95);
@@ -2928,6 +3338,15 @@ mod tests {
         let at = w.balls[0].pos;
         w.update(&cfg, scene(), vec2(460., 320.), 0.);
         assert_eq!(w.balls.len(), 8);
+        assert_eq!(w.balls[3].model.style, Style::Star);
+        assert_eq!(at, w.balls[0].pos);
+        cfg.toy_style = Some(Style::Tennis);
+        cfg.toy_mixed = false;
+        cfg.yarn_model = cfg.yarn_model.preset(Style::Soccer);
+        w.sync(&cfg);
+        assert!(w.balls.iter().all(|b| b.model.style == Style::Tennis));
+        assert_eq!(cfg.yarn_model.style, Style::Soccer);
+        assert_eq!(cfg.cursor, "native");
         assert_eq!(at, w.balls[0].pos);
         cfg.toy_count = 1;
         w.update(&cfg, scene(), vec2(460., 320.), 0.);

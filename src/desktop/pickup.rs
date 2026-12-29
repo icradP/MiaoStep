@@ -11,7 +11,7 @@ use crate::{
 #[derive(Default)]
 pub(super) struct Pickup {
     down: bool,
-    armed: Option<(Vec2, f32)>,
+    armed: Option<(Vec2, Vec2, f32)>,
     last_pose: Option<(Pose, f32, f32)>,
     carry: Option<Carry>,
 }
@@ -23,7 +23,7 @@ struct Carry {
     ground: Vec2,
     source: Pose,
     signature: f32,
-    initial_yaw: f32,
+    heading: f32,
     yaw: f32,
     angle: f32,
     speed: f32,
@@ -56,7 +56,7 @@ impl Pickup {
         let t = c.elapsed;
         let pendulum = c.angle;
         let mut suspended = pose::stand();
-        let side = if c.yaw.sin() < 0. { -1. } else { 1. };
+        let side = (c.yaw.sin() * 2.).clamp(-1., 1.);
         suspended.pelvis = vec3(6. * pendulum, 14., -12.);
         suspended.chest = vec3(2. * pendulum, 34., 11.);
         suspended.head = vec3(0., 54., 13.);
@@ -106,7 +106,15 @@ impl Carry {
     fn tick(&mut self, dt: f32, n: f32, zoom: f32) -> bool {
         self.elapsed += dt;
         let t = self.elapsed;
-        let target = (-(self.point.x - self.previous.x) / (dt * n * 3.6)).clamp(-1., 1.);
+        let motion = self.point - self.previous;
+        let target = (-motion.x / (dt * n * 3.6)).clamp(-1., 1.);
+        if self.release.is_none() {
+            if motion.length() > (n * dt * 0.17).max(0.35) {
+                self.heading = motion.x.atan2(motion.y / crate::motion::GROUND_Y);
+            }
+            let turn = wrap(self.heading - self.yaw) * (1. - (-14. * dt).exp());
+            self.yaw = wrap(self.yaw + turn.clamp(-10. * dt, 10. * dt));
+        }
         self.previous = self.point;
         let steps = (dt * 120.).ceil().max(1.) as u32;
         let h = dt / steps as f32;
@@ -114,9 +122,7 @@ impl Carry {
             self.speed += ((target - self.angle) * 92. - self.speed * 10.4) * h;
             self.angle += self.speed * h;
         }
-        let rise = smooth(t / 0.23);
-        let face = if self.initial_yaw < 0. { -0.91 } else { 0.91 };
-        self.yaw = wrap(self.initial_yaw + wrap(face - self.initial_yaw) * smooth(t / 0.39));
+        let rise = smooth(t / 0.15);
         let anchor = self.point + vec2(0., n * zoom * 0.48);
         self.ground = self.start.lerp(anchor, rise);
         if let Some((time, level)) = self.release {
@@ -164,7 +170,7 @@ impl Pet {
                 - vec2(0.5, 126. / 190.);
             let body = at.x.abs() < 0.18 && (-0.26..=0.035).contains(&at.y);
             if body || (at - head).length() < 0.16 {
-                lift.armed = Some((ground, 0.));
+                lift.armed = Some((ground, point, 0.));
             }
         }
         let dt = i.dt.clamp(0.0001, 0.1);
@@ -172,12 +178,13 @@ impl Pet {
             lift.armed = None;
         }
         if i.paint != 0
-            && let Some((ground, held)) = &mut lift.armed
+            && let Some((ground, press, held)) = &mut lift.armed
         {
             if !fresh {
                 *held += dt;
             }
-            if *held >= cfg.pickup_delay && can_start {
+            let dragging = (point - *press).length() >= (n * 0.045).max(4.);
+            if (*held >= cfg.pickup_delay || dragging && *held >= 0.08) && can_start {
                 let (source, yaw, signature) =
                     lift.last_pose
                         .unwrap_or((pose::stand(), self.scene.motion.heading(), 0.));
@@ -185,11 +192,11 @@ impl Pet {
                 lift.carry = Some(Carry {
                     start,
                     point,
-                    previous: point,
+                    previous: *press,
                     ground: start,
                     source,
                     signature,
-                    initial_yaw: yaw,
+                    heading: yaw,
                     yaw,
                     angle: 0.,
                     speed: 0.,
@@ -268,8 +275,11 @@ mod tests {
             let (mut p, at) = pet_at_rest(skin);
             for t in 0..56 {
                 p.sample(sample(at, true, skin));
-                if t < 16 {
+                if t < 10 {
                     assert!(!p.pickup.active());
+                }
+                if t == 12 {
+                    assert!(p.pickup.active());
                 }
             }
             assert!(p.pickup.active());
@@ -295,6 +305,27 @@ mod tests {
             }
             assert!(impact && !p.pickup.active() && p.scene.render.lift == 0.);
             assert!(!p.scene.motion.settings.follow_enabled);
+        }
+    }
+
+    #[test]
+    fn a_deliberate_drag_lifts_early_and_turns_in_all_four_directions() {
+        let (mut p, mut at) = pet_at_rest(0);
+        p.scene.motion.settings.pickup_delay = 0.30;
+        p.sample(sample(at, true, 0));
+        for (index, dir) in [vec2(1., 0.), vec2(0., -1.), vec2(-1., 0.), vec2(0., 1.)]
+            .into_iter()
+            .enumerate()
+        {
+            for tick in 0..32 {
+                at += dir * 3.;
+                p.sample(sample(at, true, 0));
+                if index == 0 && tick == 6 {
+                    assert!(p.pickup.active());
+                }
+            }
+            let yaw = p.pickup.yaw().unwrap();
+            assert!(vec2(yaw.sin(), yaw.cos()).dot(dir) > 0.96);
         }
     }
 

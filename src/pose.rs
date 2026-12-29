@@ -136,6 +136,8 @@ pub struct Pose {
 
     /// Local ribcage compression. Positive on impact, negative on rebound.
     pub chest_load: f32,
+    /// Rise of the middle of the spine above the hip-to-shoulder line.
+    pub spine_arch: f32,
 
     /// Ground shadow scale & alpha modulation (shrinks when airborne).
     pub shadow_scale: f32,
@@ -171,6 +173,7 @@ impl Default for Pose {
             eye_open: 1.0,
             eye_happy: 0.0,
             chest_load: 0.,
+            spine_arch: 0.,
             shadow_scale: 1.0,
             shadow_alpha: 1.0,
         }
@@ -180,7 +183,7 @@ impl Default for Pose {
 // Binding a Pose by value produces f32 channels. Binding &mut Pose produces
 // independent &mut f32 channels in the same order, without relying on casts,
 // padding or alignment. Adding a field to Pose requires updating this pattern.
-const JOINTS: usize = 52;
+const JOINTS: usize = 53;
 macro_rules! channels {
     ($pose:expr) => {{
         let Pose {
@@ -247,6 +250,7 @@ macro_rules! channels {
             eye_open,
             eye_happy,
             chest_load,
+            spine_arch,
             shadow_scale,
             shadow_alpha,
         } = $pose;
@@ -301,6 +305,7 @@ macro_rules! channels {
             eye_open,
             eye_happy,
             chest_load,
+            spine_arch,
             shadow_scale,
             shadow_alpha,
         ]
@@ -384,6 +389,7 @@ fn springs() -> (Pose, Pose) {
         eye_open: 34.0,
         eye_happy: 22.0,
         chest_load: 60.,
+        spine_arch: 27.,
         shadow_scale: 20.0,
         shadow_alpha: 20.0,
     };
@@ -414,6 +420,7 @@ fn springs() -> (Pose, Pose) {
         eye_open: 0.85,
         eye_happy: 0.80,
         chest_load: 0.66,
+        spine_arch: 0.7,
         shadow_scale: 0.85,
         shadow_alpha: 0.85,
     };

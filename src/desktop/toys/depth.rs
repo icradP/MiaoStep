@@ -92,21 +92,6 @@ impl Toy {
     }
 }
 
-// Toy surfaces already sit behind the cat. On overlapping pixels the
-// premultiplied correction B.rgb*A.a - A.rgb*B.a changes A-over-B to
-// B-over-A without painting the toy twice or changing either opacity.
-fn in_front(cat: u32, ball: u32, amount: f32) -> u32 {
-    let mut a = cat.to_be_bytes();
-    let b = ball.to_be_bytes();
-    for channel in 1..4 {
-        let delta = b[channel] as f32 * a[0] as f32 - a[channel] as f32 * b[0] as f32;
-        a[channel] = (a[channel] as f32 + delta * (amount / 255.))
-            .round()
-            .clamp(0., a[0] as f32) as u8;
-    }
-    u32::from_be_bytes(a)
-}
-
 impl World {
     pub(in crate::desktop) fn depth(
         &self,
@@ -115,6 +100,7 @@ impl World {
         ground: Vec2,
         n: f32,
         render: &Renderer,
+        opacity: u8,
     ) {
         if self.balls.is_empty() || self.behavior.carried || size == 0 {
             return;
@@ -124,70 +110,125 @@ impl World {
         let origin = ground * scale - foot;
         for (index, b) in self.balls.iter().enumerate() {
             let k = b.foreground(ground, n);
-            let side = b.art.side;
-            let mid = side as f32 * 0.5;
-            let pos = b.origin(Vec2::ZERO) * scale;
-            let dx = (pos.x.round() - origin.x.round()) as i32;
-            let dy = (pos.y.round() - origin.y.round()) as i32;
-            let radius = b.radius * scale + 1.5;
-            let left = (mid - radius).floor().max(0.) as i32;
-            let right = ((mid + radius).ceil() as i32).min(side as i32);
-            let paw = self.action.filter(|_| self.which == index);
-            let grip = paw.map_or(0., |a| a.pose);
-            let hug = paw.map_or(0., |a| a.hug);
-            for y in left.max(-dy)..right.min(size as i32 - dy) {
-                for x in left.max(-dx)..right.min(size as i32 - dx) {
-                    let pixel = vec2(x as f32 + 0.5, y as f32 + 0.5);
-                    if (pixel - Vec2::splat(mid)).length_squared() > radius * radius {
-                        continue;
-                    }
-                    let at = (y + dy) as usize * size + (x + dx) as usize;
-                    let cat = pixels[at];
-                    if cat >> 24 == 0 {
-                        continue;
-                    }
-                    // At a shared screen pixel the higher surface along
-                    // the tilted camera ray is closer. This lets the ball
-                    // cover a rear foot while a near paw stays in front.
-                    let q = pixel - Vec2::splat(mid);
-                    let r = b.radius * scale;
-                    let z = (r * r - q.length_squared()).max(0.).sqrt();
-                    let height = r + b.lift * scale / crate::motion::GROUND_HEIGHT
-                        - q.y * crate::motion::GROUND_HEIGHT
-                        + z * GROUND_Y;
-                    let fur = render.toy_depth((x + dx) as usize, (y + dy) as usize, size);
-                    let cover = if fur.is_finite() && fur.abs() < size as f32 {
-                        smooth(0.5 + (height - fur) / (1.0 + 0.09 * r))
-                    } else {
-                        k
-                    };
-                    let mut amount = cover * (1. - hug);
-                    if grip > 0. {
-                        // During a push the forepaws are above the near
-                        // hemisphere, even when the ball hides the belly.
-                        let p = pixel + vec2(dx as f32, dy as f32);
-                        for &(px, py) in &render.forepaws {
-                            let d = (p - vec2(px, py)).length() / size as f32;
-                            amount *= 1. - grip * smooth((0.079 - d) / 0.026);
-                        }
-                    }
-                    let ball = b.art.pixels[y as usize * side + x as usize];
-                    pixels[at] = in_front(cat, ball, amount);
-                }
+            // A ball on the far side of the feet stays behind the entire
+            // silhouette. The steeper camera used for an upward push must
+            // not turn a high point on that sphere into a foreground pixel.
+            let far = ground.y - b.pos.y - b.radius * crate::motion::GROUND_HEIGHT;
+            let visible = 1. - smooth(far / (n * 0.070));
+            let action = self.action.filter(|_| self.which == index);
+            if visible <= 0. && action.is_none() && render.strike.is_none() {
+                continue;
             }
+            let pos = b.origin(Vec2::ZERO) * scale;
+            Layer {
+                art: &b.art,
+                model: &b.model,
+                offset: vec2(
+                    pos.x.round() - origin.x.round(),
+                    pos.y.round() - origin.y.round(),
+                ),
+                radius: b.radius * scale,
+                lift: b.lift * scale,
+                visible,
+                foreground: k,
+                action,
+            }
+            .apply(pixels, size, render, opacity);
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// Resolve the sphere against the rendered fur on both the desktop and the
+// preview stage. The far paws pass behind the ball as the near paws curl in.
+pub(super) struct Layer<'a> {
+    pub art: &'a Pointer,
+    pub model: &'a Design,
+    pub offset: Vec2,
+    pub radius: f32,
+    pub lift: f32,
+    pub visible: f32,
+    pub foreground: f32,
+    pub action: Option<Action>,
+}
 
-    #[test]
-    fn front_ball_replaces_only_the_overlap_without_a_second_alpha_blend() {
-        assert_eq!(in_front(0xff000000, 0xffffaa44, 1.), 0xffffaa44);
-        assert_eq!(in_front(0xff000000, 0xffffaa44, 0.), 0xff000000);
-        assert_eq!(in_front(0x80800000, 0x80000080, 1.), 0x80400040);
-        assert_eq!(in_front(0, 0x80400000, 1.), 0);
+impl Layer<'_> {
+    pub fn apply(&self, pixels: &mut [u32], size: usize, render: &Renderer, opacity: u8) {
+        let side = self.art.side;
+        let mid = side as f32 * 0.5;
+        let dx = self.offset.x as i32;
+        let dy = self.offset.y as i32;
+        let contact = crate::yarn::Contact {
+            render,
+            size,
+            opacity,
+            art: self.art,
+            model: self.model,
+            radius: self.radius,
+        };
+        let radius = contact.extent();
+        let left = (mid - radius).floor().max(0.) as i32;
+        let right = ((mid + radius).ceil() as i32).min(side as i32);
+        let hug = self.action.map_or(0., |a| a.hug);
+        let pin = self.action.is_some_and(|a| a.pin && a.pose > 0.);
+        let near_left = self.action.is_some_and(|a| a.yaw.sin() < 0.);
+        let grip = self.action.map_or(0., |a| a.pose * (1. - hug));
+        for y in left.max(-dy)..right.min(size as i32 - dy) {
+            for x in left.max(-dx)..right.min(size as i32 - dx) {
+                let pixel = vec2(x as f32 + 0.5, y as f32 + 0.5);
+                if (pixel - Vec2::splat(mid)).length_squared() > radius * radius {
+                    continue;
+                }
+                let at = (y + dy) as usize * size + (x + dx) as usize;
+                let cat = pixels[at];
+                if cat >> 24 == 0 {
+                    continue;
+                }
+                // At a shared screen pixel the higher surface along
+                // the tilted camera ray is closer. This lets the ball
+                // cover a rear foot while a near paw stays in front.
+                let q = pixel - Vec2::splat(mid);
+                let r = self.radius;
+                let z = (r * r - q.length_squared()).max(0.).sqrt();
+                let height = r + self.lift / GROUND_HEIGHT - q.y * GROUND_HEIGHT + z * GROUND_Y;
+                let fur = render.toy_depth((x + dx) as usize, (y + dy) as usize, size, hug);
+                let cover = if fur.is_finite() && fur.abs() < size as f32 {
+                    smooth(0.5 + (height - fur) / (1.0 + 0.09 * r))
+                } else {
+                    self.foreground
+                };
+                let mut amount = cover * self.visible;
+                // A large sphere can extend past the normal wrist reach.
+                // The near arm and haunch wrap around its visible surface.
+                if hug > 0.
+                    && amount > 0.
+                    && render.near_leg((x + dx) as usize, (y + dy) as usize, size, near_left)
+                {
+                    amount *= 1. - hug;
+                }
+                if grip > 0. {
+                    // During a push the forepaws are above the near
+                    // hemisphere, even when the ball hides the belly.
+                    let p = pixel + vec2(dx as f32, dy as f32);
+                    for &(px, py) in &render.forepaws {
+                        let d = (p - vec2(px, py)).length() / size as f32;
+                        amount *= 1. - grip * smooth((0.079 - d) / 0.026);
+                    }
+                }
+                // Only the two actual pad contacts cover the top of a
+                // pinned toy. Even the smallest ball stays visible below.
+                if pin {
+                    let p = pixel + vec2(dx as f32, dy as f32);
+                    let pad = (r * 0.43).min(size as f32 * 0.022);
+                    let nearest = render
+                        .forepaws
+                        .iter()
+                        .map(|&(px, py)| (p - vec2(px, py)).length())
+                        .fold(f32::INFINITY, f32::min);
+                    amount = amount.max(smooth(0.5 + (nearest - pad) / 1.25));
+                }
+                let ball = self.art.pixels[y as usize * side + x as usize];
+                pixels[at] = contact.composite(at, cat, ball, q, amount);
+            }
+        }
     }
 }

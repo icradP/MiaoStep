@@ -426,10 +426,19 @@ impl World {
             Stage::Recover => {
                 contact = game.mark;
                 if game.touched {
-                    let held = game.caught && (point - game.mark).length() < radius * 1.35;
+                    let held = game.caught
+                        && landing(self.balls[index].model.size) == Landing::Hug
+                        && (point - game.mark).length() < radius * 1.35;
                     let wait = if held { 0.38 } else { 0. };
                     reach = smooth(1. - (t - wait) / 0.22);
                     hug = if held { smooth(t / 0.16) * reach } else { 0. };
+                    if held {
+                        // The player still owns the ball. Use the landing
+                        // stance as the return point even as the hand moves.
+                        contact = point;
+                        aim = game.mark + vec2(0., 0.9 * radius) - game.from;
+                        pos = board.stance(hug_ground(game.landing, point, radius, hug), n);
+                    }
                 }
                 if t > 0.64 {
                     if game.caught
@@ -452,29 +461,34 @@ impl World {
         }
         let before = self.yaw;
         self.yaw = brain.turn(before, aim, 4.1 * cfg.turn_rate.sqrt(), dt);
-        let step = if game.committed() {
+        let step = if game.committed() || hug > 0. {
             0.
         } else {
             (pos - ground).length() / n
         };
         brain.footwork(step, wrap(self.yaw - before), dt, run, false);
+        let yaw = hug_yaw(self.yaw, aim, hug);
         self.action = Some(Action {
             ground: pos,
             look: point,
             contact,
-            yaw: self.yaw,
+            yaw,
             radius,
             pose: reach,
             gaze: cfg.gaze_enabled.then(|| {
-                bearing(if matches!(game.stage, Stage::Look | Stage::Travel) {
-                    focus
+                if hug > 0. {
+                    yaw
+                } else if matches!(game.stage, Stage::Look | Stage::Travel) {
+                    bearing(focus)
                 } else {
-                    to_ball
-                })
+                    bearing(to_ball)
+                }
             }),
             bubble: 0.,
             paw_mask: 3,
             hug,
+            pin: landing(self.balls[index].model.size) == Landing::Pin && game.touched,
+            tilt: Vec2::ZERO,
         });
         if let Some(stage) = next {
             if stage != Stage::Travel {

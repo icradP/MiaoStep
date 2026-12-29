@@ -114,6 +114,8 @@ pub fn wait_for_standalone_close() {
     let mut connected = false;
     loop {
         std::thread::sleep(Duration::from_millis(400));
+        #[cfg(windows)]
+        if crate::updates::install::closing() { break; }
         let now = now_epoch_ms();
         let ping = LAST_PING_MS.load(Ordering::Relaxed);
         let closed = CLOSE_SIGNAL_MS.load(Ordering::Relaxed);
@@ -418,11 +420,12 @@ pub fn handle_binary_get(raw_path: &str) -> Option<(&'static str, Vec<u8>)> {
             let service = SERVICE.get_or_init(|| Mutex::new(PanelService::new()));
             let mut panel = service.lock().ok()?;
             let PanelService {
-                cats, stage_renderer, ..
+                cats, settings, stage_renderer, ..
             } = &mut *panel;
             let rgba = stage::frame(
                 stage_renderer,
                 cats.get(index)?,
+                settings,
                 action,
                 number("tick"),
                 number("x"),
@@ -801,7 +804,7 @@ impl WorkshopSession {
 
 struct GalleryCache {
     key: (String, u64, usize),
-    frames: Vec<Vec<u8>>,
+    player: atlas::ClipPlayer,
 }
 
 struct PanelService {
@@ -831,7 +834,7 @@ impl PanelService {
             cats,
             errors,
             thumb_renderer: Renderer::new(),
-            stage_renderer: Renderer::new(),
+            stage_renderer: Renderer::live_preview(),
             thumb_cache: vec![None; count],
             workshop: WorkshopSession::new(initial_cat, Some(active_idx)),
             gallery: None,
@@ -929,30 +932,25 @@ impl PanelService {
 
     fn gallery_frame_rgba(&mut self, skin_sel: &str, clip_id: usize, frame_idx: usize) -> Option<Vec<u8>> {
         let clip = clip_id.min(23);
-        let (key_tag, rev, cat_clone) = if skin_sel == "workshop" {
-            ("workshop".to_owned(), self.workshop.rev, self.workshop.cat.clone())
+        let (key_tag, rev, cat) = if skin_sel == "workshop" {
+            ("workshop".to_owned(), self.workshop.rev, &self.workshop.cat)
         } else {
             let idx = skin_sel.parse::<usize>().ok().unwrap_or(0);
-            let c = self.cats.get(idx)?.clone();
+            let c = self.cats.get(idx)?;
             (format!("skin:{idx}"), self.skin_rev, c)
         };
         let cache_key = (key_tag, rev, clip);
         let rebuild = self
             .gallery
             .as_ref()
-            .is_none_or(|g| g.key != cache_key);
+            .is_none_or(|g| g.key != cache_key || g.player.needs_rewind(frame_idx));
         if rebuild {
-            let frames = atlas::render_clip_rgba(&cat_clone, clip, &self.settings);
             self.gallery = Some(GalleryCache {
                 key: cache_key,
-                frames,
+                player: atlas::ClipPlayer::new(cat, clip, &self.settings),
             });
         }
-        let frames = &self.gallery.as_ref()?.frames;
-        if frames.is_empty() {
-            return None;
-        }
-        Some(frames[frame_idx.min(frames.len() - 1)].clone())
+        Some(self.gallery.as_mut()?.player.frame(frame_idx))
     }
 
     fn save_and_notify(&mut self) -> Result<(), String> {
@@ -989,7 +987,12 @@ impl PanelService {
                 Ok(crate::updates::status())
             }
             "download_update" => {
-                crate::updates::download()?;
+                crate::updates::download(false)?;
+                Ok(crate::updates::status())
+            }
+            #[cfg(windows)]
+            "install_update" => {
+                crate::updates::download(true)?;
                 Ok(crate::updates::status())
             }
             "show_update" => {
@@ -1066,6 +1069,9 @@ impl PanelService {
                 Ok(json!({
                     "follow_enabled": live.follow_enabled, "pet_visible": live.pet_visible,
                     "cursor": live.cursor, "cursor_mode": live.cursor_mode,
+                    "toys_enabled": live.toys_enabled, "toy_count": live.toy_count,
+                    "toy_style": live.toy_style, "toy_mixed": live.toy_mixed,
+                    "toy_size": live.toy_size, "toy_slots": live.toy_slots,
                     "skin": live.skin, "size_points": live.base_points(), "auto_size": live.auto_size,
                     "sit_after": live.sit_after, "nap_after": live.nap_after,
                     "hotkeys": live.hotkeys, "failed": registration_failures(),
@@ -1751,6 +1757,9 @@ impl PanelService {
             "launch_desktop" => {
                 #[cfg(windows)]
                 {
+                    if crate::win::tray_running() {
+                        return Ok(json!({ "launched": false }));
+                    }
                     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
                     std::process::Command::new(exe)
                         .spawn()
@@ -1917,12 +1926,19 @@ mod tests {
     #[test]
     fn stage_frames_support_the_skin_picker_and_all_six_actions() {
         for index in 0..3 {
-            for action in ["portrait", "move", "tap", "roll", "shake", "sleep", "meow"] {
+            for action in [
+                "portrait", "move", "tap", "roll", "shake", "sleep", "meow",
+                "toy-push", "toy-bat", "toy-chase", "toy-pounce", "toy-hug", "toy-toss",
+            ] {
                 let path = format!("/api/stage/frame?index={index}&action={action}&small=1&tick=12");
                 let (_, pixels) = handle_binary_get(&path).unwrap();
                 assert_eq!(pixels.len(), 160 * 160 * 4);
                 assert!(pixels.chunks_exact(4).any(|p| p[3] == 0));
                 assert!(pixels.chunks_exact(4).any(|p| p[3] > 0));
+                if action.starts_with("toy-") {
+                    let (_, later) = handle_binary_get(&path.replace("tick=12", "tick=43")).unwrap();
+                    assert!(pixels != later);
+                }
             }
         }
         let (_, left) = handle_binary_get("/api/stage/frame?index=0&x=-100").unwrap();

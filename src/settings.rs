@@ -93,6 +93,9 @@ pub struct Settings {
     pub toy_tease_tries: u8,
     pub toy_tease_seconds: f32,
     pub toy_mixed: bool,
+    pub toy_style: Option<crate::yarn::Style>,
+    pub toy_size: f32,
+    pub toy_slots: Vec<crate::yarn::ToySlot>,
     pub toy_inertia: f32,
     pub toy_watch: bool,
     pub toy_watch_s: f32,
@@ -116,6 +119,10 @@ pub struct Settings {
     pub toy_push_route: u8,
     pub pickup: bool,
     pub pickup_delay: f32,
+    pub roam_enabled: bool,
+    #[serde(deserialize_with = "whole_number")]
+    pub roam_interest: u8,
+    pub roam_interval: f32,
     pub toy_push_forever: bool,
     pub toy_push_seconds: f32,
     pub toy_reverse_chance: f32,
@@ -379,6 +386,9 @@ impl Default for Settings {
             toy_tease_tries: 2,
             toy_tease_seconds: 8.,
             toy_mixed: false,
+            toy_style: None,
+            toy_size: 18.,
+            toy_slots: Vec::new(),
             toy_inertia: 1.,
             toy_watch: true,
             toy_watch_s: 0.45,
@@ -398,7 +408,10 @@ impl Default for Settings {
             toy_push_loop: true,
             toy_push_route: 0,
             pickup: true,
-            pickup_delay: 0.30,
+            pickup_delay: 0.18,
+            roam_enabled: true,
+            roam_interest: 0,
+            roam_interval: 12.,
             toy_push_forever: false,
             toy_push_seconds: 20.,
             toy_reverse_chance: 42.,
@@ -688,6 +701,7 @@ impl Settings {
     // hosts and the gallery start from this one interactive profile.
     pub(crate) fn desktop() -> Self {
         Self {
+            hotkeys: crate::controls::toy_keys(),
             size_points: 112,
             auto_size: true,
             spin_px: 96.,
@@ -817,6 +831,11 @@ impl Settings {
         self.cursor_radius = self.cursor_radius.clamp(2., 24.);
         self.yarn_model.validate();
         self.toy_count = self.toy_count.clamp(1, 24);
+        self.toy_size = self.toy_size.clamp(5., 50.);
+        self.toy_slots.truncate(self.toy_count as usize);
+        for slot in &mut self.toy_slots {
+            slot.size = slot.size.clamp(5., 50.);
+        }
         self.toy_inertia = self.toy_inertia.clamp(0.3, 3.);
         self.toy_watch_s = self.toy_watch_s.clamp(0.15, 2.);
         self.toy_idle_s = self.toy_idle_s.clamp(1., 90.);
@@ -845,6 +864,8 @@ impl Settings {
         self.toy_wait_pose = self.toy_wait_pose.min(3);
         self.toy_push_route = self.toy_push_route.min(3);
         self.pickup_delay = self.pickup_delay.clamp(0.12, 1.2);
+        self.roam_interest = self.roam_interest.min(3);
+        self.roam_interval = self.roam_interval.clamp(4., 90.);
         self.toy_tries = self.toy_tries.clamp(1, 5);
         self.toy_run_weight = self.toy_run_weight.clamp(0., 100.);
         self.toy_dash_weight = self.toy_dash_weight.clamp(0., 100.);
@@ -969,6 +990,9 @@ impl Settings {
     fn from_profile(text: &str) -> Option<Self> {
         let text = text.trim_start_matches('\u{feff}');
         let mut cfg = serde_json::from_str::<Self>(text).ok()?;
+        if !text.contains("\"hotkeys\"") {
+            cfg.hotkeys = crate::controls::toy_keys();
+        }
         // Older panels wrote all defaults to disk. Migrate just the legacy
         // default, keeping custom labels and explicit edits in newer files.
         if cfg.toy_message == "喵，再丢一次" && !text.contains("\"toy_hunt_rounds\"") {

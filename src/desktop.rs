@@ -21,6 +21,7 @@ use crate::{
     motion::{Form, GROUND_Y, desktop_turn},
     pose::{Vec2, vec2},
 };
+pub(crate) use toys::showcase;
 // 256 logical points at up to 400% display scaling.
 pub(crate) const MAX_BITMAP: usize = 1024;
 
@@ -387,6 +388,7 @@ pub(crate) struct Pet {
     parked: bool,
     nap: sleep::Nap,
     pickup: pickup::Pickup,
+    roam: toys::roam::Roam,
     handoff: handoff::Handoff,
     pub(crate) silhouette: hit::Silhouette,
     parked_press: Option<u32>,
@@ -442,6 +444,7 @@ impl Pet {
             parked: false,
             nap: Default::default(),
             pickup: Default::default(),
+            roam: Default::default(),
             handoff: Default::default(),
             silhouette: Default::default(),
             parked_press: None,
@@ -488,6 +491,7 @@ impl Pet {
     pub(crate) fn play_dpi(&self, previous: usize, next: usize) -> usize {
         let playing = self.toys.held().is_some()
             || self.toys.action.is_some()
+            || self.roam.active()
             || self.pickup.active()
             || self.handoff.active()
             || self.parked_press.is_some();
@@ -534,6 +538,7 @@ impl Pet {
         self.focus = Default::default();
         self.pivot = Default::default();
         self.pickup = Default::default();
+        self.roam = Default::default();
         self.handoff = Default::default();
         self.silhouette = Default::default();
         self.parked_press = None;
@@ -598,7 +603,9 @@ impl Pet {
         if input.paint == 0 {
             return Frame::default();
         }
-        let n = (input.points * input.scale).round().clamp(16., MAX_BITMAP as f32) as usize;
+        let n = (input.points * input.scale)
+            .round()
+            .clamp(16., MAX_BITMAP as f32) as usize;
         let scene = &mut self.scene;
         scene.render.shadow_amount = scene.motion.settings.shadow_strength;
         scene.render.draw_into(
@@ -701,6 +708,7 @@ impl Pet {
         }
         // A tentative pickup is not a pause. Keep the play clock and
         // current footing until a deliberate long press takes ownership.
+        let was_playing = self.toys.action.is_some();
         self.toys.update_on(
             &self.scene.motion.settings,
             if self.pickup.active() || matches!(self.parked_press, Some(0 | 1)) {
@@ -717,6 +725,9 @@ impl Pet {
             self.pointer.center,
         );
         let play = self.toys.action;
+        if input.paint != 0 {
+            self.advance_roam(input, was_playing && play.is_none());
+        }
         if input.paint != 0 && self.scene.motion.settings.yarn() {
             let cfg = &self.scene.motion.settings;
             let mut obstacles = [(Vec2::ZERO, 0.); 25];
@@ -731,6 +742,15 @@ impl Pet {
                     count += 1;
                 }
             }
+            self.pointer.contacts(
+                (pointer + self.pointer.center, cfg.radius(input.points)),
+                input.scale,
+                self.toys
+                    .balls
+                    .iter()
+                    .filter(|_| cfg.yarn_collision && self.toys.held().is_none())
+                    .map(|b| b.circle()),
+            );
             self.pointer.simulate_thread(
                 &cfg.yarn_model,
                 input.dt,
@@ -800,13 +820,14 @@ impl Pet {
                 .pickup
                 .ground()
                 .or_else(|| play.map(|a| a.ground))
+                .or_else(|| self.roam.ground())
                 .or(self.last_ground)
                 .unwrap_or(pointer);
             let ground = if pinned {
                 self.handoff.place(
                     self.last_ground,
                     goal,
-                    play.is_some() && !self.toys.settling(),
+                    self.roam.active() || play.is_some() && !self.toys.settling(),
                     self.pickup.active() || self.toys.committed(),
                     self.toys.epoch,
                     input.points,
@@ -864,6 +885,7 @@ impl Pet {
             self.toys
                 .finish_contact(&self.scene, &frame, input, self.displays.play_areas());
             if self.toys.moving()
+                || self.roam.active()
                 || self.handoff.active()
                 || self.pickup.armed()
                 || self.pickup.active()
@@ -901,6 +923,7 @@ impl Pet {
                 pointer + vec2(frame.x, frame.y) + foot,
                 input.points,
                 &self.scene.render,
+                self.scene.motion.settings.pet_opacity,
             );
             // Keep the pointer visible even on a translucent pet.
             let cfg = &self.scene.motion.settings;
@@ -915,6 +938,7 @@ impl Pet {
                 &frame,
                 input.points.clamp(16., 512.),
                 &mut self.pixels,
+                &self.scene.render,
                 grasp,
             );
         }
@@ -982,7 +1006,9 @@ impl Pet {
         input.dt = dt;
         self.select_skin(input.skin as usize);
         let density = input.scale.min(MAX_BITMAP as f32 / input.points);
-        let n = (input.points * density).round().clamp(16., MAX_BITMAP as f32) as u32;
+        let n = (input.points * density)
+            .round()
+            .clamp(16., MAX_BITMAP as f32) as u32;
         let motion = &mut self.scene.motion;
         motion.set_dpi((96. * density).round() as usize);
         motion.set_scale(n as f32 / 190.);
@@ -1041,6 +1067,7 @@ impl Pet {
             .pickup
             .yaw()
             .or_else(|| self.toys.action.map(|a| a.yaw))
+            .or_else(|| self.roam.yaw())
         {
             // Play has its own planted ground path. Do not interpret a
             // moving ball or a portal exit as a mouse flick or a shake.
@@ -1074,6 +1101,7 @@ impl Pet {
         let motion = &mut scene.motion;
         let interrupted = self.attached
             || self.pickup.active()
+            || self.roam.active()
             || self.toys.action.is_some()
             || self.pointer.held.is_some()
             || holding_fall
@@ -1184,9 +1212,9 @@ impl Pet {
         } else {
             scene.advance_frame(dt, d.x, d.y, buttons, input.wheel, n as usize)
         };
-        if let Some(play) = self.toys.action {
-            state.1 = play.yaw;
-            scene.motion.step_around_heel(play.yaw, play.yaw);
+        if let Some(yaw) = self.toys.action.map(|a| a.yaw).or_else(|| self.roam.yaw()) {
+            state.1 = yaw;
+            scene.motion.step_around_heel(yaw, yaw);
         }
         // Button edges can arrive between display ticks. Evaluate the same
         // landing clock there, before returning an unpainted input sample.
@@ -1429,7 +1457,7 @@ impl Pet {
             if let Some(aim) = parked_gaze {
                 let weight = if !aim.active {
                     0.
-                } else if self.toys.action.is_some() {
+                } else if self.toys.action.is_some() || self.roam.active() {
                     1. - fx.sleep
                 } else {
                     attention * scene.motion.parked_attention()
@@ -1454,6 +1482,7 @@ impl Pet {
             scene.render.gaze = Default::default();
         }
         self.toys.animate(scene, &mut state.0);
+        self.roam.animate(&mut state.0);
         if let Some(last) = self.last_ground {
             let ground = if parked_gaze.is_some() {
                 point
@@ -1516,7 +1545,13 @@ impl Pet {
         }
         scene.render.gaze.pivot = transfer.map_or(0., |step| step.weight());
         if let Some(play) = self.toys.action {
-            play.paint(&mut state.0, &mut scene.render, foot, density);
+            play.paint(
+                &mut state.0,
+                &mut scene.render,
+                foot,
+                density,
+                &scene.cats[scene.index],
+            );
         }
         if let Some(step) = transfer {
             step.pose(&mut state.0, grip.is_some());
@@ -1669,7 +1704,11 @@ mod tests {
     fn follow_notices_only_fire_on_real_toggles_in_either_direction() {
         for initial in [true, false] {
             let mut pet = Pet::new();
-            let input = Input { points: 85., paint: 1, ..at(640., 350.) };
+            let input = Input {
+                points: 85.,
+                paint: 1,
+                ..at(640., 350.)
+            };
             update_actions(&mut pet, |s| {
                 s.follow_enabled = initial;
                 s.say_seconds = 0.6;
@@ -1706,7 +1745,11 @@ mod tests {
     #[test]
     fn follow_notice_can_restart_during_a_fade_without_moving_the_pet() {
         let mut pet = Pet::new();
-        let input = Input { points: 48., paint: 1, ..at(2., 1.) };
+        let input = Input {
+            points: 48.,
+            paint: 1,
+            ..at(2., 1.)
+        };
         let f = pet.sample(input);
         pet.scene.motion.settings.follow_enabled = false;
         for _ in 0..60 {

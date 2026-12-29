@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! A rolling sphere with wrapped yarn and a small editable longitude/latitude
 //! texture. The same surface sampler drives the editor and both desktop hosts.
+mod contact;
 mod strand;
 use crate::{
     cat::Ink,
@@ -11,6 +12,7 @@ use crate::{
     raster::{mix, smooth},
     settings::Settings,
 };
+pub(crate) use contact::Contact;
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 
@@ -31,6 +33,12 @@ pub(crate) enum Style {
     Yarn,
     Tennis,
     Soccer,
+    Star,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+pub(crate) struct ToySlot {
+    pub style: Style,
+    pub size: f32,
 }
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
@@ -79,6 +87,10 @@ impl Design {
                 d.base = Ink(0xf8f8f1);
                 d.thread = Ink(0x21242b);
             }
+            Style::Star => {
+                d.base = Ink(0xe4473d);
+                d.thread = Ink(0xfff6df);
+            }
             Style::Yarn => {}
         }
         d
@@ -123,6 +135,47 @@ impl Design {
 }
 
 impl Settings {
+    pub(crate) fn selected_toy(&self) -> ToySlot {
+        ToySlot {
+            style: self.toy_style.unwrap_or(self.yarn_model.style),
+            size: self.toy_size,
+        }
+    }
+
+    pub(crate) fn placed_toy(&self, index: usize) -> ToySlot {
+        let mut slot = self
+            .toy_slots
+            .get(index)
+            .copied()
+            .unwrap_or_else(|| self.selected_toy());
+        if self.toy_mixed {
+            slot.style = [Style::Yarn, Style::Tennis, Style::Soccer, Style::Star][index % 4];
+        }
+        slot
+    }
+
+    pub(crate) fn set_toy_count(&mut self, next: u8) {
+        let next = next.min(24);
+        if !self.toys_enabled || next == 0 {
+            self.toy_slots.clear();
+        }
+        self.toy_slots.resize(next as usize, self.selected_toy());
+        self.toys_enabled = next != 0;
+        self.toy_count = next.max(1);
+    }
+
+    pub(crate) fn largest_toy(&self) -> f32 {
+        (0..self.toy_count as usize)
+            .map(|i| self.placed_toy(i).size)
+            .fold(0., f32::max)
+    }
+
+    pub(crate) fn toy_design(&self) -> Design {
+        let mut model = self.yarn_model.preset(self.selected_toy().style);
+        model.size = self.toy_size;
+        model
+    }
+
     pub(crate) fn attached(&self) -> bool {
         self.cursor_mode && self.follow_enabled && self.pet_visible
     }
@@ -207,6 +260,24 @@ fn soccer(q: Vec3, r: f32) -> (f32, f32) {
     )
 }
 
+// A curved brass seam and a four-point enamel clasp, in object space so
+// rolling a desktop toy turns the decoration along with its shell.
+fn star_shell(model: &Design, q: Vec3, r: f32) -> u32 {
+    let seam = q.y + 0.13 * q.x - 0.14 * q.z;
+    let mut color = mix(model.base.0, model.thread.0, smooth(0.5 + seam * r));
+    color = mix(color, 0x723637, smooth(0.5 + (0.093 - seam.abs()) * r));
+    color = mix(color, 0xf4b346, smooth(0.5 + (0.042 - seam.abs()) * r));
+    if q.z > 0.65 {
+        let x = q.x.abs();
+        let y = (q.y - 0.12).abs();
+        let d = x.max(y) + 1.8 * x.min(y);
+        color = mix(color, 0x73383b, smooth(0.5 + (0.43 - d) * r * 0.6));
+        color = mix(color, 0xffbb38, smooth(0.5 + (0.33 - d) * r * 0.6));
+        color = mix(color, 0xfff4b0, smooth(0.5 + (0.16 - d) * r * 0.6));
+    }
+    color
+}
+
 fn surface(model: &Design, map: &[u32], rot: Rotation, normal: Vec3, r: f32) -> u32 {
     let q = rot.rotate(normal);
     if model.style != Style::Yarn {
@@ -222,7 +293,12 @@ fn surface(model: &Design, map: &[u32], rot: Rotation, normal: Vec3, r: f32) -> 
             }
             _ => 0.,
         };
-        let raw = texture_at(map, q, mix(model.base.0, model.thread.0, stripe));
+        let shell = if model.style == Style::Star {
+            star_shell(model, q, r)
+        } else {
+            mix(model.base.0, model.thread.0, stripe)
+        };
+        let raw = texture_at(map, q, shell);
         let shaded = mix(raw, 0x1a1622, 0.24 * (1. - light).max(0.));
         return mix(shaded, 0xffffff, 0.12 * light.max(0.).powi(4));
     }
@@ -262,16 +338,21 @@ fn surface(model: &Design, map: &[u32], rot: Rotation, normal: Vec3, r: f32) -> 
     )
 }
 
+fn rim_width(r: f32) -> f32 {
+    (r * 0.065).clamp(0.8, 4.)
+}
+
 fn sphere(
     buf: &mut [u32],
     n: usize,
-    center: Vec2,
+    neighbors: &[(Vec2, f32)],
     r: f32,
     model: &Design,
     map: &[u32],
     rotation: Rotation,
 ) {
-    let rim = (r * 0.065).clamp(0.8, 4.);
+    let center = Vec2::splat(n as f32 * 0.5);
+    let rim = rim_width(r);
     let end = r + rim + 1.;
     for y in ((center.y - end).max(0.) as usize)..((center.y + end).ceil() as usize).min(n) {
         for x in ((center.x - end).max(0.) as usize)..((center.x + end).ceil() as usize).min(n) {
@@ -281,7 +362,17 @@ fn sphere(
                 continue;
             }
             let p = &mut buf[y * n + x];
-            fx::over(p, 0xfff9df, (r + rim + 0.5 - d).clamp(0., 1.));
+            // A shared edge belongs to neither outline. Measure the space
+            // left for both strokes along the arc, including tangencies.
+            let exposed = if d < r - rim {
+                1.
+            } else {
+                neighbors.iter().fold(1_f32, |k, &(offset, other)| {
+                    let gap = (delta - offset).length() - other + d - r;
+                    k.min(smooth(gap / (rim + rim_width(other))))
+                })
+            };
+            fx::over(p, 0xfff9df, exposed * (r + rim + 0.5 - d).clamp(0., 1.));
             if d > r + 0.5 {
                 continue;
             }
@@ -293,7 +384,7 @@ fn sphere(
             } else {
                 0x373331
             };
-            color = mix(color, edge, 0.65 * smooth(1. - (r - d) / rim));
+            color = mix(color, edge, exposed * 0.65 * smooth(1. - (r - d) / rim));
             fx::over(p, color, (r + 0.5 - d).clamp(0., 1.));
         }
     }
@@ -304,7 +395,7 @@ pub(crate) fn preview(mut model: Design, yaw: f32, pitch: f32) -> String {
     let map = model.flatten();
     let mut pixels = vec![0; 256 * 256];
     let rot = Rotation::from_vector(Vec3::X * pitch).then(Rotation::from_vector(Vec3::Y * yaw));
-    sphere(&mut pixels, 256, Vec2::splat(128.), 111., &model, &map, rot);
+    sphere(&mut pixels, 256, &[], 111., &model, &map, rot);
     let mut bytes = Vec::with_capacity(pixels.len() * 4);
     for px in pixels {
         let [a, r, g, b] = px.to_be_bytes();
@@ -344,6 +435,7 @@ pub(crate) struct Pointer {
     lift: f32,
     tail_angle: f32,
     cached: Option<(f32, f32, f32)>,
+    neighbors: Vec<(Vec2, f32)>,
     push: Vec2,
     pub keep_arrow: bool,
     pub held: Option<f32>,
@@ -364,6 +456,7 @@ impl Default for Pointer {
             lift: 0.,
             tail_angle: 0.,
             cached: None,
+            neighbors: Vec::new(),
             push: Vec2::ZERO,
             keep_arrow: false,
             held: None,
@@ -416,6 +509,7 @@ impl Pointer {
         self.held = None;
         self.move_by = Vec2::ZERO;
         self.strand = Default::default();
+        self.neighbors.clear();
         self.cached = None;
         self.previous = None;
         self.extra = false;
@@ -685,7 +779,7 @@ impl Pointer {
             sphere(
                 &mut self.pixels,
                 width,
-                mid,
+                &self.neighbors,
                 r,
                 model,
                 &self.map,
@@ -711,6 +805,7 @@ impl Pointer {
         frame: &crate::desktop::Frame,
         points: f32,
         cat: &mut [u32],
+        render: &crate::model::Renderer,
         grasp: bool,
     ) {
         if !cfg.yarn() || frame.pixels == 0 || self.held.is_some() && !cfg.attached() {
@@ -737,6 +832,15 @@ impl Pointer {
         }
         let left = (center.x - mid.x).round() as isize;
         let top = (center.y - mid.y).round() as isize;
+        let behind = center.y + r * crate::motion::GROUND_HEIGHT < n as f32 * (126. / 190.);
+        let contact = Contact {
+            render,
+            size: n,
+            opacity: cfg.pet_opacity,
+            art: self,
+            model: &cfg.yarn_model,
+            radius: r,
+        };
         for (k, &px) in self.pixels.iter().enumerate() {
             if px == 0 {
                 continue;
@@ -746,9 +850,14 @@ impl Pointer {
             if x >= n || y >= n {
                 continue;
             }
-            let dest = &mut cat[y * n + x];
-            let thread = (vec2(x as f32, y as f32) - center).length() > pad;
-            *dest = if grasp || thread {
+            let at = y * n + x;
+            let dest = &mut cat[at];
+            let q = vec2((k % width) as f32 + 0.5, (k / width) as f32 + 0.5) - mid;
+            let back = behind || grasp;
+            *dest = if *dest != 0 && q.length_squared() <= contact.extent().powi(2) {
+                let fur = contact.composite(at, *dest, px, q, if back { 0. } else { 1. });
+                over(fur, px)
+            } else if back || q.length_squared() > pad * pad {
                 over(*dest, px)
             } else {
                 over(px, *dest)

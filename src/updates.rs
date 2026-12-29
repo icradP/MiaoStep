@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! The desktop and the panel share one read-only GitHub Releases client.
+//! The desktop and the panel share one fixed-source GitHub Releases client.
 //! Neither RPC arguments nor settings can supply a URL, command or file path.
 use crate::settings;
 use serde::Deserialize;
@@ -17,6 +17,9 @@ use ureq::{
     config::Config,
     tls::{RootCerts, TlsConfig, TlsProvider},
 };
+
+#[cfg(windows)]
+pub(crate) mod install;
 
 const API: &str = "https://api.github.com/repos/icradP/MiaoStep/releases/latest";
 pub(crate) const RELEASES: &str = "https://github.com/icradP/MiaoStep/releases";
@@ -238,15 +241,19 @@ fn store(
     result.map(|_| path)
 }
 
-fn pull(package: &Package, dir: &Path, progress: impl FnMut(u64)) -> Result<PathBuf, String> {
-    let expected = match &package.digest {
+fn expected_hash(package: &Package) -> Result<String, String> {
+    Ok(match &package.digest {
         Some(hex) => hex.clone(),
         None => listed_hash(
             &small_file(&package.url("SHA256SUMS.txt"), 65536)?,
             &package.name,
         )
         .ok_or("发布页的校验列表中没有此安装包。")?,
-    };
+    })
+}
+
+fn pull(package: &Package, dir: &Path, progress: impl FnMut(u64)) -> Result<PathBuf, String> {
+    let expected = expected_hash(package)?;
     let url = package.url(&package.name);
     let stream = response(&url, 180)?;
     store(stream, dir, package, &expected, progress)
@@ -256,6 +263,7 @@ fn pull(package: &Package, dir: &Path, progress: impl FnMut(u64)) -> Result<Path
 struct State {
     checking: bool,
     downloading: bool,
+    installing: bool,
     checked: bool,
     received: u64,
     latest: Option<Package>,
@@ -273,8 +281,14 @@ fn state() -> MutexGuard<'static, State> {
 }
 
 impl State {
+    fn busy(&self) -> bool {
+        self.downloading || self.checking || self.installing
+    }
+
     fn phase(&self) -> &'static str {
-        if self.downloading {
+        if self.installing {
+            "installing"
+        } else if self.downloading {
             "downloading"
         } else if self.checking {
             "checking"
@@ -326,7 +340,7 @@ pub(crate) fn status() -> Value {
     let pkg = s.latest.as_ref();
     json!({"phase":s.phase(),"version":VERSION,"latest":pkg.map(|p|&p.tag),
         "file":pkg.map(|p|&p.name),"total":pkg.map_or(0,|p|p.size),
-        "received":s.received,"error":s.error,"open":open})
+        "received":s.received,"error":s.error,"saved":s.saved.is_some(),"open":open})
 }
 
 pub(crate) fn request_panel() {
@@ -341,7 +355,7 @@ pub(crate) fn request_panel() {
 
 pub(crate) fn check(automatic: bool) {
     let mut s = state();
-    if s.downloading || s.checking {
+    if s.busy() {
         return;
     }
     s.checking = true;
@@ -351,7 +365,24 @@ pub(crate) fn check(automatic: bool) {
         .name("miaostep-release".into())
         .spawn(move || {
             let result = latest(VERSION, PLATFORM);
-            let notice = state().checked(result);
+            #[cfg(windows)]
+            let cached = result
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .and_then(|p| install::cached(p, &settings::data_dir().join("updates")));
+            let notice = {
+                let mut s = state();
+                let notice = s.checked(result);
+                #[cfg(windows)]
+                if let Some(pkg) = &s.latest
+                    && pkg.digest.is_some()
+                {
+                    s.received = if cached.is_some() { pkg.size } else { 0 };
+                    s.saved = cached;
+                }
+                notice
+            };
             if automatic
                 && let Some(tag) = notice
                 && let Some(show) = ANNOUNCE.get()
@@ -364,32 +395,65 @@ pub(crate) fn check(automatic: bool) {
     }
 }
 
-pub(crate) fn download() -> Result<(), String> {
+pub(crate) fn download(install: bool) -> Result<(), String> {
     let mut s = state();
-    if s.downloading || s.checking {
+    if s.busy() {
         return Err("正在处理更新，请稍候。".into());
     }
     let package = s.latest.clone().ok_or("请先检查更新。")?;
-    s.downloading = true;
-    s.saved = None;
-    s.received = 0;
+    s.installing = install && s.saved.is_some();
+    s.downloading = !s.installing;
+    s.received = if s.installing { package.size } else { 0 };
     s.error = None;
     drop(s);
     let worker = thread::Builder::new()
         .name("miaostep-download".into())
         .spawn(move || {
-            let dir = settings::data_dir().join("updates");
-            let result = pull(&package, &dir, |n| state().received = n);
-            let mut s = state();
-            s.downloading = false;
-            match result {
-                Ok(path) => s.saved = Some(path),
-                Err(e) => s.error = Some(e),
+            if let Err(e) = acquire(package, install) {
+                let mut s = state();
+                s.downloading = false;
+                s.installing = false;
+                s.error = Some(e);
             }
         });
     if worker.is_err() {
-        state().downloading = false;
+        let mut s = state();
+        s.downloading = false;
+        s.installing = false;
         return Err("无法启动下载，请重试。".into());
+    }
+    Ok(())
+}
+
+fn acquire(mut package: Package, install: bool) -> Result<(), String> {
+    let dir = settings::data_dir().join("updates");
+    package.digest = Some(expected_hash(&package)?);
+    #[cfg(windows)]
+    let cached = install::cached(&package, &dir);
+    #[cfg(not(windows))]
+    let cached: Option<PathBuf> = None;
+    let path = if let Some(path) = cached {
+        path
+    } else {
+        {
+            let mut s = state();
+            s.installing = false;
+            s.downloading = true;
+            s.saved = None;
+            s.received = 0;
+        }
+        pull(&package, &dir, |n| state().received = n)?
+    };
+    {
+        let mut s = state();
+        s.saved = Some(path.clone());
+        s.received = package.size;
+        s.downloading = false;
+        s.installing = install && cfg!(windows);
+    }
+    #[cfg(windows)]
+    if install {
+        install::launch(&package, &path)?;
     }
     Ok(())
 }

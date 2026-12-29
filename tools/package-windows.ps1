@@ -29,11 +29,14 @@ try {
     $dist = New-Item -ItemType Directory -Path (Join-Path $root 'dist') -Force
     $archive = Join-Path $dist.FullName "MiaoStep-$version-Windows-x64-Portable.zip"
     try {
-        Copy-Item -LiteralPath $exe, 'defaults.json', 'cat.ico', 'Preview.cmd', 'README.md', 'LICENSE' -Destination $bundle.FullName
-        Copy-Item -LiteralPath 'cats', 'notices', 'docs', 'examples' -Destination $bundle.FullName -Recurse
+        Copy-Item -LiteralPath $exe, 'defaults.json', 'cat.ico', 'Panel.cmd', 'Preview.cmd', 'README.md', 'LICENSE' -Destination $bundle.FullName
+        # A portable installation may also contain the user's own cats.
+        $cats = New-Item -ItemType Directory -Path (Join-Path $bundle.FullName 'cats')
+        Copy-Item -LiteralPath 'cats/01-Black.json', 'cats/02-Columbia.json', 'cats/03-Sesame.json' -Destination $cats.FullName
+        Copy-Item -LiteralPath 'notices', 'docs', 'examples' -Destination $bundle.FullName -Recurse
         $program = Join-Path $bundle.FullName 'MiaoStep.exe'
         foreach ($check in '--panel-check', '--smoke') {
-            $process = Start-Process -FilePath $program -ArgumentList $check -WorkingDirectory $bundle.FullName -Wait -PassThru
+            $process = Start-Process -FilePath $program -ArgumentList $check -WorkingDirectory $bundle.FullName -WindowStyle Hidden -Wait -PassThru
             if ($process.ExitCode -ne 0) { throw "$check failed with exit code $($process.ExitCode)" }
             Write-Host "$check passed"
         }

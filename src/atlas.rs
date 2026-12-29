@@ -9,31 +9,9 @@ use crate::{
     settings::Settings,
 };
 const N: usize = 288;
-const CLIPS: [(usize, f32); 24] = [
-    (32, 4.),
-    (16, 0.72),
-    (12, 0.44),
-    (32, 4.),
-    (32, 3.2),
-    (32, 2.1),
-    (32, 3.6),
-    (42, 2.8),
-    (16, 0.42),
-    (16, 0.42),
-    (20, 0.52),
-    (48, 3.6),
-    (40, 2.6),
-    (24, 2.8),
-    (28, 1.1),
-    (24, 0.64),
-    (32, 2.2),
-    (32, 1.8),
-    (32, 1.8),
-    (24, 0.64),
-    (48, 2.5),
-    (36, 1.8),
-    (32, 2.),
-    (32, 1.2),
+const DURATIONS: [f32; 24] = [
+    4., 0.72, 0.44, 4., 3.2, 2.1, 3.6, 2.8, 0.42, 0.42, 0.52, 3.6, 2.6, 2.8, 1.1, 0.64, 2.2, 1.8,
+    1.8, 0.64, 2.5, 1.8, 2., 1.2,
 ];
 fn pointer(id: usize, tick: i32) -> Option<(i32, i32)> {
     let ramp = |start: i32, span: i32, pixels: f32| {
@@ -232,9 +210,9 @@ fn apply_wheel_settings(cfg: &Settings, target: &mut Settings) {
     target.scroll_tail = cfg.scroll_tail;
 }
 
-fn clip_info(id: usize, cfg: &Settings) -> (usize, f32) {
+fn clip_seconds(id: usize, cfg: &Settings) -> f32 {
     if !matches!(id, 15 | 19 | 20) {
-        return CLIPS[id];
+        return DURATIONS[id];
     }
     // Measure the same roll without rasterizing. Do not cut off the
     // final rotation or the return to standing on a slow multi-turn clip.
@@ -245,64 +223,119 @@ fn clip_info(id: usize, cfg: &Settings) -> (usize, f32) {
         m.advance(1. / 60., 0., 0., 0, wheel_sample(id, tick));
         if tick >= last && !m.rolling() {
             let seconds = (tick + 1) as f32 / 60. + 0.11 / cfg.scroll_speed + 0.16;
-            return (((seconds * 36.).ceil() as usize).clamp(24, 144), seconds);
+            return seconds;
         }
     }
-    CLIPS[id]
+    DURATIONS[id]
+}
+
+fn clip_info(id: usize, cfg: &Settings) -> (usize, f32) {
+    let seconds = clip_seconds(id, cfg);
+    ((seconds * 60.).round() as usize, seconds)
 }
 
 pub fn clips_info(cfg: &Settings) -> [(usize, f32); 24] {
     std::array::from_fn(|id| clip_info(id, cfg))
 }
 
-pub fn render_clip_rgba(c: &cat::Cat, id: usize, cfg: &Settings) -> Vec<Vec<u8>> {
-    let id = id.min(CLIPS.len() - 1);
-    let (count, seconds) = clip_info(id, cfg);
-    let mut position = Vec2::ZERO;
-    let mut pet = Pet::from_cats(vec![c.clone()]);
-    pet.scene.motion.settings.signature = id == 22;
-    if id == 17 {
-        pet.scene.motion.settings.hold_delay = cfg.hold_delay;
-    }
-    if matches!(id, 15 | 19 | 20) {
-        apply_wheel_settings(cfg, &mut pet.scene.motion.settings);
-        for _ in 0..20 {
-            position += vec2(5., 1.3);
-            pet.sample(Input {
-                x: position.x,
-                y: position.y,
-                dt: 1. / 60.,
-                points: N as f32,
-                scale: 1.,
-                ..Input::default()
-            });
+// Keep the live simulation, not hundreds of RGBA frames. Seeking forward
+// advances the same 60 Hz inputs without rasterizing intervening poses.
+pub struct ClipPlayer {
+    id: usize,
+    position: Vec2,
+    pet: Pet,
+    next: usize,
+    count: usize,
+}
+
+impl ClipPlayer {
+    pub fn new(c: &cat::Cat, id: usize, cfg: &Settings) -> Self {
+        let (count, _) = clip_info(id, cfg);
+        let mut position = Vec2::ZERO;
+        let mut pet = Pet::from_cats(vec![c.clone()]);
+        pet.scene.motion.settings.signature = id == 22;
+        if id == 17 {
+            pet.scene.motion.settings.hold_delay = cfg.hold_delay;
         }
-    }
-    for tick in -offset(id)..0 {
-        sample(&mut position, &mut pet, id, tick, false);
-    }
-    let mut out = Vec::with_capacity(count);
-    let mut tick = 0;
-    for idx in 0..count {
-        let target = ((idx as f32 / count as f32) * seconds * 60.).round() as i32;
-        while tick < target {
+        if matches!(id, 15 | 19 | 20) {
+            apply_wheel_settings(cfg, &mut pet.scene.motion.settings);
+            for _ in 0..20 {
+                position += vec2(5., 1.3);
+                pet.sample(Input {
+                    x: position.x,
+                    y: position.y,
+                    dt: 1. / 60.,
+                    points: N as f32,
+                    scale: 1.,
+                    ..Input::default()
+                });
+            }
+        }
+        for tick in -offset(id)..0 {
             sample(&mut position, &mut pet, id, tick, false);
-            tick += 1;
         }
-        let rgb = sample(&mut position, &mut pet, id, tick, true).unwrap();
+        Self {
+            id,
+            position,
+            pet,
+            next: 0,
+            count,
+        }
+    }
+
+    pub fn needs_rewind(&self, frame: usize) -> bool {
+        frame.min(self.count - 1) < self.next
+    }
+
+    pub fn frame(&mut self, frame: usize) -> Vec<u8> {
+        let target = frame.min(self.count - 1);
+        while self.next < target {
+            sample(
+                &mut self.position,
+                &mut self.pet,
+                self.id,
+                self.next as i32,
+                false,
+            );
+            self.next += 1;
+        }
+        let rgb = sample(
+            &mut self.position,
+            &mut self.pet,
+            self.id,
+            target as i32,
+            true,
+        )
+        .unwrap();
+        self.next = target + 1;
         let mut rgba = Vec::with_capacity(N * N * 4);
         for px in rgb.as_chunks::<3>().0 {
             rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
         }
-        out.push(rgba);
-        tick += 1;
+        rgba
     }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clips_run_at_the_motion_clock_and_support_seeking() {
+        let cfg = Settings::desktop();
+        for (frames, seconds) in clips_info(&cfg) {
+            assert_eq!(frames, (seconds * 60.).round() as usize);
+        }
+        let cat = cat::Cat::default();
+        let mut player = ClipPlayer::new(&cat, 1, &cfg);
+        let first = player.frame(0);
+        assert!(!player.needs_rewind(1));
+        let later = player.frame(12);
+        assert_ne!(first, later);
+        assert!(player.needs_rewind(4));
+        assert_eq!(later.len(), N * N * 4);
+        assert_eq!(first, ClipPlayer::new(&cat, 1, &cfg).frame(0));
+    }
 
     #[test]
     fn multi_turn_gallery_waits_for_upright_landing() {

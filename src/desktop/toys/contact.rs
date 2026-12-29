@@ -166,12 +166,20 @@ impl World {
                         Probe::Hunt { .. } => {
                             self.solo.landed = true;
                             self.release_point = self.solo.mark;
-                            self.solo.escaped = self.solo.airborne
-                                && cfg.toy_miss
-                                && self.solo.slip * 100. < cfg.toy_miss_chance;
-                            Some(if self.solo.escaped {
+                            let deflect = landing(ball.model.size) == Landing::Deflect;
+                            self.solo.escaped = deflect
+                                || self.solo.airborne
+                                    && cfg.toy_miss
+                                    && self.solo.slip * 100. < cfg.toy_miss_chance;
+                            Some(if deflect {
+                                self.balls[index].flight_left = FLIGHT_TIME;
+                                self.dir * (i.points * 3.4 / cfg.toy_inertia.sqrt()).min(920.)
+                            } else if self.solo.escaped {
                                 self.solo.miss_velocity(self.yaw, i.points, cfg)
                             } else {
+                                // The cat absorbs the impact at the contact point.
+                                self.balls[index].flight_left = 0.;
+                                self.balls[index].lift = 0.;
                                 Vec2::ZERO
                             })
                         }

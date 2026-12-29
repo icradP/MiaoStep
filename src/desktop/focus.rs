@@ -46,6 +46,7 @@ impl super::Pet {
             && cfg.gaze_enabled
             && cfg.pet_visible
             && !self.pickup.active()
+            && !self.roam.active()
             && !self.handoff.active()
             && play.is_none()
             && held.is_none()
@@ -67,6 +68,8 @@ impl super::Pet {
             Some(action.look)
         } else if held.is_some() {
             held
+        } else if let Some(look) = self.roam.look().filter(|_| cfg.gaze_enabled) {
+            Some(look)
         } else if idle {
             let ball = self.toys.balls.iter().min_by(|a, b| {
                 (a.pos - ground)
@@ -121,6 +124,9 @@ pub(crate) struct Focus {
 }
 
 impl Focus {
+    pub(super) fn motion_point(&self) -> Option<Vec2> {
+        self.fixation.filter(|_| self.available == Some(true))
+    }
     pub(crate) fn report(&self) {
         let code = if self.available == Some(false) {
             1
@@ -431,6 +437,10 @@ mod tests {
         let mut p = Pet::new();
         let s = &mut p.scene.motion.settings;
         s.follow_enabled = false;
+        // Losing screen access during the initial glance must also cancel
+        // the planned approach, even with the strongest screen preference.
+        s.roam_enabled = true;
+        s.roam_interest = 3;
         s.custom_rest_schedule = true;
         s.sit_after = 1.;
         s.groom = false;
@@ -471,6 +481,7 @@ mod tests {
         p.focus.access(false);
         for _ in 0..22 {
             p.sample(input(60., 260.));
+            assert!(!p.roam.active());
         }
         assert!(p.scene.render.gaze.forward.x < -0.3);
         p.scene.motion.settings.screen_gaze = false;

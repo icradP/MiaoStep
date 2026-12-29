@@ -52,6 +52,7 @@ struct Pixel {
     z: f32,
     color: u32,
 }
+const OUTLINE: f32 = 2.95;
 const BLANK: Pixel = Pixel {
     d: 1000.,
     edge: 1000.,
@@ -166,6 +167,34 @@ impl Raster {
             }
         }
         height
+    }
+
+    // Recover the antialiased fill only where the final ink or outline
+    // contributed. Kept separate from the normal resolve so a free-standing
+    // cat and the editor do not pay for a second full-size texture.
+    pub(crate) fn contact_fill(&self, index: usize, out: usize) -> Option<u32> {
+        if out == 0 || self.n < out || !self.n.is_multiple_of(out) || index >= out * out {
+            return None;
+        }
+        let aa = self.n / out;
+        let left = (index % out) * aa;
+        let top = (index / out) * aa;
+        let ink = self.line.map_or(0., |(_, w)| 0.45 * w);
+        let half = 0.5 / self.scale;
+        let mut boundary = false;
+        let mut sums = [0u32; 4];
+        for y in top..top + aa {
+            for x in left..left + aa {
+                let p = self.pixels[y * self.n + x];
+                boundary |= p.edge < OUTLINE + half && p.d > -ink - half;
+                let cover = clamp(0.5 - p.d * self.scale);
+                let color = (p.color | 0xff000000).to_be_bytes();
+                for (sum, c) in sums.iter_mut().zip(color) {
+                    *sum += (c as f32 * cover + 0.5) as u32;
+                }
+            }
+        }
+        boundary.then(|| u32::from_be_bytes(sums.map(|v| (v / (aa * aa) as u32) as u8)))
     }
 
     pub fn enable_picking(&mut self, enabled: bool) {
@@ -539,7 +568,7 @@ impl Raster {
                             continue;
                         }
                         let shade = opacity * clamp(1. - sx * sx - sy * sy).powi(2);
-                        let stroke = clamp(0.5 + (2.95 - p.edge) * self.scale);
+                        let stroke = clamp(0.5 + (OUTLINE - p.edge) * self.scale);
                         let mut rgb = if let Some((ink, w)) = self.line {
                             mix(
                                 edge,

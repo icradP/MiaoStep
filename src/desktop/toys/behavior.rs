@@ -65,6 +65,11 @@ fn bearing(d: Vec2) -> f32 {
     d.x.atan2(d.y / GROUND_Y)
 }
 
+// Keep the takeoff bearing through the grip, even when the tilt crosses zero.
+fn hug_yaw(yaw: f32, approach: Vec2, hug: f32) -> f32 {
+    wrap(yaw + wrap(bearing(approach) - yaw) * hug)
+}
+
 // Integrate the same drag as Toy::step for a short lead. The next
 // sample corrects a bounce unless the flight already has a landing.
 fn lead(ball: &Toy, board: Board, cfg: &Settings, seconds: f32) -> Vec2 {
@@ -151,7 +156,7 @@ impl Behavior {
 
     // Angular acceleration is limited even when the goal crosses the back
     // of the head, and the last step slows down before transferring weight.
-    fn turn(&mut self, yaw: f32, aim: Vec2, top: f32, dt: f32) -> f32 {
+    pub(super) fn turn(&mut self, yaw: f32, aim: Vec2, top: f32, dt: f32) -> f32 {
         let error = if aim.length_squared() > 0.00001 {
             wrap(bearing(aim) - yaw)
         } else {
@@ -168,7 +173,14 @@ impl Behavior {
         wrap(yaw + arc)
     }
 
-    fn footwork(&mut self, distance: f32, yaw_delta: f32, dt: f32, running: bool, backward: bool) {
+    pub(super) fn footwork(
+        &mut self,
+        distance: f32,
+        yaw_delta: f32,
+        dt: f32,
+        running: bool,
+        backward: bool,
+    ) {
         let turn = (yaw_delta.abs() / dt / 2.8).clamp(0., 1.);
         let moving = smooth(distance / dt / 0.52);
         let fade = 1. - (-dt * 16.).exp();
@@ -180,6 +192,24 @@ impl Behavior {
         let cycles = distance / (0.32 + self.pace * 0.38) + yaw_delta.abs() * 0.57;
         let delta = cycles.min(dt * (3.1 + 1.5 * self.pace));
         self.stride = (self.stride + if backward { -delta } else { delta }).rem_euclid(1.);
+    }
+
+    pub(super) fn walk_pose(&self, p: &mut Pose) {
+        let b = self;
+        if b.stepping <= 0.001 {
+            return;
+        }
+        let mut step = pose::walk(b.stride, 0.94 - 0.62 * b.turn_step);
+        if b.pace > 0.01 {
+            step = step.lerp(&pose::gallop(b.stride, 0.92), b.pace);
+        }
+        // Alternating outer and inner paws sweep across the turning arc.
+        for (i, foot) in step.paws.iter_mut().enumerate() {
+            let wave = (TAU * b.stride + if i % 2 == 0 { 0. } else { PI }).sin();
+            foot.x += b.turn_step * wave * b.turn_speed.signum() * if i < 2 { 4. } else { -8. };
+        }
+        step.eye_open = p.eye_open;
+        *p = p.lerp(&step, b.stepping);
     }
 }
 
@@ -224,18 +254,8 @@ impl World {
                 b.last_pose = None;
             }
         }
-        if b.stepping > 0.001 && self.portal.is_none() {
-            let mut step = pose::walk(b.stride, 0.94 - 0.62 * b.turn_step);
-            if b.pace > 0.01 {
-                step = step.lerp(&pose::gallop(b.stride, 0.92), b.pace);
-            }
-            // Alternating outer and inner paws sweep across the turning arc.
-            for (i, foot) in step.paws.iter_mut().enumerate() {
-                let wave = (TAU * b.stride + if i % 2 == 0 { 0. } else { PI }).sin();
-                foot.x += b.turn_step * wave * b.turn_speed.signum() * if i < 2 { 4. } else { -8. };
-            }
-            step.eye_open = p.eye_open;
-            *p = p.lerp(&step, b.stepping);
+        if self.portal.is_none() {
+            b.walk_pose(p);
         }
         self.solo.pose(p);
         self.waiting.apply(scene, p);
@@ -387,6 +407,7 @@ impl World {
         let mut at = ground;
         let mut paw = 0.;
         let mut hug = 0.;
+        let mut tilt = Vec2::ZERO;
         let mut weight = 1.;
         let mut paw_mask = 3;
         let mut next = None;
@@ -394,6 +415,10 @@ impl World {
         // towards the centre of the elevated sphere.
         let mut aim = b.pos + vec2(0., r * 0.9) - ground;
         let mouse = board.limit(mouse, 0.);
+        // Release a small toy a little earlier. Even a light ball should
+        // still be rolling when the cat lets go and watches it arrive.
+        // Include that run in the target so the cursor clearance is unchanged.
+        let coast_distance = 0.67 * r.max(points * 0.10) + 4.;
         let handoff = |p: Vec2| {
             // Leave the tip visible, with the nearest side of the ball
             // immediately beside it. Aim inward when the mouse is at a wall.
@@ -401,7 +426,7 @@ impl World {
             if side == Vec2::ZERO {
                 side = vec2(-1., 0.);
             }
-            let distance = r * 1.92 + 6.;
+            let distance = 1.25 * r + 2. + coast_distance;
             let candidate = board.limit(mouse + side * distance, r + 3.);
             if (candidate - mouse).length() >= distance - 0.2 {
                 candidate
@@ -663,8 +688,18 @@ impl World {
                 if t >= 1. {
                     hunt.start = ground;
                     hunt.mark = b.pos;
-                    hunt.landing = stand(board, b.pos, self.dir);
+                    hunt.landing = if landing(b.model.size) == Landing::Pin {
+                        board.stance(
+                            b.pos + pin_placement(bearing(self.dir), r, points).0,
+                            points,
+                        )
+                    } else {
+                        stand(board, b.pos, self.dir)
+                    };
                     let span = (ground - hunt.landing).length() / points;
+                    if span > 0.04 {
+                        self.dir = (hunt.landing - hunt.start).normalize_or_zero();
+                    }
                     hunt.airborne = Chase::Jump.allowed(cfg) && span > 0.32;
                     hunt.duration = if hunt.airborne {
                         (0.15 + 0.16 * span) / (cfg.dash_speed * hunt.launch_speed)
@@ -712,8 +747,8 @@ impl World {
                     if hunt.escaped {
                         paw *= 1. - smooth((since - 0.065) / (cfg.dash_brake - 0.065).max(0.04));
                     } else {
-                        hug = if hunt.airborne {
-                            smooth(since / 0.17)
+                        hug = if hunt.airborne && landing(b.model.size) == Landing::Hug {
+                            smooth(since / SETTLE)
                         } else {
                             0.
                         };
@@ -722,7 +757,7 @@ impl World {
                 if done && hunt.landed {
                     brain.flight = None;
                     if !hunt.escaped {
-                        b.velocity = Vec2::ZERO;
+                        hunt.catch_feet = at;
                         next = Some(Phase::Catch);
                     } else {
                         next = Some(Phase::Watch);
@@ -739,19 +774,21 @@ impl World {
                 } else {
                     paw = 1.;
                     let load = if solo.airborne { cfg.dash_brake } else { 0. };
-                    let until = 0.78 + 0.40 * solo.tension;
-                    hug = smooth((load + age) / 0.17) * smooth((until - age) / 0.28);
+                    if landing(b.model.size) == Landing::Hug {
+                        hug = smooth((load + age) / SETTLE) * smooth((HOLD_TIME - age) / DISMOUNT);
+                        tilt = self.dir * hug_tilt(age);
+                    }
+                    aim = self.dir;
                 }
-                if (phase == Phase::Catch && age > 0.78 + 0.40 * solo.tension)
-                    || phase == Phase::Swat && paw >= 1.
-                {
-                    // Let the last catch succeed. Only release moving
-                    // prey when there is another stalk to follow.
-                    b.velocity = if phase == Phase::Catch && solo.remaining == 1 {
-                        Vec2::ZERO
-                    } else {
-                        solo.bat(self.dir, points, cfg)
-                    };
+                let hold = if landing(b.model.size) == Landing::Pin {
+                    0.72
+                } else {
+                    HOLD_TIME
+                };
+                if (phase == Phase::Catch && age > hold) || phase == Phase::Swat && paw >= 1. {
+                    if phase == Phase::Swat {
+                        b.velocity = solo.bat(self.dir, points, cfg);
+                    }
                     self.release_point = b.pos;
                     next = Some(Phase::Release);
                 }
@@ -834,7 +871,7 @@ impl World {
                             // Integrate the same exponential drag as step().
                             // Leave about a quarter-radius gap to the tip,
                             // even with the slipperiest toy setting.
-                            let coast = (r * 0.67 + 4.) * 2.65 / cfg.toy_inertia;
+                            let coast = coast_distance * 2.65 / cfg.toy_inertia;
                             (r * 2.).clamp(36., 48.).min(coast + 2.5)
                         } else {
                             (points * 1.4).min(420.)
@@ -919,6 +956,22 @@ impl World {
             }
             Phase::Rest | Phase::Next => return,
         }
+        if phase == Phase::Catch
+            || (phase == Phase::Spring && self.solo.landed && !self.solo.escaped)
+        {
+            let base = if phase == Phase::Catch {
+                self.solo.catch_feet
+            } else {
+                at
+            };
+            let target = if phase == Phase::Catch && landing(b.model.size) == Landing::Pin {
+                b.pos + pin_placement(self.yaw, r, points).0
+            } else {
+                hug_ground(base, b.pos, r, hug)
+            };
+            at = board.stance(target, points);
+            aim = self.dir;
+        }
         let rate = match phase {
             Phase::Flight => 0.,
             Phase::Notice | Phase::Watch | Phase::Offer => 2.6,
@@ -926,7 +979,9 @@ impl World {
         } * cfg.turn_rate.sqrt();
         let before = self.yaw;
         self.yaw = brain.turn(before, aim, rate, dt);
-        let travel = if phase == Phase::Flight || phase == Phase::Spring && self.solo.airborne {
+        let travel = if matches!(phase, Phase::Catch | Phase::Flight)
+            || phase == Phase::Spring && self.solo.airborne
+        {
             0.
         } else {
             (at - ground).length() / points
@@ -941,7 +996,7 @@ impl World {
                 || (phase == Phase::Carry && rally && self.solo.rally.backwards),
         );
         let visible = b.pos - vec2(0., b.lift);
-        let contact = if phase == Phase::Spring {
+        let contact = if phase == Phase::Spring && (!self.solo.landed || self.solo.escaped) {
             self.solo.mark
         } else if phase == Phase::Release {
             self.release_point
@@ -953,7 +1008,11 @@ impl World {
         } else {
             visible
         };
-        let toward = look + vec2(0., (r * 0.9 + b.lift) * weight) - at;
+        let yaw = hug_yaw(self.yaw, self.dir, hug);
+        // Once the belly covers the centre the direction to the ball is
+        // undefined. Keep the neck aligned with the shoulders as they fold.
+        let forward = vec2(yaw.sin(), yaw.cos() * GROUND_Y);
+        let toward = (look + vec2(0., (r * 0.9 + b.lift) * weight) - at).lerp(forward * r, hug);
         let gaze =
             (cfg.gaze_enabled && toward.length() > 0.5 && phase != Phase::Flight).then(|| {
                 let goal = bearing(toward);
@@ -968,12 +1027,16 @@ impl World {
             ground: at,
             look,
             contact,
-            yaw: self.yaw,
+            yaw,
             gaze,
             bubble,
             radius: r,
             pose: paw,
             hug,
+            pin: self.solo.game == Some(Game::Hunt)
+                && landing(b.model.size) == Landing::Pin
+                && matches!(phase, Phase::Spring | Phase::Catch | Phase::Release),
+            tilt,
             paw_mask,
         });
         if let Some(next) = next {

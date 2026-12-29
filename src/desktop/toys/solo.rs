@@ -156,6 +156,7 @@ pub(super) struct Solo {
     pub landed: bool,
     pub escaped: bool,
     pub mark: Vec2,
+    pub catch_feet: Vec2,
     pub game: Option<Game>,
     rack: Option<Rack>,
     pub remaining: u8,
@@ -179,7 +180,7 @@ impl Solo {
                 r.slots.len() == count
                     && r.setting == cfg.toy_corner
                     && (size - r.size).abs() < 0.5
-                    && (r.radius - size * cfg.yarn_model.size / 200.).abs() < 0.1
+                    && (r.radius - size * cfg.largest_toy() / 200.).abs() < 0.1
             })
     }
     pub fn parked(&self, i: usize) -> bool {
@@ -350,7 +351,7 @@ impl World {
                     mouse,
                     count,
                     n,
-                    n * cfg.yarn_model.size / 200.,
+                    n * cfg.largest_toy() / 200.,
                     cfg.toy_corner,
                 ) else {
                     return false;

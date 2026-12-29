@@ -42,6 +42,43 @@
   }
 
   const $ = (id) => document.getElementById(id);
+  // Only the embedded WebView2 host owns a window. A browser tab and
+  // WKWebView retain their own controls and drag regions.
+  const host = hashParams.get('host') === 'win32' && window.chrome?.webview;
+  if (host) {
+    document.documentElement.classList.add('win-frame');
+    $('windowControls').hidden = false;
+    const maximize = document.querySelector('[data-window="maximize"]');
+    const theme = matchMedia('(prefers-color-scheme: dark)');
+    const sendTheme = () => host.postMessage(theme.matches ? 'dark' : 'light');
+    theme.addEventListener('change', sendTheme);
+    sendTheme();
+    let closing = false;
+    async function requestClose() {
+      if (closing) return;
+      closing = true;
+      document.activeElement?.blur();
+      finishRecording();
+      if (pendingSave) scheduleSave(true);
+      await Promise.race([saveQueue, new Promise(resolve => setTimeout(resolve, 1200))]);
+      host.postMessage('close');
+    }
+    host.addEventListener('message', ({data}) => {
+      if (data === 'closing') return requestClose();
+      if (data !== 'maximized' && data !== 'restored') return;
+      const full = data === 'maximized';
+      maximize.title = full ? '还原' : '最大化';
+      maximize.setAttribute('aria-label', maximize.title);
+      maximize.firstElementChild.toggleAttribute('hidden', full);
+      maximize.lastElementChild.toggleAttribute('hidden', !full);
+    });
+    $('windowControls').addEventListener('click', event => {
+      const action = event.target.closest('button')?.dataset.window;
+      if (action === 'close') requestClose();
+      else if (action) host.postMessage(action);
+    });
+    host.postMessage('ready');
+  }
   let toastTimer = 0;
   function toast(msg) {
     const el = $('toast');
@@ -118,7 +155,8 @@
   // --- Metadata Constants ---
   const PAGE_META = {
     yarn: ['球体涂装', '选择球款并绘制贴图。'],
-    pointer: ['鼠标与毛线球', '选择跟随方式、碰撞范围，或画一只属于自己的毛线球。'],
+    pointer: ['鼠标与指针', '选择跟随方式、碰撞范围和鼠标外观。'],
+    toys: ['玩具库', '切换球款、管理桌面玩具，或安排小猫自己玩球。'],
     updates: ['软件更新', '检查 GitHub 正式版并下载适合当前系统的更新包。'],
     general: ['角色与常规', '选择或管理桌面猫咪，调整画布尺寸、落地投影、指针样式与分级帧率。'],
     actions: ['动作开关', '开关立即生效。黑洞和飞扑可以分别开启，距离与速度在「动作参数」中调节。'],
@@ -219,7 +257,7 @@
   // --- Global App State ---
   const state = {
     platform: 'macos',
-    version: '0.7.0',
+    version: '0.7.1',
     page: 'pointer',
     search: '',
     settings: null,
@@ -394,6 +432,7 @@
   }
 
   function sliderRow(key, title, min, max, step, unit, opts = {}) {
+    const model = opts.model || (() => state.settings);
     const integer = Boolean(opts.integer);
     const toggleKey = opts.toggleKey || null;
     const hint = opts.hint || '';
@@ -413,33 +452,38 @@
         box.value = formatNum(val, integer);
       }
     };
-    syncControls(state.settings[key]);
+    syncControls(model()[key]);
 
     const applyValue = (raw, commit = false) => {
       if (!Number.isFinite(raw)) {
-        syncControls(state.settings[key]);
+        syncControls(model()[key]);
         return;
       }
       let v = clampVal(raw, min, max);
       v = integer ? Math.round(v) : Math.round(v * 100) / 100;
-      state.settings[key] = v;
+      opts.beforeChange?.();
+      model()[key] = v;
       if (opts.onCommit) opts.onCommit(v, commit);
-      syncControls(state.settings[key]);
+      syncControls(model()[key]);
       scheduleSave(commit);
+      if (commit) opts.afterSave?.();
     };
 
     range.addEventListener('input', () => {
       const raw = Number(range.value);
       const snapped = Math.round(raw / step) * step;
       applyValue(snapped, false);
-      box.value = formatNum(state.settings[key], integer);
+      box.value = formatNum(model()[key], integer);
     });
-    range.addEventListener('change', () => scheduleSave(true));
+    range.addEventListener('change', () => {
+      scheduleSave(true);
+      opts.afterSave?.();
+    });
 
     const stepBy = (dir) => {
-      const next = state.settings[key] + dir * step;
+      const next = model()[key] + dir * step;
       applyValue(next, true);
-      box.value = formatNum(state.settings[key], integer);
+      box.value = formatNum(model()[key], integer);
     };
 
     box.addEventListener('keydown', (e) => {
@@ -456,7 +500,7 @@
     });
     box.addEventListener('blur', () => {
       applyValue(parseCleanNumber(box.value), true);
-      box.value = formatNum(state.settings[key], integer);
+      box.value = formatNum(model()[key], integer);
     });
 
     let leftLabel;
@@ -554,7 +598,17 @@
   async function loadThumbInto(canvas, index) {
     try {
       const buf = await fetchRgba(`/api/skin/thumb?index=${index}&rev=${state.skinRev}`);
-      paintRgbaCanvas(canvas, buf, 160);
+      if (!canvas.isConnected) return;
+      const raw = h('canvas', {width:160, height:160});
+      paintRgbaCanvas(raw, buf, 160);
+      // Center the visible silhouette. The ground line and transparent
+      // padding in a render are different for each rig.
+      const {left,top,right,bottom} = subjectBounds(buf);
+      const scale = 140 / Math.max(1, right-left, bottom-top);
+      const ctx = canvas.getContext('2d');
+      ctx.clearRect(0,0,canvas.width,canvas.height);
+      const side = 160/scale;
+      ctx.drawImage(raw,(left+right-side)/2,(top+bottom-side)/2,side,side,0,0,canvas.width,canvas.height);
     } catch {
       /* ignore transient thumb cancel */
     }
@@ -563,6 +617,7 @@
   function updateSidebarHeader() {
     if (!state.settings) return;
     refreshStage();
+    refreshBalls();
     const el = $('activeSkinLabel');
     if (el) el.textContent = `${state.settings.skin} · v${state.version}`;
     const heroCvs = $('heroThumb');
@@ -602,6 +657,8 @@
   const recommended = {
     follow: 'Control+Alt+Shift+KeyF', visible: 'Control+Alt+Shift+KeyH',
     previous: 'Control+Alt+Shift+ArrowLeft', next: 'Control+Alt+Shift+ArrowRight',
+    add_toy: 'Control+Alt+Shift+ArrowUp', remove_toy: 'Control+Alt+Shift+ArrowDown',
+    clear_toys: 'Control+Alt+Shift+KeyX',
   };
   let recording = null;
   let recordTimeout;
@@ -642,11 +699,12 @@
     setTimeout(syncDesktop, 420);
   }
 
-  function usePresetKeys() {
+  function usePresetKeys(onlyToys=false) {
     const keys = {...state.settings.hotkeys};
     const taken = new Set(Object.values(keys));
     let changed = false;
     for (const [name, combo] of Object.entries(recommended)) {
+      if (onlyToys === true && !TOY_KEYS.some(([key])=>key===name)) continue;
       if (keys[name] || taken.has(combo)) continue;
       keys[name] = combo;
       changed = true;
@@ -719,7 +777,7 @@
     const follows = state.settings.follow_enabled;
     const visible = state.settings.pet_visible;
     const rows = [
-      shortcutRow('follow',1,'暂停 / 恢复跟随',follows ? '当前跟随鼠标' : '已暂停，留在原地待机'),
+      shortcutRow('follow',1,'暂停 / 恢复跟随',follows ? '当前跟随鼠标' : '已暂停跟随'),
       shortcutRow('visible',2,'隐藏 / 显示小猫',visible ? '当前显示' : '当前隐藏'),
       shortcutRow('previous',3,'切换到上一只'),
       shortcutRow('next',4,'切换到下一只'),
@@ -737,6 +795,7 @@
       makeSection('全局操作', rows, state.platform === 'macos'
         ? '至少搭配 ⌃ Control、⌥ Option 或 ⌘ Command。录入时按删除键可清除。'
         : '至少搭配 Ctrl、Alt 或 Windows 键。录入时按退格键可清除。',clearAll),
+      toyShortcutSection('桌面玩具','添加时自动打开桌面玩具，最多 24 个。减少到零或清空后仍保留球款和鼠标外观。'),
       makeSection('直接切换角色',cats,'按角色名称保存，新增的小猫也会出现在这里。'),
     ].filter(Boolean);
   }
@@ -754,7 +813,7 @@
       failedKeys = failed;
       Object.assign(state.settings,live);
       if (changed) updateSidebarHeader();
-      if (state.page === 'shortcuts' || (changed && (['general','follow','pointer'].includes(state.page) || state.search.trim()))) {
+      if (['shortcuts','toys'].includes(state.page) || (changed && (['general','follow','pointer'].includes(state.page) || state.search.trim()))) {
         renderCurrentPage();
       }
     } catch (e) { toast(e.message); }
@@ -970,7 +1029,7 @@
         .catch(() => { preview.hidden = true; });
     }
     appearanceRows.push(h('div',{class:'setting-row','data-search':'全局透明层绘制 鼠标绘制 毛线球 指针 碰撞'},
-      h('span',{class:'row-title'},'鼠标与毛线球'),
+      h('span',{class:'row-title'},'鼠标与指针'),
       h('button',{class:'link-btn',type:'button',onClick:()=>document.querySelector('[data-page="pointer"]').click()},'指针设置与涂装 ›')));
     out.push(makeSection('外观与显示', appearanceRows));
 
@@ -1121,7 +1180,7 @@
 
   function desktopToggles() {
     return [
-      toggleRow('follow_enabled', '跟随鼠标', '关闭后留在原地，视线可在「动作开关」中单独设置'),
+      toggleRow('follow_enabled', '跟随鼠标', '关闭后可以自由活动，也可以留在原地观察。'),
       toggleRow('pet_visible', '显示小猫', '隐藏后可通过快捷键或菜单重新显示'),
     ];
   }
@@ -1133,8 +1192,8 @@
         '鼠标跟随与追赶',
         [
           desktopToggles()[0],
-          sliderRow('pickup_delay','长按提起小猫',0.12,1.2,0.05,'秒',{
-            toggleKey:'pickup',hint:'暂停跟随后，按住猫身再拖动，松手落地。点猫或球时，下面的窗口不会收到点击。'
+          sliderRow('pickup_delay','长按提起小猫',0.12,1.2,0.02,'秒',{
+            toggleKey:'pickup',hint:'暂停跟随后按住猫身即可提起。直接拖动时更快，移动时小猫跟着转身。'
           }),
           sliderRow('follow_speed', '跟随移动速度', 0.4, 2.0, 0.05, '倍'),
           selectRow(
@@ -1157,6 +1216,13 @@
       )
     );
 
+    out.splice(0,0,makeSection('暂停跟随时的自由活动', [
+      toggleRow('roam_enabled','自由活动','自己散步、小跑，玩球结束后也会走一走。关闭后仍可单独玩球。'),
+      selectRow('roam_interest','活动偏好',[
+        ['随兴趣',0],['随处走走',1],['找鼠标玩',2],['看画面变化',3]
+      ],'会停在一段距离外观察。看画面需要开启下方的画面观察和目光追踪。'),
+      sliderRow('roam_interval','散步间隔',4,90,1,'秒',{integer:true,hint:'大致的等待时间，偶尔也会多睡一会儿。'})
+    ]));
     const access = state.platform === 'macos' ? h('button', {
       type: 'button', class: 'btn btn-quiet btn-sm',
       onClick: async () => {
@@ -2607,6 +2673,8 @@
     state.gallery.loadingFrame = true;
     try {
       const buf = await fetchRgba(`/api/gallery/frame?skin=${encodeURIComponent(skin)}&clip=${clip}&frame=${frame}&rev=${rev}`);
+      if (!cvs.isConnected || state.gallery.clip !== clip || state.gallery.skin !== skin ||
+          (!state.gallery.playing && state.gallery.frame !== frame)) return;
       paintRgbaCanvas(cvs, buf, 288);
       const bar = $('galleryScrub');
       const count = (state.clips[clip] && state.clips[clip][0]) || 32;
@@ -2620,6 +2688,11 @@
       /* ignore */
     } finally {
       state.gallery.loadingFrame = false;
+      // Coalesce requests during a slow frame or scrub to the newest target.
+      if (state.page === 'playground' && (state.gallery.frame !== frame ||
+          state.gallery.clip !== clip || state.gallery.skin !== skin || !cvs.isConnected)) {
+        renderGalleryFrame();
+      }
     }
   }
 
@@ -2912,7 +2985,7 @@
     if (state.page === 'playground' && state.gallery.playing && !document.hidden && state.clips.length) {
       const [count, duration] = state.clips[state.gallery.clip] || [32, 2.0];
       const frameDur = duration / Math.max(1, count);
-      if (state.gallery.lastTick > 0 && !state.gallery.loadingFrame) {
+      if (state.gallery.lastTick > 0) {
         const dt = Math.min(0.08, (now - state.gallery.lastTick) / 1000) * state.gallery.rate;
         state.gallery.subClock += dt;
         if (state.gallery.subClock >= frameDur) {
@@ -2943,19 +3016,21 @@
     if (!card) return;
     const { phase, latest, total, received, error } = update;
     const progress = total ? Math.min(100, Math.floor(100 * received / total)) : 0;
+    const windows = state.platform === 'windows';
     const platform = state.platform === 'macos' ? 'macOS 通用版' : 'Windows x64 便携版';
     const current = '当前版本 v' + state.version + ' · ' + platform;
     const size = (bytes) => (bytes / 1048576).toFixed(1) + ' MB';
     const titles = {
       idle:'检查新版本', checking:'正在检查更新…', current:'已是最新版本',
       available:'发现新版本 ' + latest, downloading:'正在下载 ' + latest,
-      ready:'更新包已校验', error:latest ? '更新未完成' : '检查失败',
+      ready:'更新包已校验', installing:'正在安装 ' + latest, error:latest ? '更新未完成' : '检查失败',
     };
     const detail = {
       idle:current, checking:'正在查询 GitHub Releases，请稍候。', current,
       available:'从 v' + state.version + ' 更新到 ' + latest + ' · ' + platform + ' · ' + size(total),
       downloading:size(received) + ' / ' + size(total) + ' · ' + progress + '%',
       ready:update.file + ' · SHA-256 校验通过',
+      installing:'正在验证新版程序。通过后将自动退出并重新启动喵步。',
       error,
     };
     const control = (text, cmd, primary = false) => h('button', {
@@ -2963,21 +3038,23 @@
       onClick: () => performUpdate(cmd),
     }, text);
     const actions = [];
-    if (phase === 'ready') {
-      actions.push(control('打开所在文件夹', 'show_update', true));
-    } else if (latest && ['available','error'].includes(phase)) {
-      actions.push(control(phase === 'error' ? '重试下载' : '下载更新', 'download_update', true));
-    }
-    if (!['downloading','checking'].includes(phase)) {
+    const busy = ['downloading','checking','installing'].includes(phase);
+    if (!busy) {
+      if (windows && latest) {
+        const label = update.saved ? '安装并重启' : (phase === 'error' ? '重试更新' : '下载并安装');
+        actions.push(control(label, 'install_update', true));
+      } else if (latest && ['available','error'].includes(phase)) {
+        actions.push(control(phase === 'error' ? '重试下载' : '下载更新', 'download_update', true));
+      }
+      if (update.saved) actions.push(control('打开所在文件夹', 'show_update', !actions.length));
       actions.push(control(phase === 'error' ? '重新检查' : '检查更新', 'check_update', !actions.length));
     }
     card.replaceChildren(
       h('h2', {}, titles[phase]),
       h('p', {class:'update-desc'}, detail[phase]),
       ...(phase === 'downloading' ? [h('progress', { value:progress, max:100, 'aria-label':'下载进度' })] : []),
-      ...(phase === 'ready' ? [h('p', {class:'update-hint'}, state.platform === 'macos'
-        ? '退出喵步，解压后将新版应用拖到“应用程序”替换旧版。'
-        : '退出喵步，完整解压到新文件夹。保留旧版的 settings.json 和自定义角色。')] : []),
+      ...(phase === 'ready' && !windows ? [h('p', {class:'update-hint'},
+        '退出喵步，解压后将新版应用拖到“应用程序”替换旧版。')] : []),
       ...(actions.length ? [h('div', {class:'update-buttons'}, ...actions)] : [])
     );
   }
@@ -2986,6 +3063,11 @@
     const request = ++updateRequest;
     clearTimeout(updateTimer);
     try {
+      if (cmd === 'install_update') {
+        document.activeElement?.blur();
+        if (pendingSave) scheduleSave(true);
+        await saveQueue;
+      }
       const next = await rpc(cmd);
       if (!next) return;
       // Focus and native menu events may arrive together. The first
@@ -2999,7 +3081,7 @@
       if (cmd !== 'update_status') toast(e.message);
     } finally {
       if (request === updateRequest) {
-        const active = ['checking','downloading'].includes(update.phase);
+        const active = ['checking','downloading','installing'].includes(update.phase);
         updateTimer = setTimeout(() => performUpdate(), active ? 300 : (state.page === 'updates' ? 3000 : 15000));
       }
     }
@@ -3018,7 +3100,9 @@
       makeSection('更新设置', [
         toggleRow('auto_check_updates', '自动检查更新', '启动时检查，保持运行时每 24 小时检查一次。发现新版时提醒。'),
         source,
-      ], '只有点击下载后才会获取安装包。校验通过后可以打开文件夹手动安装。')
+      ], state.platform === 'windows'
+        ? '点击“下载并安装”后，喵步会校验更新包，自动退出并重启新版。设置和自定义角色会保留。'
+        : '只有点击下载后才会获取安装包。校验通过后可以打开文件夹手动安装。')
     );
   }
 
@@ -3045,9 +3129,174 @@
     return h('button',{type:'button',class:'btn btn-sm ' + (active ? 'btn-ink' : 'btn-quiet'), onClick:click},label);
   }
 
+  const BALL_STYLES = [
+    ['yarn','毛线球','#efbd48','#a76b15'], ['tennis','网球','#c5db39','#fffdeb'],
+    ['soccer','足球','#f8f8f1','#21242b'], ['star','星扣球','#e4473d','#fff6df'],
+  ];
+
+  const TOY_KEYS = [
+    ['add_toy',5,'添加一个玩具'], ['remove_toy',6,'减少一个玩具'], ['clear_toys',7,'清空所有玩具'],
+  ];
+  function toyShortcutSection(title, hint='', action=null) {
+    return makeSection(title,TOY_KEYS.map(([key,id,label])=>shortcutRow(key,id,label)),hint,action);
+  }
+  const ballThumbnails = new Map();
+  function toyStyle() {
+    return state.settings.toy_style || state.settings.yarn_model.style;
+  }
+
+  function ballDesign(style) {
+    const model=state.settings.yarn_model;
+    if (style===model.style) return model;
+    const [,,base,thread]=BALL_STYLES.find(([key])=>key===style);
+    return {...model,style,base,thread,turns:10,layers:[]};
+  }
+
+  function paintBall(canvas,style) {
+    const model=ballDesign(style);
+    const key=JSON.stringify(model);
+    let item=ballThumbnails.get(style);
+    if (!item || item.key!==key) {
+      const image=rpc('yarn_preview',{model,yaw:0,pitch:0}).then(data=>{
+        const bytes=Uint8ClampedArray.from(atob(data),c=>c.charCodeAt(0));
+        return new ImageData(bytes,256,256);
+      });
+      item={key,image};
+      ballThumbnails.set(style,item);
+    }
+    item.image.then(image=>{
+      if (canvas.isConnected && ballThumbnails.get(style)===item &&
+          (canvas.id!=='stageToy' || style===toyStyle())) {
+        canvas.getContext('2d').putImageData(image,0,0);
+      }
+    }).catch(()=>{ if (ballThumbnails.get(style)===item) ballThumbnails.delete(style); });
+  }
+
+  function refreshBalls() {
+    const canvas=$('stageBall').firstElementChild;
+    canvas.id='stageToy';
+    $('stageBall').style.setProperty('--toy-scale',String(state.settings.toy_size / 20));
+    paintBall(canvas,toyStyle());
+  }
+
+  // Snapshot each placed toy before changing the picker. Older profiles
+  // only had a count and one shared design, so fill any missing slots here.
+  function toySlots(s) {
+    const slots=s.toy_slots;
+    if (!s.toys_enabled) return slots;
+    while(slots.length<s.toy_count) {
+      const style=s.toy_mixed ? BALL_STYLES[slots.length%4][0] : (s.toy_style || s.yarn_model.style);
+      slots.push({style,size:s.toy_size});
+    }
+    return slots;
+  }
+  let startingDesktop=false;
+  async function showPlacedToy() {
+    if (state.platform!=='windows' || startingDesktop) return;
+    startingDesktop=true;
+    try {
+      await saveQueue;
+      if (state.settings.toys_enabled) await rpc('launch_desktop');
+    } catch (e) { toast(e.message); }
+    finally { startingDesktop=false; }
+  }
+  function placeToys(next) {
+    const s=state.settings;
+    if (!s.toys_enabled) s.toy_slots=[];
+    s.toys_enabled=next>0;
+    s.toy_count=Math.max(1,next);
+    if (next) toySlots(s);
+    s.toy_slots.length=next;
+    scheduleSave(true);
+  }
+  let editToySizes=false;
+  function chooseToy(style) {
+    const s=state.settings;
+    const slots=toySlots(s);
+    if (s.toy_mixed) slots.forEach((slot,i)=>{slot.style=BALL_STYLES[i%4][0];});
+    s.toy_style=style;
+    s.toy_mixed=false;
+    scheduleSave(true);
+    renderCurrentPage();
+    previewToy();
+  }
+
+  function previewToy() {
+    refreshBalls();
+    // Wait for the preview renderer to see the new design. Only the
+    // most recent click gets to start an example.
+    const revision=saveRevision;
+    saveQueue.then(()=>{
+      if (revision===saveRevision && state.page==='toys' && !reduceMotion.matches)
+        runStage(STAGE_ACTIONS[4]);
+    });
+  }
+
+  function buildToyLibrary() {
+    const s=state.settings;
+    const style=toyStyle();
+    const name=BALL_STYLES.find(([key])=>key===style)[1];
+    const grid=h('div',{class:'choice-grid toy-choices',role:'group','aria-label':'选择玩具'});
+    for (const [key,label] of BALL_STYLES) {
+      const canvas=h('canvas',{width:256,height:256,'aria-hidden':'true'});
+      grid.append(h('button',{type:'button',class:'choice','data-toy':key,'aria-label':'选择'+label,
+        'aria-pressed':String(!s.toy_mixed && style===key),onClick:()=>chooseToy(key)},
+        h('span',{class:'choice-icon'},canvas),label));
+      paintBall(canvas,key);
+    }
+    const isCursor=s.cursor==='yarn' && s.yarn_model.style===style;
+    const use=h('button',{type:'button',class:'link-btn',onClick:()=>{
+      if (isCursor) return switchPage('yarn');
+      const {base,thread}=ballDesign(style);
+      Object.assign(state.settings.yarn_model,{style,base,thread});
+      state.settings.cursor='yarn';
+      scheduleSave(true);
+      renderCurrentPage();
+    }},isCursor?'球体涂装 ›':'用作鼠标');
+    const picker=h('section',{class:'section-block choice-block'},
+      h('div',{class:'section-title'},h('span',{},s.toy_mixed?'混合球款':'当前玩具 · '+name),use),
+      grid);
+    const count=s.toys_enabled?s.toy_count:0;
+    const adjust=next=>{
+      placeToys(next);
+      if (next>count) showPlacedToy();
+      if (!next) editToySizes=false;
+      renderCurrentPage();
+    };
+    const size=sliderRow('toy_size','玩具大小',5,50,1,'%',{
+      integer:true, beforeChange:()=>toySlots(state.settings), hint:'5% 到 12% 用双爪按住，18% 抱住轻晃，其余尺寸扑飞。',afterSave:previewToy
+    });
+    const rows=[size,h('div',{class:'setting-row toy-count'},
+      h('button',{type:'button',class:'btn add-toy',disabled:count>=24,
+        'aria-label':'添加到桌面',onClick:()=>adjust(count+1)},count>=24?'已达 24 个':'＋ 添加到桌面'),
+      h('button',{type:'button',class:'btn btn-quiet',disabled:!count,
+        'aria-label':'减少一个玩具',onClick:()=>adjust(count-1)},'减少一个'),
+      h('button',{type:'button',class:'link-btn',disabled:!count,'aria-label':'清空所有玩具',onClick:()=>adjust(0)},'清空'))];
+    if(count && editToySizes) {
+      for(let i=0;i<count;i++) {
+        const slot=toySlots(s)[i];
+        const label=(s.toy_mixed?BALL_STYLES[i%4]:BALL_STYLES.find(([key])=>key===slot.style))[1];
+        rows.push(sliderRow('size',(i+1)+' · '+label,5,50,1,'%',{
+          integer:true,model:()=>toySlots(state.settings)[i]
+        }));
+      }
+    }
+    const editor=count?h('button',{type:'button',class:'link-btn','aria-expanded':String(editToySizes),
+      onClick:()=>{editToySizes=!editToySizes;renderCurrentPage();}},editToySizes?'收起':'逐个调整大小'):null;
+    const controls=makeSection('桌面玩具 · '+count+' 个',rows,'',editor);
+    const missing=TOY_KEYS.some(([key])=>!s.hotkeys[key]);
+    const shortcuts=toyShortcutSection('玩具快捷键','',
+      h('button',{type:'button',class:'link-btn',onClick:()=>missing?usePresetKeys(true):switchPage('shortcuts')},
+        missing?'填入推荐组合':'全部快捷键 ›'));
+    const [basic,...games]=buildToyOptions(s);
+    return [picker,controls,shortcuts,basic,...games];
+  }
+
+  $('stageBall').addEventListener('click',()=>switchPage('toys'));
+
   function pointerChoices(windows) {
     const s=state.settings;
-    const style={yarn:'毛线球',tennis:'网球',soccer:'足球'}[s.yarn_model.style]||'毛线球';
+    const style=BALL_STYLES.find(([key])=>key===s.yarn_model.style)?.[1]||'毛线球';
     const row=h('div',{class:'choice-grid',role:'group','aria-label':'鼠标外观'});
     const arrow=document.createElementNS(SVG_NS,'svg');
     arrow.setAttribute('viewBox','0 0 48 48');
@@ -3090,11 +3339,13 @@
   function buildPointerPage(searchOnly=false) {
     const windows=state.platform==='windows', s=state.settings, yarn=s.cursor==='yarn';
     const controls=[
-      toggleRow('follow_enabled','跟随鼠标','暂停后小猫可以自己玩球或巡回',renderCurrentPage),
+      toggleRow('follow_enabled','跟随鼠标','暂停后小猫可以自由活动或玩球',renderCurrentPage),
       toggleRow('pet_visible','显示小猫','隐藏后可用菜单或快捷键找回'),
       toggleRow(yarn?'yarn_collision':'cursor_collision','指针碰撞体积',
         yarn?'球形指针可以撞动桌面上的球':'在指针周围为小猫留出空间',renderCurrentPage),
     ];
+    if (!s.follow_enabled && !searchOnly) controls.splice(1,0,
+      toggleRow('roam_enabled','自由活动','在「跟随与转向」中选择散步、找鼠标或看画面。'));
     if(!yarn && s.cursor_collision) controls.push(sliderRow('cursor_radius','碰撞半径',2,24,1,'点',
       {integer:true,hint:'小尺寸猫咪的有效半径会按爪子能触及的距离缩小。'}));
     const drawing=segmentedRow('cursor_mode','绘制方式',[['全局透明层绘制',false],['鼠标绘制',true]],
@@ -3105,29 +3356,28 @@
     if(searchOnly){
       const open=h('div',{class:'setting-row'},h('span',{class:'row-title'},'鼠标外观与球体涂装'),
         h('button',{type:'button',class:'link-btn',onClick:()=>switchPage('pointer')},'打开鼠标设置 ›'));
-      open.dataset.search='鼠标外观 指针 球体涂装 毛线球 足球 网球 原生鼠标 定位环 点击点 球体大小 贴图 图层 绕线 线头 球体不透明度';
-      return [makeSection('鼠标与毛线球',[...controls,drawing,open])].filter(Boolean);
+      open.dataset.search='鼠标外观 指针 球体涂装 毛线球 足球 网球 星扣球 原生鼠标 定位环 点击点 球体大小 贴图 图层 绕线 线头 球体不透明度';
+      return [makeSection('鼠标与指针',[...controls,drawing,open])].filter(Boolean);
     }
     const mode=makeSection('',[drawing],note);
     mode.classList.add('drawing-section');
     return [makeSection('桌面控制',controls),pointerChoices(windows),mode,
-      jumpLinks(['follow','click']),...buildToyOptions(s,false)];
+      jumpLinks(['toys','follow','click'])];
   }
 
 
   function buildToyOptions(s, includeFollow=true) {
-    const toys=[toggleRow('toys_enabled','桌面玩具','拖球时小猫正常跟随，按住停稳后搭爪。快速甩动再松手可以抛球。',renderCurrentPage)];
+    const toys=[toggleRow('toys_enabled','桌面玩具','拖球时小猫正常跟随，按住停稳后搭爪。快速甩动再松手可以抛球。',()=>{toySlots(state.settings);renderCurrentPage();})];
     if(s.toys_enabled) {
       toys.push(
-        sliderRow('toy_count','玩具数量',1,24,1,'个',{integer:true}),
-        toggleRow('toy_mixed','混合球款','按毛线球、网球和足球的顺序摆放。关闭后使用当前球款。'),
+        toggleRow('toy_mixed','混合球款','依次展示毛线球、网球、足球和星扣球，保留每个玩具的大小。',renderCurrentPage),
         sliderRow('toy_inertia','滚动惯性',0.3,3,0.05,'倍',{hint:'数值越大，松开后滚得越远。'}),
         toggleRow('toy_fetch','抛球巡回','仅在暂停跟随后生效。小猫会追球，再把球送回松手的位置。', renderCurrentPage),
         toggleRow('toy_autoplay','小猫自己玩','暂停跟随后，小猫会自己挑球，也可能邀请你一起玩。', renderCurrentPage),
         ...(includeFollow?[toggleRow('follow_enabled','跟随鼠标','两种绘制方式都可以跟随。开启跟随时，小猫不会自主巡回或玩球。',renderCurrentPage)]:[])
       );
     }
-    const toysBlock=makeSection('桌面玩具',toys,s.toys_enabled?'暂停跟随后，点击猫和球不会穿透。跟随模式下点击会传给下方窗口。':'');
+    const toysBlock=makeSection('玩具设置',toys,s.toys_enabled?'暂停跟随后，点击猫和球不会穿透。跟随模式下点击会传给下方窗口。':'');
     if (toysBlock) toysBlock.id='toySettings';
     return [toysBlock, ...(s.toys_enabled ? buildToyBehavior(s) : [])].filter(Boolean);
   }
@@ -3459,7 +3709,7 @@
             return {pixels:l.pixels,visible:!!l.visible,opacity:clampVal(l.opacity,0,1)};
           });
           snapshot();
-          const style = ['yarn','tennis','soccer'].includes(d.style) ? d.style : 'yarn';
+          const style = BALL_STYLES.some(([key])=>key===d.style) ? d.style : 'yarn';
           const opacity = Number.isFinite(d.opacity) ? Math.round(clampVal(d.opacity,10,100)) : 100;
           Object.assign(model,{style,opacity,base:d.base,thread:d.thread,tail:!!d.tail,size:clampVal(d.size,12,30),turns:clampVal(d.turns,6,16),layers});
         }else{
@@ -3486,16 +3736,19 @@
     },!active);
     apply.disabled=active;
     const detach=yarnButton('放到桌面',()=>{
-      state.settings.cursor='native';
-      state.settings.toys_enabled=true;
+      const count=state.settings.toys_enabled?state.settings.toy_count:0;
+      if(count>=24) return toast('桌面已有 24 个玩具');
+      if(count) toySlots(state.settings);
+      state.settings.toy_style=model.style;
+      state.settings.toy_size=model.size;
+      state.settings.toy_mixed=false;
+      placeToys(count+1);
+      showPlacedToy();
       redraw();
-      if(state.page==='yarn')switchPage('pointer');
-      $('toySettings')?.scrollIntoView({block:'nearest',behavior:'smooth'});
+      if(state.page==='yarn')switchPage('toys');
     });
     const styles=h('div',{class:'segmented yarn-tools yarn-presets'});
-    for(const [style,label,base,line] of [
-        ['yarn','毛线球','#efbd48','#a76b15'],['tennis','🎾 网球','#c5db39','#fffdeb'],['soccer','⚽ 足球','#f8f8f1','#21242b']
-    ]){
+    for(const [style,label,base,line] of BALL_STYLES){
       styles.append(h('button',{type:'button',class:model.style===style?'active':'',
         'aria-pressed':String(model.style===style),onClick:()=>{
           if(model.style===style)return;
@@ -3516,28 +3769,62 @@
       h('div',{class:'yarn-controls'},layers,
         h('div',{class:'yarn-actions'},file,undo,redo,yarnButton('导入贴图或模型',()=>file.click()),yarnButton('导出模型',download),
           yarnButton('恢复原色',()=>{snapshot();Object.assign(model,yarnClone(state.defaults.yarn_model));redraw();}))),
-      h('p',{class:'section-foot'},'直接在球上画。右键拖动或选择“旋转”可查看背面。图片按 2∶1 环绕球面，最多 4 个图层。点击“放到桌面”可恢复原生鼠标，并把球变成独立玩具。'));
+      h('p',{class:'section-foot'},'直接在球上画。右键拖动或选择“旋转”可查看背面。图片按 2∶1 环绕球面，最多 4 个图层。点击“放到桌面”可把球作为独立玩具，并保留当前鼠标外观。'));
   }
 
   // Live, transparent renders from the same rig used on the desktop.
   const STAGE_ACTIONS = [
-    ['move', '移动', 19, 174], ['tap', '拍击', 8, 43], ['roll', '翻滚', 13, 63],
-    ['shake', '摇晃', 43, 126], ['sleep', '休息', 54, 190], ['meow', '音量键', 12, 82],
+    ['toy-push', '推球', 44, 122], ['toy-bat', '拍球', 21, 83], ['toy-chase', '追球', 43, 115],
+    ['toy-pounce', '飞扑', 36, 163], ['toy-hug', '抱球', 44, 158], ['toy-toss', '颠球', 36, 116],
   ];
   const stage = {
     skin: -1, key: '', action: null, start: 0, deadline: 0, last: 0,
     x: 0, y: 0, targetX: 0, targetY: 0, busy: false, request: 0,
-    idle: null,
+    idle: null, pending: false, upcoming: new Map(),
   };
-  // One 3.5 s cycle, sampled at 8 fps. Retain only the current gaze and
-  // skin. Pointer tracking and one-shot actions always use live poses.
-  const IDLE_FRAMES = 28;
+  // Share the rig's 60 Hz clock. Keep one 3.5 s idle loop for the current
+  // gaze, cropped to the visible pixels so transparent padding isn't cached.
   const IDLE_TICKS = 210;
+
+  function cropIdleFrame(buffer) {
+    const pixels = new Uint32Array(buffer);
+    let left=448, top=448, right=0, bottom=0;
+    for (let y=0; y<448; y++) {
+      const row=y*448;
+      let start=0, end=448;
+      while (start<end && !pixels[row+start]) start++;
+      if (start===end) continue;
+      while (!pixels[row+end-1]) end--;
+      left=Math.min(left,start);
+      right=Math.max(right,end);
+      top=Math.min(top,y);
+      bottom=y+1;
+    }
+    if (right<=left) return null;
+    const image=new ImageData(right-left,bottom-top);
+    const dst=new Uint32Array(image.data.buffer);
+    for (let y=top; y<bottom; y++) {
+      dst.set(pixels.subarray(y*448+left,y*448+right),(y-top)*image.width);
+    }
+    return {image,left,top};
+  }
 
   function stageURL(index, action, tick, x, y, small) {
     return '/api/stage/frame?' + new URLSearchParams({
-      index, action, tick, x: Math.round(x), y: Math.round(y), small: small ? 1 : 0, rev: state.skinRev,
+      index, action, tick, x: Math.round(x), y: Math.round(y), small: small ? 1 : 0, rev: state.skinRev, toy:stage.version,
     });
+  }
+
+  function subjectBounds(buffer, maxRow=160) {
+    const rgba = new Uint8ClampedArray(buffer);
+    let left=160, top=160, right=0, bottom=0;
+    for (let i=0; i<maxRow*160; i++) {
+      if (rgba[i*4+3]<64) continue;
+      const x=i%160, y=Math.floor(i/160);
+      left=Math.min(left,x); top=Math.min(top,y);
+      right=Math.max(right,x+1); bottom=Math.max(bottom,y+1);
+    }
+    return {left,top,right,bottom};
   }
 
   async function paintStageThumb(canvas, index, action, tick) {
@@ -3546,20 +3833,15 @@
       if (index !== stage.skin || !canvas.isConnected) return;
       const raw = h('canvas', { width:160, height:160 });
       paintRgbaCanvas(raw, data, 160);
-      const pixels = new Uint8ClampedArray(data);
-      let x0=160, y0=160, x1=0, y1=0;
-      for(let i=0;i<pixels.length;i+=4) {
-        if(pixels[i+3]<42) continue;
-        const x=(i/4)%160, y=Math.floor(i/640);
-        x0=Math.min(x,x0);y0=Math.min(y,y0);
-        x1=Math.max(x,x1);y1=Math.max(y,y1);
-      }
-      if(x1<x0) return;
+      const {left:x0,top:y0,right:x1,bottom:y1}=subjectBounds(data);
+      if(x1<=x0) return;
       const ctx=canvas.getContext('2d');
       ctx.clearRect(0,0,160,160);
       if (action==='portrait') {
-        const width=Math.max(40,Math.min(102,(y1-y0)*0.85));
-        ctx.drawImage(raw,80-width/2,y0-3,width,width,0,0,160,160);
+        // Use the head, not the tail or the center of the square bitmap.
+        const head=subjectBounds(data,Math.round(y0+(y1-y0)*0.46));
+        const width=Math.max(40,(head.right-head.left)*1.28,(y1-y0)*0.80);
+        ctx.drawImage(raw,(head.left+head.right-width)/2,y0-width*.115,width,width,0,0,160,160);
       } else {
         const width=x1-x0+7, height=y1-y0+7;
         const scale=Math.min(155/width,132/height);
@@ -3570,6 +3852,7 @@
   }
 
   function runStage(action) {
+    stage.upcoming.clear();
     stage.action = action;
     stage.start = performance.now();
     stage.deadline = stage.start + action[3]*1000/60;
@@ -3580,14 +3863,29 @@
     drawStage(stage.start,true);
   }
 
+  // Only scripted actions are predictable. Render a small look-ahead so
+  // a variable round trip doesn't turn into uneven on-screen frame times.
+  function actionFrame(tick) {
+    const queue = stage.upcoming;
+    for (const key of queue.keys()) if (key < tick) queue.delete(key);
+    for (let i=tick; i<=Math.min(tick+2,stage.action[3]); i++) {
+      if (!queue.has(i)) {
+        queue.set(i,fetchRgba(stageURL(stage.skin,stage.action[0],i,0,0,false)).catch(()=>null));
+      }
+    }
+    return queue.get(tick);
+  }
+
   function refreshStage() {
     const index=Math.max(0,state.skins.findIndex(s=>s.name===state.settings.skin));
-    const key=index+':'+state.settings.skin+':'+state.skinRev;
+    const key=JSON.stringify([index,state.settings.skin,state.skinRev,state.settings.toy_style,state.settings.toy_size,state.settings.toy_inertia,state.settings.yarn_model]);
     if (key===stage.key) return;
     stage.key=key;
+    stage.version=(stage.version||0)+1;
     stage.idle=null;
     stage.skin=index;
     stage.action=null;
+    stage.upcoming.clear();
     stage.request++;
     stage.x=stage.targetX=0;stage.y=stage.targetY=0;
     const avatar=$('avatarBtn');
@@ -3596,8 +3894,10 @@
     $('patCat').setAttribute('aria-label','轻拍'+state.settings.skin);
     const buttons=STAGE_ACTIONS.map(action=>{
       const icon=h('canvas',{width:160,height:160,'aria-hidden':'true'});
+      const size=Math.round(state.settings.toy_size);
+      const label=action[0]==='toy-hug'?(size<=12?'按球':size===18?'抱球':'扑飞'):action[1];
       const button=h('button',{type:'button',class:'stage-action','data-action':action[0],
-        title:'预览'+action[1], onClick:()=>runStage(action)},icon,h('span',{},action[1]));
+        title:'预览'+label, onClick:()=>runStage(action)},icon,h('span',{},label));
       return button;
     });
     $('stageActions').replaceChildren(...buttons);
@@ -3607,15 +3907,17 @@
   }
 
   async function drawStage(now, force=false) {
-    if (!state.settings || stage.skin<0 || stage.busy || $('app').classList.contains('wide')
+    if (!state.settings || stage.skin<0 || $('app').classList.contains('wide')
         || (window.innerWidth<=670 && !$('app').classList.contains('closed'))
         || (!force && document.hidden)) return;
+    if (stage.busy) { stage.pending=true; return; }
     const elapsed=now-stage.last;
     const following=Math.abs(stage.targetX-stage.x)+Math.abs(stage.targetY-stage.y)>0.8;
-    if (!force && elapsed < (stage.action||following ? 40 : 100)) return;
-    if (!force && !stage.action && !following && matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    if (!force && Math.round(now*.06) <= Math.round(stage.last*.06)) return;
+    if (!force && !stage.action && !following && reduceMotion.matches) return;
     if (stage.action && now >= stage.deadline) {
       stage.action=null;
+      stage.upcoming.clear();
       document.querySelectorAll('.demo-active').forEach(b=>b.classList.remove('demo-active'));
     }
     stage.last=now;
@@ -3624,30 +3926,40 @@
     const action=stage.action?.[0]||'sit';
     const x = Math.round(following ? stage.x : stage.targetX);
     const y = Math.round(following ? stage.y : stage.targetY);
-    let tick = Math.floor((stage.action ? now-stage.start : now)*0.06);
+    let tick = Math.max(0,Math.round(now*.06) - (stage.action ? Math.round(stage.start*.06) : 0));
     let idle = null;
     if (!stage.action && !following) {
       if (stage.idle?.x !== x || stage.idle.y !== y) {
         stage.idle = {x, y, frames:new Map()};
       }
       idle = stage.idle;
-      const frame = Math.floor(now * 0.008) % IDLE_FRAMES;
-      tick = Math.round(frame * IDLE_TICKS / IDLE_FRAMES);
+      tick %= IDLE_TICKS;
     }
     const request=stage.request;
     stage.busy=true;
     try {
-      const data=idle?.frames.get(tick) ?? await fetchRgba(stageURL(stage.skin,action,tick,x,y,false));
-      if (request===stage.request) {
-        if (idle && data.byteLength===448*448*4) idle.frames.set(tick,data);
+      const cached=idle?.frames.get(tick);
+      if (cached) {
+        const ctx=$('heroCat').getContext('2d');
+        ctx.clearRect(0,0,448,448);
+        ctx.putImageData(cached.image,cached.left,cached.top);
+      } else {
+        const data=stage.action ? await actionFrame(tick) : await fetchRgba(stageURL(stage.skin,action,tick,x,y,false));
+        if (request!==stage.request || data?.byteLength!==448*448*4) return;
         paintRgbaCanvas($('heroCat'),data,448);
-        $('stage').dataset.pose=action;
+        if (idle) idle.frames.set(tick,cropIdleFrame(data));
       }
+      if ($('stage').dataset.pose!==action) $('stage').dataset.pose=action;
     } catch {
       if (!$('stage').dataset.pose) loadThumbInto($('heroCat'),stage.skin);
     } finally {
       stage.busy=false;
-      if (request!==stage.request) drawStage(performance.now(),true);
+      // If a frame took longer than one refresh, request the current pose
+      // immediately. Never accumulate a backlog of old mouse positions.
+      if (stage.pending || request!==stage.request) {
+        stage.pending=false;
+        drawStage(performance.now(),request!==stage.request);
+      }
     }
   }
 
@@ -3657,20 +3969,30 @@
     stage.targetY=((event.clientY-box.top)/box.height-0.5)*200;
   });
   $('stage').addEventListener('pointerleave',()=>{ stage.targetX=stage.targetY=0; });
-  for (const id of ['pawBtn','patCat']) $(id).addEventListener('click',()=>runStage(STAGE_ACTIONS[1]));
+  $('patCat').addEventListener('click',()=>runStage(STAGE_ACTIONS[1]));
   $('stage').addEventListener('wheel',e=>{
-    if (Math.abs(e.deltaY)>0.25 && stage.action?.[0]!=='roll') runStage(STAGE_ACTIONS[2]);
+    if (Math.abs(e.deltaY)>0.25 && stage.action?.[0]!=='roll') runStage(['roll','翻滚',13,63]);
   },{passive:true});
   document.addEventListener('visibilitychange',()=>{
     if (document.hidden) stage.idle=null;
     else drawStage(performance.now(),true);
   });
 
-  const tabGroup = {pointer:'pointer',follow:'pointer',click:'pointer',yarn:'pointer',
+  const tabGroup = {pointer:'pointer',follow:'pointer',click:'pointer',yarn:'pointer',toys:'actions',
     actions:'actions',motion:'actions',rest:'actions',bubbles:'actions',playground:'actions',
     general:'general',workshop:'general',updates:'general',shortcuts:'general'};
   let lastSettingsPage='pointer';
   const widePages=['workshop','playground','yarn'];
+  const dockedNav = matchMedia('(min-width: 700px)');
+  const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  const navItems = [...document.querySelectorAll('.nav-item')];
+  const pageOrder = navItems.map(button => button.dataset.page);
+  for (const button of navItems) button.title = button.querySelector('span').textContent;
+  dockedNav.addEventListener('change', () => {
+    closeMenus();
+    renderChrome();
+  });
+  closeMenus();
 
   function showSettings(open) {
     $('app').classList.toggle('closed',!open);
@@ -3685,7 +4007,7 @@
   }
 
   function closeMenus() {
-    $('settingsMenu').hidden=true;
+    $('settingsMenu').hidden=!dockedNav.matches;
     $('skinPicker').hidden=true;
     $('avatarBtn').setAttribute('aria-expanded','false');
     $('menuBtn').setAttribute('aria-expanded','false');
@@ -3757,6 +4079,7 @@
   $('brandBtn').addEventListener('click',()=>switchPage('pointer'));
   $('returnBtn').addEventListener('click',returnToSettings);
   $('openSkins').addEventListener('click',()=>switchPage('general'));
+  $('openToys').addEventListener('click',()=>switchPage('toys'));
   $('openGallery').addEventListener('click',()=>{
     state.gallery.skin=String(stage.skin);
     state.gallery.playing=true;
@@ -3783,7 +4106,7 @@
   });
   document.querySelectorAll('[data-tab]').forEach(b=>b.addEventListener('click',()=>switchPage(b.dataset.tab)));
   document.addEventListener('pointerdown',e=>{
-    if (!e.target.closest('.popover,#menuBtn,#avatarBtn')) closeMenus();
+    if (!e.target.closest('.popover,.sidebar,#menuBtn,#avatarBtn')) closeMenus();
   });
   document.addEventListener('keydown',e=>{
     if(recording || e.isComposing) return;
@@ -3791,7 +4114,7 @@
       e.preventDefault();closeMenus();showSettings(true);setSearch(true);
     }
     if(e.key!=='Escape'||e.defaultPrevented)return;
-    if(!$('settingsMenu').hidden || !$('skinPicker').hidden) {
+    if((!dockedNav.matches && !$('settingsMenu').hidden) || !$('skinPicker').hidden) {
       e.preventDefault();closeMenus();
     }else if(!$('searchWrap').hidden || widePages.includes(state.page)) {
       e.preventDefault();returnToSettings();
@@ -3805,22 +4128,56 @@
     $('app').classList.toggle('wide',wide);
     $('app').dataset.view=state.page;
     const primary=state.page===group;
-    $('returnBtn').hidden=primary&&!state.search;
-    $('topbarTitle').textContent=state.search?'搜索设置':primary?'设置':PAGE_META[state.page][0];
+    $('returnBtn').hidden=(primary || (dockedNav.matches && !wide)) && !state.search;
+    $('topbarTitle').textContent=state.search?'搜索设置':primary&&!dockedNav.matches?'设置':PAGE_META[state.page][0];
     $('searchBtn').hidden=wide;
     $('mainTabs').hidden=wide||!$('searchWrap').hidden;
     $('closeBtn').hidden=wide;
     $('openSkins').classList.toggle('active',state.page==='general');
+    $('openToys').classList.toggle('active',state.page==='toys');
     $('openGallery').classList.toggle('active',state.page==='playground');
     $('gearBtn').classList.toggle('in-editor',wide);
     document.querySelectorAll('[data-tab]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.tab===group)));
-    document.querySelectorAll('.nav-item').forEach(b=>b.classList.toggle('active',b.dataset.page===state.page));
+    for (const button of navItems) {
+      const active = button.dataset.page === state.page;
+      button.classList.toggle('active', active);
+      if (active) button.setAttribute('aria-current','page');
+      else button.removeAttribute('aria-current');
+    }
   }
 
-
+  let pageTransition, arrival;
+  let pageRequest = 0;
   function switchPage(page) {
     if(!PAGE_META[page])return;
     closeMenus();
+    const request = ++pageRequest;
+    pageTransition?.skipTransition();
+    arrival?.cancel();
+    const animate = !reduceMotion.matches && page !== state.page && !$('app').classList.contains('closed');
+    const step = pageOrder.indexOf(page) < pageOrder.indexOf(state.page) ? -1 : 1;
+    // Capture only the settings card. The preview keeps playing during a switch.
+    if (animate && document.startViewTransition && !widePages.includes(page) && !widePages.includes(state.page)) {
+      document.documentElement.style.setProperty('--card-step', String(step));
+      const transition = document.startViewTransition(() => {
+        if (request === pageRequest) openPage(page);
+      });
+      pageTransition = transition;
+      transition.finished.finally(() => {
+        if (pageTransition === transition) pageTransition = null;
+      });
+      return;
+    }
+    openPage(page);
+    if (animate) {
+      arrival = $('settingsPane').animate([
+        {transform:'translateX(' + (step * 22) + 'px) scale(.98)', opacity:.4},
+        {transform:'none', opacity:1}
+      ], {duration:240, easing:'cubic-bezier(.2,.75,.25,1)'});
+    }
+  }
+
+  function openPage(page) {
     state.search='';
     $('searchInput').value='';
     setSearch(false);
@@ -3829,10 +4186,11 @@
     if(pointerCycleTimer){clearInterval(pointerCycleTimer);pointerCycleTimer=0;}
     state.page=page;
     showSettings(true);
-    if (page === 'shortcuts') syncDesktop();
+    if (page === 'shortcuts' || page === 'toys') syncDesktop();
     $('pageContainer').scrollTop=0;
     rpc('set_live_preview',{enabled:page==='playground'}).catch(()=>{});
     renderCurrentPage();
+    if (dockedNav.matches) navItems[pageOrder.indexOf(page)]?.scrollIntoView({block:'nearest'});
     if(!widePages.includes(page))drawStage(performance.now(),true);
   }
 
@@ -3888,6 +4246,8 @@
       container.append(h('div', { class: 'content-column' }, ...blocks));
     } else if (state.page === 'pointer') {
       container.append(h('div', {class:'content-column pointer-page'}, ...buildPointerPage()));
+    } else if (state.page === 'toys') {
+      container.append(h('div', {class:'content-column toy-room'}, ...buildToyLibrary()));
     } else if (state.page === 'yarn') {
       container.append(h('div',{class:'content-column yarn-room'},buildYarnStudio(state.settings.cursor==='yarn')));
     } else if (state.page === 'updates') {

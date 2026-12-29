@@ -448,6 +448,8 @@ fn run() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         #[cfg(windows)]
+        Some("--apply-update") if args.len() == 1 => updates::install::helper(),
+        #[cfg(windows)]
         Some("--guard") => {
             if let Some(pid) = args.get(1).and_then(|s| s.parse().ok()) {
                 win::guard(pid)

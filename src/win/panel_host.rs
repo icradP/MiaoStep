@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Windows unified panel host: opens the unified macOS-style panel in a
-//! chromeless Edge WebView2 `--app` window (falling back to the default browser
-//! on LTSC systems without Edge), backed by the authenticated local `panel`
-//! micro-server. Supports both zero-latency in-process tray hosting and
-//! standalone `MiaoStep.exe --panel` single-instance mode.
+//! The tray and standalone launcher share a window. A separate STA keeps
+//! WebView2 and the interactive sizing loop off the desktop animation thread.
+#[path = "panel_window.rs"]
+pub(crate) mod window;
 
 use crate::panel;
 use std::{
@@ -40,7 +39,7 @@ fn panel_profile_dir() -> PathBuf {
     }
 }
 
-fn open_panel_window(url: &str) -> Result<(), String> {
+fn open_browser(url: &str) -> Result<(), String> {
     if let Some(edge) = find_edge_binary() {
         let profile = panel_profile_dir();
         let _ = std::fs::create_dir_all(&profile);
@@ -68,13 +67,39 @@ fn open_panel_window(url: &str) -> Result<(), String> {
 /// Invoked directly from the running tray application ("打开控制面板…"):
 /// serves from the tray process itself so settings & 3D painted skins sync instantaneously.
 pub fn open_from_tray() -> Result<(), String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static OPEN: AtomicBool = AtomicBool::new(false);
+    if window::activate() {
+        return Ok(());
+    }
     panel::refresh_from_disk();
     let ep = panel::ensure_loopback()?;
-    open_panel_window(&ep.url())
+    if OPEN.swap(true, Ordering::AcqRel) {
+        return Ok(());
+    }
+    std::thread::Builder::new()
+        .name("panel".into())
+        .spawn(move || {
+            if let Err(err) = window::run(&ep.url()) {
+                eprintln!("WebView2: {err}");
+                if let Err(message) = open_browser(&ep.url()) {
+                    crate::alert(&message);
+                }
+            }
+            OPEN.store(false, Ordering::Release);
+        })
+        .map(|_| ())
+        .map_err(|e| {
+            OPEN.store(false, Ordering::Release);
+            e.to_string()
+        })
 }
 
 /// Invoked via `MiaoStep.exe --panel` (or `--settings`).
 pub fn run_standalone() -> Result<(), String> {
+    if window::activate() {
+        return Ok(());
+    }
     unsafe {
         let mutex = CreateMutexW(null(), 1, w!("Local\\MiaoStep-UnifiedPanel-v1"));
         if mutex.is_null() {
@@ -86,11 +111,17 @@ pub fn run_standalone() -> Result<(), String> {
             CloseHandle(mutex);
             return Ok(());
         }
-        let ep = panel::ensure_loopback()?;
-        crate::updates::start(|_| {});
-        open_panel_window(&ep.url())?;
-        panel::wait_for_standalone_close();
+        let result = (|| {
+            let ep = panel::ensure_loopback()?;
+            crate::updates::start(|_| {});
+            if let Err(err) = window::run(&ep.url()) {
+                eprintln!("WebView2: {err}");
+                open_browser(&ep.url())?;
+                panel::wait_for_standalone_close();
+            }
+            Ok(())
+        })();
         CloseHandle(mutex);
+        result
     }
-    Ok(())
 }

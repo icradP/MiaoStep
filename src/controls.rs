@@ -11,8 +11,29 @@ pub const FOLLOW: u32 = 1;
 pub const VISIBLE: u32 = 2;
 pub const PREVIOUS: u32 = 3;
 pub const NEXT: u32 = 4;
+pub const ADD_TOY: u32 = 5;
+pub const REMOVE_TOY: u32 = 6;
+pub const CLEAR_TOYS: u32 = 7;
 pub const SKIN: u32 = 100;
-pub const COMMANDS: [&str; 4] = ["follow", "visible", "previous", "next"];
+pub const COMMANDS: [&str; 7] = [
+    "follow",
+    "visible",
+    "previous",
+    "next",
+    "add_toy",
+    "remove_toy",
+    "clear_toys",
+];
+
+pub fn toy_keys() -> Keys {
+    [
+        ("add_toy", "ArrowUp"),
+        ("remove_toy", "ArrowDown"),
+        ("clear_toys", "KeyX"),
+    ]
+    .map(|(action, key)| (action.into(), format!("Control+Alt+Shift+{key}")))
+    .into()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
@@ -125,6 +146,9 @@ pub fn apply(s: &mut Settings, cats: &[Cat], cmd: u32) -> bool {
     match cmd {
         FOLLOW => s.follow_enabled = !s.follow_enabled,
         VISIBLE => s.pet_visible = !s.pet_visible,
+        ADD_TOY => s.set_toy_count(if s.toys_enabled { s.toy_count + 1 } else { 1 }),
+        REMOVE_TOY if s.toys_enabled => s.set_toy_count(s.toy_count.saturating_sub(1)),
+        REMOVE_TOY | CLEAR_TOYS => s.set_toy_count(0),
         _ => {
             if cats.is_empty() {
                 return false;
@@ -191,8 +215,36 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_duplicates_and_unmodified_typing_are_rejected() {
+    fn toy_keys_handle_an_empty_desk_the_limit_and_the_last_ball() {
         let mut s = Settings::desktop();
+        let original = s.clone();
+        validate(&s.hotkeys).unwrap();
+        let ids = bindings(&s, &[])
+            .into_iter()
+            .map(|b| b.action)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(ids, BTreeSet::from([ADD_TOY, REMOVE_TOY, CLEAR_TOYS]));
+        assert!(apply(&mut s, &[], REMOVE_TOY));
+        assert!(!s.toys_enabled);
+        for i in 1..=26 {
+            assert!(apply(&mut s, &[], ADD_TOY));
+            assert!(s.toys_enabled && s.toy_count == i.min(24));
+        }
+        assert!(apply(&mut s, &[], REMOVE_TOY));
+        assert_eq!(s.toy_count, 23);
+        assert!(apply(&mut s, &[], CLEAR_TOYS));
+        assert!(!s.toys_enabled);
+        apply(&mut s, &[], ADD_TOY);
+        assert_eq!(s.toy_count, 1);
+        apply(&mut s, &[], REMOVE_TOY);
+        assert!(!s.toys_enabled);
+        s.toy_count = original.toy_count;
+        assert_eq!(s, original);
+    }
+
+    #[test]
+    fn shortcut_duplicates_and_unmodified_typing_are_rejected() {
+        let mut s = Settings::default();
         s.hotkeys
             .insert("follow".into(), "Control+Alt+Shift+KeyF".into());
         s.hotkeys

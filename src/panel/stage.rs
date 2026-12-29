@@ -16,6 +16,7 @@ const ICON: usize = 160;
 pub(super) fn frame(
     renderer: &mut Renderer,
     cat: &Cat,
+    settings: &crate::settings::Settings,
     action: &str,
     tick: i32,
     x: i32,
@@ -27,6 +28,16 @@ pub(super) fn frame(
     // frame must flow back into the first without a jump in head or tail.
     let period = if action == "sit" { 210 } else { 36000 };
     let t = tick.rem_euclid(period) as f32 / 60.;
+    if let Some(toy) = action.strip_prefix("toy-") {
+        renderer.ball = None;
+        renderer.signature = 0.;
+        renderer.meow = 0.;
+        renderer.dizzy = 0.;
+        let pixels = crate::desktop::showcase::frame(renderer, cat, settings, toy, t, n)?;
+        let mut rgba = vec![0; n * n * 4];
+        premul_bgra_to_straight_rgba(&pixels, &mut rgba);
+        return Some(rgba);
+    }
     let aim = vec2(
         x.clamp(-100, 100) as f32 / 100.,
         y.clamp(-100, 100) as f32 / 100.,

@@ -270,6 +270,7 @@ mod tests {
         Toy {
             pos: p,
             lift: 0.,
+            flight_left: 0.,
             art: Pointer::default(),
             size: 0.,
             velocity: Vec2::ZERO,
