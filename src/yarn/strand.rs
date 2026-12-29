@@ -5,8 +5,10 @@ use super::*;
 const COUNT: usize = 17;
 const LENGTH: f32 = 0.1625;
 const THICKNESS: f32 = 0.063;
-const DEPTH: f32 = 0.61;
-const HEIGHT: f32 = 0.7924;
+// Use the same floor as the body rig. A length of yarn lying towards
+// the viewer is foreshortened by the same angle as a planted leg.
+const DEPTH: f32 = crate::motion::GROUND_Y;
+pub(super) const HEIGHT: f32 = crate::motion::GROUND_HEIGHT;
 
 pub(super) struct Strand {
     nodes: [Vec3; COUNT],
@@ -107,7 +109,9 @@ impl Strand {
                     4.8
                 };
                 self.speed[j] *= (-friction * h).exp();
-                self.speed[j].z -= 59. * h;
+                // The grazing projection makes a vertical stroke travel
+                // further along the desk. Keep the loose end weighted.
+                self.speed[j].z -= 74. * h;
                 self.nodes[j] += self.speed[j] * h - step;
             }
             for iteration in 0..8 {
@@ -237,7 +241,7 @@ impl Strand {
                                 (0.24 - 0.53 * (nearest.y + nearest.x * 0.4) / w).clamp(0., 1.);
                             let color =
                                 mix(mix(model.thread.0, body, 0.73), 0xfff4d6, light * 0.54);
-                            fx::over(cell, 0xfff7dc, (w + 0.96 - distance).clamp(0., 1.) * 0.88);
+                            fx::over(cell, 0xfff7dc, (w + 0.80 - distance).clamp(0., 1.) * 0.65);
                             fx::over(cell, color, (w + 0.45 - distance).clamp(0., 1.));
                         }
                     }

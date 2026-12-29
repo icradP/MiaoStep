@@ -12,6 +12,40 @@ use std::f32::consts::{PI, TAU};
 
 pub(crate) const FOLLOW_NOTICE: &str = "mewo";
 
+// A neutral outer penumbra stays readable on dark desktops. The tight
+// contact core anchors both the cat and the sphere on light desktops.
+// Composite underneath the art, never inside its hit mask.
+pub(crate) fn ground_contact(pixels: &mut [u32], n: usize, at: P, r: f32, strength: f32) {
+    if strength <= 0. || r <= 0. {
+        return;
+    }
+    let center = at + p(0.13 * r, 0.04 * r);
+    let rx = 1.55 * r;
+    let ry = (rx * crate::motion::GROUND_Y).max(1.);
+    for row in (center.y - ry).max(0.) as usize..((center.y + ry).ceil() as usize).min(n) {
+        for col in (center.x - rx).max(0.) as usize..((center.x + rx).ceil() as usize).min(n) {
+            let dst = &mut pixels[row * n + col];
+            let gap = 255 - (*dst >> 24);
+            if gap == 0 {
+                continue;
+            }
+            let x = (col as f32 + 0.5 - center.x) / rx;
+            let y = (row as f32 + 0.5 - center.y) / ry;
+            let d = x * x + y * y;
+            if d >= 1. {
+                continue;
+            }
+            let mut shade = 0;
+            over(&mut shade, 0xaba9a5, 0.18 * strength * fade(1. - d));
+            over(&mut shade, 0x151421, 0.48 * strength * fade(1. - d * 2.65));
+            let under = shade
+                .to_le_bytes()
+                .map(|v| ((v as u32 * gap + 127) / 255) as u8);
+            *dst += u32::from_le_bytes(under);
+        }
+    }
+}
+
 const INK: u32 = 0x282334;
 const PAPER: u32 = 0xfffefa;
 const GOLD: u32 = 0xeab73c;

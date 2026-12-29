@@ -696,11 +696,44 @@ impl Scene {
             let col = pt.x - p.x;
             if (0..n as i32).contains(&col) {
                 let limit = (p.y + n as i32 / 8).min(screen.rect.bottom - bounds.bottom);
-                while p.y < limit
-                    && (0..n as i32).contains(&(pt.y - p.y))
-                    && pet[(pt.y - p.y) as usize * n + col as usize] >> 24 > 100
-                {
-                    p.y += 1;
+                // A curved tail can cross this column for just one frame.
+                // Find the shortest clear displacement on the approach arc
+                // instead of jumping the full height of that tail.
+                let open = |q: POINT| {
+                    let x = pt.x - q.x;
+                    let y = pt.y - q.y;
+                    !(0..n as i32).contains(&x)
+                        || !(0..n as i32).contains(&y)
+                        || pet[y as usize * n + x as usize] >> 24 <= 100
+                };
+                if !open(p) {
+                    let mut best = p;
+                    let mut dist = i32::MAX;
+                    for step in 0..=n as i32 / 8 {
+                        if step * step >= dist {
+                            break;
+                        }
+                        for dx in [step, -step] {
+                            let mut q = POINT {
+                                x: p.x + dx,
+                                y: p.y,
+                            };
+                            if q.x + bounds.left < screen.rect.left
+                                || q.x + bounds.right > screen.rect.right
+                            {
+                                continue;
+                            }
+                            while q.y < limit && !open(q) {
+                                q.y += 1;
+                            }
+                            let d = dx * dx + (q.y - p.y).pow(2);
+                            if open(q) && d < dist {
+                                best = q;
+                                dist = d;
+                            }
+                        }
+                    }
+                    p = best;
                 }
             }
             p

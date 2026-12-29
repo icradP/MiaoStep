@@ -951,6 +951,7 @@ impl PanelService {
                 )))
             }
             "update_status" => Ok(crate::updates::status()),
+            "screen_status" => Ok(json!(crate::desktop::focus::status())),
             "check_update" => {
                 crate::updates::check(false);
                 Ok(crate::updates::status())

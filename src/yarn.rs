@@ -253,7 +253,13 @@ fn surface(model: &Design, map: &[u32], rot: Rotation, normal: Vec3, r: f32) -> 
         model.thread.0,
         0.72 * line * (r / turns).clamp(0.45, 1.),
     );
-    mix(yarn, 0x241405, ((0.35 - light) * 0.24).clamp(0., 0.25))
+    // Give all wraps a common, camera-stable light and a shaded underside.
+    let shade = (0.19 * (1. - light) + 0.14 * normal.y.max(0.).powi(2)).clamp(0., 0.40);
+    mix(
+        mix(yarn, 0x321907, shade),
+        0xffefba,
+        0.10 * light.max(0.).powi(5),
+    )
 }
 
 fn sphere(
@@ -337,7 +343,7 @@ pub(crate) struct Pointer {
     move_by: Vec2,
     lift: f32,
     tail_angle: f32,
-    cached: Option<(f32, f32)>,
+    cached: Option<(f32, f32, f32)>,
     push: Vec2,
     pub keep_arrow: bool,
     pub held: Option<f32>,
@@ -495,7 +501,7 @@ impl Pointer {
         obstacles: &[(Vec2, f32)],
     ) -> bool {
         let movement = std::mem::replace(&mut self.move_by, Vec2::ZERO);
-        let height = lift / r;
+        let height = lift / (r * strand::HEIGHT);
         if self.lift != height {
             self.lift = height;
             self.cached = None;
@@ -565,7 +571,14 @@ impl Pointer {
             vec2(-heading.sin(), -heading.cos()).normalize_or_zero()
         };
         let reach = size * zoom * (0.055 + 0.13 * dir.x.abs() + 0.30 * dir.y.max(0.));
-        let mut goal = dir * (reach + r - d).max(0.);
+        // An independent toy may already be under the cat when pressed.
+        // Applying pointer clearance first sends the hips one way and
+        // the later contact solution back the other way.
+        let mut goal = if self.held.is_some() {
+            Vec2::ZERO
+        } else {
+            dir * (reach + r - d).max(0.)
+        };
         // Seen from the side, the ball sits on the same floor as the
         // hind feet. The mouse marks the sphere, not its point of support.
         if support > 0. && d < 0.60 * size {
@@ -643,15 +656,29 @@ impl Pointer {
     }
 
     pub(crate) fn raster(&mut self, model: &Design, r: f32) {
+        self.raster_on_floor(model, r, None);
+    }
+    pub(crate) fn raster_on_floor(&mut self, model: &Design, r: f32, shadow: Option<f32>) {
         let has_tail = model.tail && model.style == Style::Yarn;
         let width = 2 * ((if has_tail { r * 3.65 } else { r * 1.58 }) + 2.).ceil() as usize;
         let mid = Vec2::splat(width as f32 / 2.);
-        let key = (r, self.tail_angle);
+        let key = (r, self.tail_angle, shadow.unwrap_or(-1.));
         if self.cached != Some(key) {
             self.pixels.resize(width * width, 0);
             self.pixels.fill(0);
             self.side = width;
-            strand::shadow(&mut self.pixels, width, mid, r, self.lift);
+            if let Some(strength) = shadow {
+                let floor = mid + vec2(0., strand::HEIGHT * (1. + self.lift) * r);
+                fx::ground_contact(
+                    &mut self.pixels,
+                    width,
+                    floor,
+                    r,
+                    strength / (1. + 1.7 * self.lift),
+                );
+            } else {
+                strand::shadow(&mut self.pixels, width, mid, r, self.lift);
+            }
             if has_tail {
                 self.strand.paint(&mut self.pixels, width, mid, r, model);
             }

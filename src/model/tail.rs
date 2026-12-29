@@ -132,6 +132,7 @@ struct Joint {
 
 #[derive(Clone, Default)]
 pub(crate) struct Tail {
+    pub(crate) wall: f32,
     joints: [Joint; SEGMENTS],
     elapsed: f32,
     stalled: bool,
@@ -185,6 +186,34 @@ fn bend(from: V, to: V) -> V {
 
 fn bound(x: V, limit: f32) -> V {
     x * (limit / x.length().max(limit))
+}
+
+// Bend the links that would swing into a side wall during landing.
+// Preserve the projected root and each segment's 3D length, including
+// the centreline used for the shadow.
+pub(super) fn clear_wall(knots: &mut Curve, wall: f32, span: f32) {
+    if wall.abs() < 0.01 {
+        return;
+    }
+    let old = *knots;
+    let side = wall.signum();
+    for i in 1..=SEGMENTS {
+        let link = old[i] - old[i - 1];
+        let length = link.length();
+        let x = side * (knots[i - 1].x + 0.5 * link.x) / span;
+        let bend = smooth((x - 0.10) / 0.095) * wall.abs();
+        let tangent = link
+            + v(
+                -side * (link.x * side).max(0.),
+                0.54 * length,
+                -0.35 * length,
+            ) * bend;
+        if tangent.length_squared() > 0.000001 {
+            knots[i] = knots[i - 1] + tangent.normalize_or_zero() * length;
+        } else {
+            knots[i] = knots[i - 1] + link;
+        }
+    }
 }
 
 impl Tail {

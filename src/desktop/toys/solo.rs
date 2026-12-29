@@ -351,7 +351,7 @@ impl World {
                     mouse,
                     count,
                     n,
-                    self.balls[0].radius,
+                    n * cfg.yarn_model.size / 200.,
                     cfg.toy_corner,
                 ) else {
                     return false;

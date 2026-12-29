@@ -1,8 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! A seated pet can watch one patch of change on its own display.
+//! A stationary, awake pet can watch one patch of change on its display.
 //! The platform supplies a tiny brightness grid, never a full desktop frame.
 use super::layout::DisplayRect;
 use crate::pose::{Vec2, vec2};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+// Only a coarse status crosses into the settings service. The sampled
+// grid and desktop coordinates remain private to the animation engine.
+static STATUS: AtomicU8 = AtomicU8::new(0);
+pub(crate) fn status() -> &'static str {
+    match STATUS.load(Ordering::Relaxed) {
+        1 => "unavailable",
+        2 => "starting",
+        3 => "observing",
+        4 => "tracking",
+        _ => "idle",
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Aim {
@@ -40,7 +54,7 @@ impl super::Pet {
                 .is_some_and(|old| (ground - old).length() < 0.5)
             && motion.parked_attention() > 0.01;
         self.focus.update(
-            idle && cfg.screen_gaze && motion.settled_sit(),
+            idle && cfg.screen_gaze && motion.rest_seconds() >= 0.22,
             ground,
             pointer,
             input.points,
@@ -107,6 +121,20 @@ pub(crate) struct Focus {
 }
 
 impl Focus {
+    pub(crate) fn report(&self) {
+        let code = if self.available == Some(false) {
+            1
+        } else if self.seat.is_none() {
+            0
+        } else if self.previous.is_empty() {
+            2
+        } else if self.fixation.is_some() {
+            4
+        } else {
+            3
+        };
+        STATUS.store(code, Ordering::Relaxed);
+    }
     pub(super) fn update(
         &mut self,
         enabled: bool,
@@ -204,7 +232,7 @@ impl Focus {
             .unwrap_or(seat.pointer);
         let mut changed = [false; CELLS];
         for (i, (&a, &b)) in grid.iter().zip(&self.previous).enumerate() {
-            if a.abs_diff(b) < 20 {
+            if a.abs_diff(b) < 9 {
                 continue;
             }
             let p = position(i);
@@ -212,9 +240,8 @@ impl Focus {
             let radius = cell.x.max(cell.y).max(16.) * 1.75;
             changed[i] = (p - seat.pointer).length() > radius
                 && (p - old).length() > radius
-                && (p - seat.ground + vec2(0., seat.points * 0.16)).length() > seat.points * 0.53;
+                && (p - seat.ground + vec2(0., seat.points * 0.16)).length() > seat.points * 0.40;
         }
-        self.previous.copy_from_slice(grid);
         // Flood fill separates distant regions so two windows never pull
         // the gaze towards an empty point halfway between them.
         let mut stack = Vec::new();
@@ -228,33 +255,54 @@ impl Focus {
             stack.push(first);
             let mut sum = Vec2::ZERO;
             let mut area = 0;
+            let mut entering = 0_u32;
+            let mut leaving = 0_u32;
+            let mut energy = 0_u32;
             while let Some(i) = stack.pop() {
                 sum += position(i);
                 area += 1;
                 let x = i % WIDTH;
                 let y = i / WIDTH;
+                energy += u32::from(grid[i].abs_diff(self.previous[i]));
                 for row in y.saturating_sub(1)..=(y + 1).min(HEIGHT - 1) {
                     for col in x.saturating_sub(1)..=(x + 1).min(WIDTH - 1) {
                         let j = row * WIDTH + col;
+                        // When an object moves there are two changed
+                        // patches. Prefer the one gaining visible detail.
+                        entering += u32::from(grid[i].abs_diff(grid[j]));
+                        leaving += u32::from(self.previous[i].abs_diff(self.previous[j]));
                         if std::mem::take(&mut changed[j]) {
                             stack.push(j);
                         }
                     }
                 }
             }
-            if area < 4 {
+            if area < 2 || area < 4 && energy < 60 {
                 continue;
             }
             let center = sum / area as f32;
+            // A small hover highlight can straddle the cursor exclusion
+            // circle, leaving just the corners of a button in the grid.
+            if area < 12
+                && (center - seat.pointer)
+                    .length()
+                    .min((center - old).length())
+                    < cell.length().max(16.) * 2.25
+            {
+                continue;
+            }
             let distance = (center - seat.ground).length();
             let mut value = if seat.nearest {
                 1. / distance.max(cell.length())
             } else {
                 area as f32
             };
+            if leaving > entering * 2 + 48 {
+                value *= 0.16;
+            }
             let same = self
                 .fixation
-                .is_some_and(|p| (p - center).length() < cell.length() * 6.);
+                .is_some_and(|p| (p - center).length() < cell.length() * 8.);
             if same {
                 value *= 1.32;
             }
@@ -263,15 +311,16 @@ impl Focus {
                 best = Some((center, same));
             }
         }
+        self.previous.copy_from_slice(grid);
         if let Some((point, same)) = best {
             if !same && self.lock > 0. {
                 return;
             }
             if !same {
-                self.lock = 0.58;
+                self.lock = 0.28;
             }
             self.fixation = Some(match self.fixation {
-                Some(p) if same => p.lerp(point, 0.62),
+                Some(p) if same => p.lerp(point, 0.82),
                 _ => point,
             });
             self.hold = 1.25;
@@ -354,7 +403,31 @@ mod tests {
     }
 
     #[test]
-    fn only_the_still_seat_watches_changes_and_gaze_does_not_move_the_body() {
+    fn moving_detail_wins_over_its_old_background_and_subtle_changes_register() {
+        let mut f = Focus::default();
+        let mut grid = [110; CELLS];
+        let cat = vec2(-480., 170.);
+        let mouse = vec2(-920., 220.);
+        f.update(true, cat, mouse, 100., false, 0.1);
+        f.sample(DISPLAY, &grid);
+        for row in 8..12 {
+            grid[WIDTH * row + 18..WIDTH * row + 22].fill(122);
+        }
+        f.sample(DISPLAY, &grid);
+        assert_eq!(f.fixation, Some(vec2(-760., -100.)));
+        for _ in 0..4 {
+            f.update(true, cat, mouse, 100., false, 0.1);
+        }
+        for row in 8..12 {
+            grid[WIDTH * row + 18..WIDTH * row + 22].fill(110);
+            grid[WIDTH * row + 64..WIDTH * row + 68].fill(122);
+        }
+        f.sample(DISPLAY, &grid);
+        assert_eq!(f.fixation, Some(vec2(-300., -100.)));
+    }
+
+    #[test]
+    fn the_standing_and_seated_pet_watch_without_moving_the_body() {
         let mut p = Pet::new();
         let s = &mut p.scene.motion.settings;
         s.follow_enabled = false;
@@ -373,8 +446,13 @@ mod tests {
         let mut grid = [0; CELLS];
         for t in 0..65 {
             p.sample(input(480., 300.));
-            if t < 44 {
+            if t < 5 {
                 assert!(p.focus.wanted().is_none());
+            } else if t > 10 {
+                assert!(
+                    p.focus.wanted().is_some(),
+                    "lost the stationary view at {t}"
+                );
             }
         }
         let ground = p.last_ground.unwrap();
@@ -399,7 +477,7 @@ mod tests {
         p.sample(input(60., 260.));
         assert!(p.focus.wanted().is_none());
         p.scene.motion.settings.screen_gaze = true;
-        for _ in 0..160 {
+        for _ in 0..83 {
             p.sample(input(800., 340.));
         }
         assert!(p.focus.wanted().is_none());

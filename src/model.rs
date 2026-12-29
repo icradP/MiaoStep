@@ -9,8 +9,8 @@ use crate::{
     raster::{Frame, Raster, clamp, mix, smooth},
     skins,
 };
-const S: f32 = 0.3746066;
-const C: f32 = 0.92718387;
+const S: f32 = crate::motion::GROUND_Y;
+const C: f32 = crate::motion::GROUND_HEIGHT;
 pub const SPAN: f32 = 160.;
 pub const GROUND: f32 = 112.;
 const CURSOR_SPAN: f32 = 190.;
@@ -291,6 +291,15 @@ impl Renderer {
     }
     pub(crate) fn floor_height(&self, x: usize, y: usize, n: usize) -> f32 {
         self.buf.floor_height(x, y, n, S, C)
+    }
+
+    pub(crate) fn toy_depth(&self, x: usize, y: usize, n: usize) -> f32 {
+        let (pitch, scale, shift) = self.shadow.projection();
+        (self.buf.floor_height(x, y, n, pitch.0, pitch.1) - shift * pitch.1) * scale
+    }
+
+    pub(crate) fn toy_floor(&self, pixels: &mut [u32], n: usize) {
+        self.shadow.contact(pixels, n, self.flight);
     }
 
     pub fn shade(
@@ -1241,7 +1250,10 @@ impl Renderer {
         {
             tail::thread(&mut curve, pass.pitch, pass.thread, pass.release);
         }
-        let knots = curve.map(world);
+        let mut knots = curve.map(world);
+        if pointer && self.sleep_flick.is_none() && self.passage.is_none() {
+            tail::clear_wall(&mut knots, self.tail.wall, span);
+        }
         let mut visible = knots;
         if let Some((_, phase)) = self.sleep_flick {
             // Drape the visible stroke over the fur in the depth buffer.

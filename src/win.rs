@@ -2530,6 +2530,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
                     next_glance = now + Duration::from_millis(200);
                     focus::observe(&mut engine.focus, input.scale);
                 }
+                engine.focus.report();
                 if frame.pixels != 0
                     && let Some(wav) = engine.toys.take_invitation()
                 {

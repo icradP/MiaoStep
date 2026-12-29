@@ -19,6 +19,24 @@ pub(super) struct Shadow {
 }
 
 impl Shadow {
+    pub(super) fn projection(&self) -> ((f32, f32), f32, f32) {
+        (self.pitch, self.scale, self.shift)
+    }
+
+    pub(super) fn contact(&self, pixels: &mut [u32], n: usize, flight: f32) {
+        if self.opacity <= 0. || self.n != n {
+            return;
+        }
+        let center = crate::pose::vec2(self.origin.0, self.origin.1 - self.shift * self.scale);
+        crate::fx::ground_contact(
+            pixels,
+            n,
+            center,
+            34. * self.scale * self.radius,
+            (self.opacity / 41.).min(1.3) * (1. - flight.clamp(0., 1.)),
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn reset(
         &mut self,

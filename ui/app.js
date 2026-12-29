@@ -758,6 +758,25 @@
     } catch (e) { toast(e.message); }
   }
   window.addEventListener('miaostep-controls', syncDesktop);
+  async function refreshScreenStatus() {
+    const el=document.getElementById('screen-status');
+    if (!el || document.hidden || !state.settings) return;
+    const s=state.settings;
+    if (!s.screen_gaze || !s.gaze_enabled || !s.actions_enabled || !s.pet_visible || s.follow_enabled) {
+      el.textContent = s.follow_enabled ? '暂停跟随后可以观察画面' : '需要显示小猫并开启动作、目光追踪和画面观察';
+      return;
+    }
+    try {
+      const status=await rpc('screen_status');
+      el.textContent = ({
+        unavailable: state.platform==='macos' ? '屏幕不可用，停稳后看球或鼠标。请检查屏幕录制权限。' : '屏幕不可用，停稳后看球或鼠标。',
+        starting:'正在读取画面变化',
+        observing:'正在观察，等待画面变化',
+        tracking:'正在追踪' + (s.focus_nearest ? '离猫最近的区域' : '变化最大的区域'),
+      })[status] || '等待小猫清醒、空闲并停稳';
+    } catch { el.textContent='暂时无法获取观察状态'; }
+  }
+  setInterval(refreshScreenStatus, 900);
   window.addEventListener('focus', () => { updateAppearance(); syncDesktop(); });
   setInterval(() => {
     if (!document.hidden && document.hasFocus() && state.platform === 'windows') syncDesktop();
@@ -1152,10 +1171,10 @@
       },
     }, '屏幕录制权限') : null;
     out.push(makeSection('暂停跟随时的视线', [
-      toggleRow('screen_gaze', '坐稳后观察画面变化', '只看小猫所在的屏幕。走动、玩耍和休息时，普通移动或点击不会打断动作。'),
+      toggleRow('screen_gaze', '停稳后观察画面变化', '站着、坐着或清醒趴着时看所在屏幕。普通移动或点击不会打断走动、玩耍和休息。'),
       segmentedRow('focus_nearest', '优先看哪里', [['变化最大', false], ['离猫最近', true]],
         '每次只看一处。拿起球时优先看球。'),
-    ], '仅在本机比较低分辨率的明暗变化，不保存或上传画面。关闭或无法访问时，清醒停稳后看附近的球，没有球时看鼠标。', access));
+    ], h('span',{},h('strong',{id:'screen-status'},'正在检查观察状态'),h('br'), '仅在本机比较低分辨率的明暗变化，不保存或上传画面。关闭或无法访问时，清醒停稳后看附近的球，没有球时看鼠标。'), access));
     out.push(buildGaitSettings());
     out.push(
       makeSection(

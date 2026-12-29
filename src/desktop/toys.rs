@@ -113,6 +113,9 @@ impl Toy {
 // One ball owns a press until every button is up. Pointer motion can
 // displace it, but collisions never accelerate the ball being held.
 struct Grab {
+    time: f32,
+    tap: Option<f32>,
+    start: Vec2,
     index: usize,
     offset: Vec2,
     speed: Vec2,
@@ -121,6 +124,12 @@ struct Grab {
 }
 
 impl Grab {
+    fn classify(&mut self, p: Vec2, cfg: &Settings) {
+        if self.time + 0.00001 >= cfg.hold_delay || (p - self.start).length() >= cfg.drag_px {
+            self.tap = None;
+        }
+    }
+
     fn move_to(&mut self, b: &mut Toy, point: Vec2, board: Board, dt: f32) {
         let old = b.pos;
         let next = board.limit(point + self.offset, b.radius + 2.);
@@ -457,6 +466,10 @@ impl World {
         Some((b.pos, b.radius))
     }
 
+    pub(super) fn pending_tap(&self) -> bool {
+        self.grab.as_ref().is_some_and(|g| g.tap.is_some())
+    }
+
     fn control(
         &mut self,
         cfg: &Settings,
@@ -470,10 +483,8 @@ impl World {
         let down = i.buttons != 0;
         let queued_release = self.up_edge.take();
         let release = queued_release.unwrap_or(point);
-        let start = self
-            .down_edge
-            .take()
-            .unwrap_or(if self.down { old_mouse } else { point });
+        let pressed = self.down_edge.take();
+        let start = pressed.unwrap_or(if self.down { old_mouse } else { point });
         if self
             .grab
             .as_ref()
@@ -484,15 +495,15 @@ impl World {
         // In parked mode a press belongs to what was under it at mouse
         // down. Dragging text across a toy cannot take over a round.
         // Following retains the swept push through a moving ball.
-        if down
+        if (down || pressed.is_some() && queued_release.is_some())
             && self.grab.is_none()
             && !self.committed()
             && (!self.down
                 || cfg.follow_enabled
                     && (!self.fetching || (point - start).length_squared() > 0.01))
-            && board.inside(point)
+            && board.inside(if pressed.is_some() { start } else { point })
             && let Some(index) = (if cfg.follow_enabled {
-                nearest(&self.balls, start, point)
+                nearest(&self.balls, start, release)
             } else {
                 self.balls.iter().position(|b| b.contains(start))
             })
@@ -507,9 +518,18 @@ impl World {
             // Preserve the initial grab location. A swept acquisition takes
             // the point of impact instead of a stale frame's displacement.
             let delta = b.pos - vec2(0., b.lift) - start;
-            let offset = delta * (b.radius / delta.length().max(b.radius));
+            let direct = !self.down && delta.length() <= b.radius + 3.;
+            let offset = if direct {
+                delta
+            } else {
+                delta * (b.radius / delta.length().max(b.radius))
+            };
+            let tap = (cfg.follow_enabled && direct).then_some(yaw);
             self.rest(1.8);
             self.grab = Some(Grab {
+                time: 0.,
+                start,
+                tap,
                 index,
                 offset,
                 speed: Vec2::ZERO,
@@ -524,15 +544,33 @@ impl World {
             // Mouse-up and the next down can both precede the next
             // display frame. Release at the original throw position.
             if down && queued_release.is_none() {
+                grab.time += dt;
+                grab.classify(point, cfg);
                 grab.move_to(b, point, board, dt);
                 return;
             }
+            grab.classify(release, cfg);
             if release != old_mouse {
                 grab.move_to(b, release, board, dt);
             }
-            let launch = grab.throw_velocity(b.radius);
-            b.velocity = launch;
+            let tap = grab
+                .tap
+                .filter(|_| cfg.actions_enabled && cfg.strike_enabled && cfg.follow_enabled);
+            let launch = if grab.tap.is_some() {
+                Vec2::ZERO
+            } else {
+                grab.throw_velocity(b.radius)
+            };
             self.grab = None;
+            self.balls[index].velocity = if let Some(heading) = tap {
+                // Use the projected facing direction at contact. Jitter
+                // only the bearing, never the strength of the swat.
+                let angle = (heading.cos() * GROUND_Y).atan2(heading.sin())
+                    + (2. * self.next() - 1.) * std::f32::consts::FRAC_PI_6;
+                vec2(angle.cos(), angle.sin()) * 420.
+            } else {
+                launch
+            };
             if !self.lure.committed() {
                 self.rest(1.8);
             }
@@ -578,8 +616,10 @@ impl World {
             if i.buttons != 0 && !self.down && self.down_edge.is_none() {
                 self.down_edge = Some(vec2(i.x, i.y));
             } else if i.buttons == 0 {
-                self.down_edge = None;
-                if self.grab.is_some() && self.up_edge.is_none() {
+                if !cfg.follow_enabled {
+                    self.down_edge = None;
+                }
+                if (self.grab.is_some() || self.down_edge.is_some()) && self.up_edge.is_none() {
                     self.up_edge = Some(vec2(i.x, i.y));
                 }
             }
@@ -607,7 +647,16 @@ impl World {
         let mut before = [Vec2::ZERO; 24];
         for (out, b) in before.iter_mut().zip(&mut self.balls) {
             *out = b.pos;
-            b.radius = i.points * b.model.size / 200.;
+            let nominal = i.points * b.model.size / 200.;
+            let depth =
+                (b.pos.y + nominal * crate::motion::GROUND_HEIGHT - ground.y) / i.points.max(1.);
+            let projected = nominal * (1. - 0.15 * smooth(-depth / 0.68));
+            let delta = projected - b.radius;
+            b.radius += if delta.abs() < 0.01 {
+                delta
+            } else {
+                delta * (1. - (-12. * dt).exp())
+            };
         }
         self.protected = self
             .protected
@@ -752,7 +801,8 @@ impl World {
             );
             colliders[index] = other;
             self.moving |= b.velocity.length_squared() > 0.;
-            b.art.raster(&b.model, b.radius * i.scale);
+            b.art
+                .raster_on_floor(&b.model, b.radius * i.scale, Some(cfg.shadow_strength));
             b.size = b.art.side as f32 / i.scale;
         }
     }
@@ -2258,6 +2308,117 @@ mod tests {
         for _ in 0..420 {
             w.update(&cfg, scene(), vec2(460., 320.), 0.);
             assert!(w.action.is_none());
+        }
+    }
+
+    #[test]
+    fn a_follow_tap_gives_one_fixed_impulse_inside_the_facing_cone() {
+        let mut cfg = config();
+        cfg.toy_count = 1;
+        cfg.follow_enabled = true;
+        cfg.toy_fetch = true;
+        let mut w = world(&cfg);
+        let pos = vec2(460., 320.);
+        let mut low = 1f32;
+        let mut high = -1f32;
+        for k in 0..48 {
+            let yaw = k as f32 * std::f32::consts::TAU / 8.;
+            w.balls[0].pos = pos;
+            w.balls[0].velocity = Vec2::ZERO;
+            let mut press = at(pos, 1 << (k % 3));
+            if k % 2 == 0 {
+                press.paint = 0;
+                w.update(&cfg, press, pos, yaw);
+                w.update(
+                    &cfg,
+                    Input {
+                        buttons: 0,
+                        ..press
+                    },
+                    pos,
+                    yaw,
+                );
+            } else {
+                for _ in 0..1 + k % 6 {
+                    w.update(&cfg, press, pos, yaw);
+                }
+            }
+            w.update(&cfg, at(pos, 0), pos, yaw);
+            let velocity = w.balls[0].velocity;
+            let forward = vec2(yaw.sin(), yaw.cos() * GROUND_Y);
+            let angle = wrap(velocity.y.atan2(velocity.x) - forward.y.atan2(forward.x));
+            let expected = 420. * (-2.65 * scene().dt / cfg.toy_inertia).exp();
+            assert!(
+                (velocity.length() - expected).abs() < 0.01,
+                "{k} {velocity:?}"
+            );
+            assert!(angle.abs() <= std::f32::consts::FRAC_PI_6 + 0.0001);
+            low = low.min(angle);
+            high = high.max(angle);
+            assert!(!w.fetching && w.held().is_none());
+            w.update(&cfg, at(pos, 0), pos, yaw);
+            assert!(w.balls[0].velocity.length() < velocity.length());
+        }
+        assert!(low < -0.20 && high > 0.20);
+        for (follow, ticks) in [(true, 40), (false, 3)] {
+            cfg.follow_enabled = follow;
+            w.balls[0].pos = pos;
+            w.balls[0].velocity = Vec2::ZERO;
+            let ground = pos - vec2(155., 0.);
+            for _ in 0..ticks {
+                w.update(&cfg, at(pos, 1), ground, 0.);
+            }
+            w.update(&cfg, at(pos, 0), ground, 0.);
+            assert_eq!(w.balls[0].velocity, Vec2::ZERO);
+        }
+    }
+
+    #[test]
+    fn pressing_an_overlapping_toy_starts_on_the_visible_feet() {
+        for skin in 0..3 {
+            let mut p = Pet::new();
+            let s = &mut p.scene.motion.settings;
+            s.follow_enabled = true;
+            s.toys_enabled = true;
+            s.toy_count = 1;
+            s.cursor = "native".into();
+            s.cursor_collision = false;
+            s.hold_delay = 0.35;
+            p.sync_tracking();
+            for _ in 0..90 {
+                p.sample(Input { skin, ..scene() });
+            }
+            let original = p.last_ground.unwrap();
+            let point = vec2(scene().x, scene().y);
+            p.toys.balls[0].pos = point;
+            let mut prev = original;
+            let mut planted = false;
+            for frame in 0..90 {
+                p.sample(Input {
+                    skin,
+                    ..at(point, 1)
+                });
+                let feet = p.last_ground.unwrap();
+                if frame < 19 {
+                    assert!(
+                        (feet - original).length() < 0.2,
+                        "{skin} {frame}: {feet:?} {original:?}"
+                    );
+                }
+                assert!(
+                    (feet - prev).length() < 5.2,
+                    "{skin} {frame}: {feet:?} {prev:?}"
+                );
+                assert!((p.toys.balls[0].pos - point).length() < 0.01);
+                prev = feet;
+                planted |= p.scene.render.paw_support > 0.95;
+            }
+            assert!(planted);
+            p.sample(Input {
+                skin,
+                ..at(point, 0)
+            });
+            assert_eq!(p.toys.balls[0].velocity, Vec2::ZERO);
         }
     }
 

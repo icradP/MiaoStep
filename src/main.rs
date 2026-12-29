@@ -243,6 +243,7 @@ impl Scene {
                 .flow
                 .advance(&p, yaw, self.motion.travel_speed(), dt);
         }
+        self.render.tail.wall = self.motion.tail_wall();
         let sway = cfg.idle_tail && cfg.idle_fx;
         if !sway {
             p.tail_wave = 0.;

@@ -836,6 +836,11 @@ impl Pet {
                 let below = input.top + frame.y < 0.;
                 message.paint(&mut self.pixels, frame.pixels as usize, below);
             }
+            if !self.toys.balls.is_empty() && self.portal.is_none() && self.toys.portal.is_none() {
+                self.scene
+                    .render
+                    .toy_floor(&mut self.pixels, frame.pixels as usize);
+            }
             // Fading cannot affect the measured silhouette or grip.
             appearance::fade(&mut self.pixels, self.scene.motion.settings.pet_opacity);
             self.toys.depth(
@@ -1154,6 +1159,17 @@ impl Pet {
         {
             self.ball_approach = Default::default();
         }
+        let pending = self.toys.pending_tap() && self.pointer.held.is_some();
+        let anchor = self.ball_approach.transfer(
+            self.pointer
+                .held
+                .filter(|_| down && !self.attached && parked_gaze.is_none())
+                .map(|_| point + self.pointer.center),
+            self.last_ground,
+            pending,
+            input.points,
+            dt,
+        );
         let touch = self.ball_approach.advance(
             ball && parked_gaze.is_none()
                 && !tunneling
@@ -1246,6 +1262,9 @@ impl Pet {
         let pitch = scene.render.drag_view.max(GROUND_Y);
         let origin = transfer.map_or(origin, |turn| {
             turn.place(origin, point, foot, pitch, grip.is_some())
+        });
+        let origin = anchor.map_or(origin, |(base, gain)| {
+            (base - point - foot).lerp(origin, gain)
         });
         let origin = self.ball_approach.place(
             origin,

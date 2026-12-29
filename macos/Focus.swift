@@ -2,7 +2,7 @@
 import AppKit
 import ScreenCaptureKit
 
-/// Only the display under a seated cat is sampled. The stream and Rust
+/// Only the display under a stationary cat is sampled. The stream and Rust
 /// simulation meet on the main thread, never on a capture worker queue.
 final class ScreenFocus: NSObject, SCStreamOutput, SCStreamDelegate {
     private let width = 96, height = 54
@@ -11,11 +11,13 @@ final class ScreenFocus: NSObject, SCStreamOutput, SCStreamDelegate {
     private var bounds = MiaoDisplay()
     private var generation = 0
     private var retryAt: TimeInterval = 0
+    private var firstFrameDue: TimeInterval?
 
     func stop() {
         guard display != nil else { return }
         generation &+= 1
         display = nil
+        firstFrameDue = nil
         let old = stream
         stream = nil
         old?.stopCapture { _ in }
@@ -39,12 +41,17 @@ final class ScreenFocus: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
         let id = number.uint32Value
+        if let deadline = firstFrameDue, now > deadline {
+            unavailable()
+            return
+        }
         guard display != id, now >= retryAt else { return }
         stop()
         // Never prompt on startup, on idle or after a denial.
         guard CGPreflightScreenCaptureAccess() else { unavailable(); return }
         miaostep_screen_access(1)
         display = id
+        firstFrameDue = now + 3
         let rect = screen.frame
         bounds = MiaoDisplay(left: Float(rect.minX), top: -Float(rect.maxY),
                              right: Float(rect.maxX), bottom: -Float(rect.minY))
@@ -62,8 +69,8 @@ final class ScreenFocus: NSObject, SCStreamOutput, SCStreamDelegate {
     private func start(_ source: SCDisplay, excluding apps: [SCRunningApplication]) {
         let filter = SCContentFilter(display: source, excludingApplications: apps, exceptingWindows: [])
         let cfg = SCStreamConfiguration()
-        cfg.width = width
-        cfg.height = height
+        cfg.width = width * 2
+        cfg.height = height * 2
         cfg.preservesAspectRatio = false
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: 5)
         cfg.queueDepth = 3
@@ -95,18 +102,30 @@ final class ScreenFocus: NSObject, SCStreamOutput, SCStreamDelegate {
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard self.stream === stream, type == .screen,
               let image = sampleBuffer.imageBuffer,
-              CVPixelBufferGetWidth(image) == width, CVPixelBufferGetHeight(image) == height,
+              CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_32BGRA,
               CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else { return }
         defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
         guard let base = CVPixelBufferGetBaseAddress(image) else { return }
+        let w = CVPixelBufferGetWidth(image), h = CVPixelBufferGetHeight(image)
+        guard w > 0 && h > 0 else { return }
+        firstFrameDue = nil
         let stride = CVPixelBufferGetBytesPerRow(image)
+        // The window server can align output dimensions. Map the buffer
+        // actually delivered to the grid instead of dropping padded frames.
+        func luma(_ x: Int, _ y: Int) -> Int {
+            let row = base.advanced(by: y * stride).assumingMemoryBound(to: UInt8.self)
+            let i = 4 * x
+            return Int(row[i]) * 29 + Int(row[i + 1]) * 150 + Int(row[i + 2]) * 77
+        }
         var grid = [UInt8](repeating: 0, count: width * height)
         for y in 0..<height {
-            let row = base.advanced(by: y * stride).assumingMemoryBound(to: UInt8.self)
+            let y0 = (4 * y + 1) * h / (4 * height)
+            let y1 = (4 * y + 3) * h / (4 * height)
             for x in 0..<width {
-                let i = 4 * x
-                let sum = Int(row[i]) * 29 + Int(row[i + 1]) * 150 + Int(row[i + 2]) * 77
-                grid[y * width + x] = UInt8(sum >> 8)
+                let x0 = (4 * x + 1) * w / (4 * width)
+                let x1 = (4 * x + 3) * w / (4 * width)
+                let sum = luma(x0, y0) + luma(x0, y1) + luma(x1, y0) + luma(x1, y1)
+                grid[y * width + x] = UInt8(sum >> 10)
             }
         }
         grid.withUnsafeBufferPointer { miaostep_screen_grid(bounds, $0.baseAddress, $0.count) }

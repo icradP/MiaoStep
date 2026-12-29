@@ -9,7 +9,7 @@ impl Toy {
         // behind the head without colliding with the face in screen space.
         let x = n * 0.145 + self.radius;
         let y = n * 0.070 + self.radius * 0.63;
-        let delta = self.pos + vec2(0., self.radius) - feet;
+        let delta = self.pos + vec2(0., self.radius * crate::motion::GROUND_HEIGHT) - feet;
         let scaled = vec2(delta.x / x, delta.y / y);
         let dist = scaled.length();
         if dist >= 1. || self.lift > 0. {
@@ -35,7 +35,10 @@ impl Toy {
     }
 
     pub(in crate::desktop) fn foreground(&self, ground: Vec2, n: f32) -> f32 {
-        smooth((self.pos.y + self.radius - ground.y + n * 0.025) / (n * 0.055))
+        smooth(
+            (self.pos.y + self.radius * crate::motion::GROUND_HEIGHT - ground.y + n * 0.025)
+                / (n * 0.055),
+        )
     }
 }
 
@@ -71,9 +74,6 @@ impl World {
         let origin = ground * scale - foot;
         for (index, b) in self.balls.iter().enumerate() {
             let k = b.foreground(ground, n);
-            if k <= 0. {
-                continue;
-            }
             let side = b.art.side;
             let mid = side as f32 * 0.5;
             let pos = b.origin(Vec2::ZERO) * scale;
@@ -96,7 +96,22 @@ impl World {
                     if cat >> 24 == 0 {
                         continue;
                     }
-                    let mut amount = k * (1. - hug);
+                    // At a shared screen pixel the higher surface along
+                    // the tilted camera ray is closer. This lets the ball
+                    // cover a rear foot while a near paw stays in front.
+                    let q = pixel - Vec2::splat(mid);
+                    let r = b.radius * scale;
+                    let z = (r * r - q.length_squared()).max(0.).sqrt();
+                    let height = r + b.lift * scale / crate::motion::GROUND_HEIGHT
+                        - q.y * crate::motion::GROUND_HEIGHT
+                        + z * GROUND_Y;
+                    let fur = render.toy_depth((x + dx) as usize, (y + dy) as usize, size);
+                    let cover = if fur.is_finite() && fur.abs() < size as f32 {
+                        smooth(0.5 + (height - fur) / (1.0 + 0.09 * r))
+                    } else {
+                        k
+                    };
+                    let mut amount = cover * (1. - hug);
                     if grip > 0. {
                         // During a push the forepaws are above the near
                         // hemisphere, even when the ball hides the belly.

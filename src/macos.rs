@@ -403,6 +403,9 @@ pub extern "C" fn miaostep_frame(mut input: Input, short_edge: f32, keep_arrow: 
             input.skin = st.pet.scene.current() as u32;
             st.pet.pointer.keep_arrow = keep_arrow != 0;
             let f = st.pet.sample(input);
+            if input.paint != 0 {
+                st.pet.focus.report();
+            }
             if f.pixels != 0
                 && let Some(wav) = st.pet.toys.take_invitation()
             {

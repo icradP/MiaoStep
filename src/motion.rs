@@ -20,6 +20,7 @@ use std::collections::VecDeque;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 pub(crate) use target::Form;
 pub(crate) const GROUND_Y: f32 = 0.3746066;
+pub(crate) const GROUND_HEIGHT: f32 = 0.92718387;
 const SINGLE_S: f32 = 0.42;
 const DOUBLE_PAW_S: f32 = 0.52;
 const CONTACT: f32 = 0.40;
@@ -2147,6 +2148,10 @@ impl Motion {
         }
     }
 
+    pub(crate) fn tail_wall(&self) -> f32 {
+        self.edge.x * self.wall_landing()
+    }
+
     pub(crate) fn side_run(&self) -> f32 {
         self.settings.edge_glide
             * self.ground.parallel
@@ -2758,13 +2763,6 @@ impl Motion {
         (sleepy, nod)
     }
 
-    pub(crate) fn settled_sit(&self) -> bool {
-        self.settings.sit
-            && self.rest >= self.sit_at() + 0.55
-            && self.rest < self.seated_until() - 0.35
-            && self.parked_attention() > 0.95
-    }
-
     // Let gestures finish without a pointer event turning the face.
     pub(crate) fn parked_attention(&self) -> f32 {
         if self.wake > 0.
@@ -2772,11 +2770,11 @@ impl Motion {
             || self.grooming().is_some()
             || self.dozing().is_some()
             || self.effects.sleep > 0.01
+            || self.settings.sleep && self.sleep_age() >= 0.
+            || self.loading
             || self.fallen()
             || self.rolling()
             || self.effects.happy > 0.01
-            || self.settings.sit && (0.0..0.49).contains(&(self.rest - self.sit_at()))
-            || self.settings.lie && (0.0..0.63).contains(&(self.rest - self.lie_at()))
         {
             return 0.;
         }

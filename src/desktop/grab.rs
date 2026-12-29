@@ -8,6 +8,9 @@ use crate::{
 
 #[derive(Default)]
 pub(super) struct Approach {
+    holding: bool,
+    anchor: Option<Vec2>,
+    approach: f32,
     active: bool,
     settle: f32,
     contact: f32,
@@ -16,6 +19,33 @@ pub(super) struct Approach {
 }
 
 impl Approach {
+    // At overlap the visible feet are a better starting point than the
+    // cursor hotspot. Let the first step grow from that exact position.
+    pub fn transfer(
+        &mut self,
+        ball: Option<Vec2>,
+        last: Option<Vec2>,
+        waiting: bool,
+        n: f32,
+        dt: f32,
+    ) -> Option<(Vec2, f32)> {
+        let Some(ball) = ball else {
+            self.anchor = None;
+            self.holding = false;
+            return None;
+        };
+        if !self.holding {
+            self.holding = true;
+            self.approach = 0.;
+            self.contact = 0.;
+            self.anchor = last.filter(|p| (*p - ball).length() < n * 0.38);
+        }
+        if !waiting {
+            self.approach = (self.approach + dt / 0.21).min(1.);
+        }
+        self.anchor.map(|p| (p, smooth(self.approach)))
+    }
+
     pub fn advance(
         &mut self,
         enabled: bool,
@@ -67,7 +97,12 @@ impl Approach {
         let previous = last.unwrap_or(target);
         let delta = target - previous;
         let length = delta.length();
-        let limit = (size * 3.2 + 1.9 * length).min(1550. * speed) * dt;
+        let pace = if self.anchor.is_some() && self.approach < 1. {
+            1.95
+        } else {
+            3.2
+        };
+        let limit = (size * pace + 1.9 * length).min(1550. * speed) * dt;
         let step = if attached || length <= limit {
             delta
         } else {
