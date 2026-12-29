@@ -926,6 +926,16 @@ impl PanelService {
         let req: Req = serde_json::from_str(request_json).map_err(|e| e.to_string())?;
         let a = &req.args;
         match req.cmd.as_str() {
+            "yarn_preview" => {
+                let model = serde_json::from_value::<crate::yarn::Design>(a["model"].clone())
+                    .map_err(|_| "无法读取毛线球模型")?;
+                let angle = |key: &str| a[key].as_f64().unwrap_or(0.).clamp(-1000., 1000.) as f32;
+                Ok(Value::String(crate::yarn::preview(
+                    model,
+                    angle("yaw"),
+                    angle("pitch"),
+                )))
+            }
             "update_status" => Ok(crate::updates::status()),
             "check_update" => {
                 crate::updates::check(false);
@@ -973,6 +983,7 @@ impl PanelService {
                 let live = &self.settings;
                 Ok(json!({
                     "follow_enabled": live.follow_enabled, "pet_visible": live.pet_visible,
+                    "cursor": live.cursor, "cursor_mode": live.cursor_mode,
                     "skin": live.skin, "size_points": live.base_points(), "auto_size": live.auto_size,
                     "sit_after": live.sit_after, "nap_after": live.nap_after,
                     "hotkeys": live.hotkeys, "failed": registration_failures(),

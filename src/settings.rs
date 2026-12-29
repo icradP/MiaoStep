@@ -7,6 +7,9 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+// A profile can contain four 128 × 64 RGBA yarn layers encoded as Base64.
+const PROFILE_LIMIT: u64 = 320 * 1024;
+
 // Some JSON editors preserve a decimal suffix even for 120.0. Accept
 // numeric values with the panel's midpoint rounding, then apply the usual
 // per-control limits in validated(). A plain u32 would reject the profile.
@@ -62,6 +65,11 @@ pub struct Settings {
     pub pet_opacity: u8,
     pub shadow_strength: f32,
     pub cursor: String,
+    pub cursor_mode: bool,
+    pub cursor_collision: bool,
+    pub cursor_radius: f32,
+    pub yarn_collision: bool,
+    pub yarn_model: crate::yarn::Design,
     #[serde(deserialize_with = "whole_number")]
     pub fps: u32,
     #[serde(deserialize_with = "whole_number")]
@@ -273,6 +281,11 @@ impl Default for Settings {
             pet_opacity: 100,
             shadow_strength: 1.,
             cursor: "ring".into(),
+            cursor_mode: false,
+            cursor_collision: false,
+            cursor_radius: 8.,
+            yarn_collision: true,
+            yarn_model: Default::default(),
             fps: 120,
             transition_fps: 60,
             idle_fps: 30,
@@ -660,9 +673,11 @@ impl Settings {
             line.retain(|c| !c.is_control());
             *line = line.trim().chars().take(8).collect();
         }
-        if !matches!(self.cursor.as_str(), "native" | "ring" | "dot") {
+        if !matches!(self.cursor.as_str(), "native" | "ring" | "dot" | "yarn") {
             self.cursor = "ring".into();
         }
+        self.cursor_radius = self.cursor_radius.clamp(2., 24.);
+        self.yarn_model.validate();
         self.walk_speed = self.walk_speed.clamp(3.0, 100.0);
         self.run_speed = self.run_speed.clamp(60.0, 600.0);
         self.reverse_px = self.reverse_px.clamp(4.0, 55.0);
@@ -777,7 +792,7 @@ impl Settings {
         let path = profile_path();
         let mut profile = fs::metadata(&path)
             .ok()
-            .filter(|m| m.len() <= 65536)
+            .filter(|m| m.len() <= PROFILE_LIMIT)
             .and_then(|_| fs::read_to_string(&path).ok())
             .and_then(|text| serde_json::from_str::<Self>(text.trim_start_matches('\u{feff}')).ok())
             .map_or_else(Self::desktop, Self::validated);
@@ -839,7 +854,7 @@ impl Watch {
     }
     fn read_at(&mut self, path: &std::path::Path) -> Option<Settings> {
         let meta = fs::metadata(path).ok()?;
-        if meta.len() > 65536 {
+        if meta.len() > PROFILE_LIMIT {
             return None;
         }
         let modified = meta.modified().ok();

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! The cat always lives in one click-through layered window. Only the
-//! pointer glyph belongs to the OS, even while the cat catches up.
+//! The desktop pet uses click-through layers. Attached mode instead puts
+//! the entire composition in a system cursor with its true mouse hotspot.
 //! --smoke never installs any cursor.
 // The old cursor-bitmap placement fixtures remain available to the
 // historical Win32 validation suite only. Live animation uses desktop::Pet.
+mod attached;
 mod badge;
 #[cfg(test)]
 mod caption;
@@ -480,6 +481,7 @@ fn menu(h: HWND, scene: &Scene, auto: bool) -> usize {
             (6, "空心定位环", "ring"),
             (11, "系统指针", "native"),
             (12, "金色点击点", "dot"),
+            (19, "毛线球", "yarn"),
         ] {
             add(key, label, scene.motion.settings.cursor == mode);
         }
@@ -1150,14 +1152,21 @@ unsafe extern "system" fn pet_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
 }
 // Each opening owns a small click-through window. Never allocate a
 // desktop-wide bitmap spanning the gap between distant displays.
+#[derive(Default)]
 struct Overlays {
-    main: Pet,
+    main: Option<Pet>,
     entry: Option<Pet>,
+    marker: Option<Pet>,
 }
 
 impl Overlays {
     fn hide(&mut self) {
-        self.main.hide();
+        if let Some(main) = &mut self.main {
+            main.hide();
+        }
+        if let Some(marker) = &mut self.marker {
+            marker.hide();
+        }
         if let Some(entry) = &mut self.entry {
             entry.hide();
         }
@@ -1179,7 +1188,30 @@ impl Overlays {
         } else if let Some(entry) = &mut self.entry {
             entry.hide();
         }
-        self.main.draw(at, pixels, n, true)
+        let main = match &mut self.main {
+            Some(main) => main,
+            slot => slot.insert(Pet::new(n)?),
+        };
+        main.draw(at, pixels, n, true)
+    }
+
+    fn yarn(&mut self, pt: POINT, ball: &crate::yarn::Pointer, scale: f32) -> Result<(), String> {
+        if !ball.extra {
+            if let Some(marker) = &mut self.marker {
+                marker.hide();
+            }
+            return Ok(());
+        }
+        let marker = match &mut self.marker {
+            Some(overlay) => overlay,
+            slot => slot.insert(Pet::new(ball.side)?),
+        };
+        let half = ball.side as i32 / 2;
+        let pos = POINT {
+            x: pt.x + (ball.center.x * scale).round() as i32 - half,
+            y: pt.y + (ball.center.y * scale).round() as i32 - half,
+        };
+        marker.draw(pos, &ball.pixels, ball.side, true)
     }
 }
 
@@ -1345,12 +1377,14 @@ impl Scene {
 // are installed together so the first hover can't flash a native hand.
 #[derive(Default)]
 struct CursorFrames {
+    attached: attached::Attached,
     bitmap: Option<Surface>,
     clock: BusyClock,
     installed: [Option<(usize, u8)>; ROLES.len()],
 }
 impl CursorFrames {
     fn refresh(&mut self) {
+        self.attached.invalidate();
         self.installed.fill(None);
     }
     fn make(&mut self, pixels: &[u32], n: usize, hot: (u32, u32)) -> Result<HCURSOR, String> {
@@ -1373,9 +1407,12 @@ impl CursorFrames {
             return Ok(());
         };
         let id = ROLES[index];
-        if mode == "native" || (mode == "dot" && id != OCR_NORMAL) {
+        if mode == "native" || (matches!(mode, "dot" | "yarn") && id != OCR_NORMAL) {
             return Ok(());
         }
+        // In desktop mode the rolling ball is part of the overlay.
+        // Keep a small visible hotspot while the pet catches up.
+        let mode = if mode == "yarn" { "dot" } else { mode };
         // The tray can restore the whole scheme when reloading a skin.
         // Mode changes recreate CursorFrames in the desktop loop.
         if !arrow.changed() {
@@ -2019,10 +2056,8 @@ pub fn run(smoke: bool) -> Result<(), String> {
             let mut frames = CursorFrames::default();
             let mut coordinate_dpi = 0;
             let mut cursor_mode = engine.scene.motion.settings.cursor.clone();
-            let mut pet = Overlays {
-                main: Pet::new(152)?,
-                entry: None,
-            };
+            let mut attached = engine.scene.motion.settings.attached();
+            let mut pet = Overlays::default();
             let mut place = Placement::default();
             let mut arrow = Arrow::begin(&session, true)?;
             let clock = Pacer::new();
@@ -2114,8 +2149,9 @@ pub fn run(smoke: bool) -> Result<(), String> {
                                     arrow.restore()?;
                                     engine.scene.reload();
                                 }
-                                6 | 11 | 12 => {
+                                6 | 11 | 12 | 19 => {
                                     engine.scene.motion.settings.cursor = match action {
+                                        19 => "yarn",
                                         6 => "ring",
                                         11 => "native",
                                         _ => "dot",
@@ -2142,7 +2178,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
                                 _ => {}
                             }
                             let size_choice = SIZE_CHOICES.iter().find(|(id, _)| *id == action);
-                            if matches!(action, 5 | 6 | 8 | 11 | 12 | AUTO_SIZE)
+                            if matches!(action, 5 | 6 | 8 | 11 | 12 | 19 | AUTO_SIZE)
                                 || size_choice.is_some()
                                 || command.is_some()
                             {
@@ -2158,7 +2194,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
                                     merged.choose_size(points);
                                 }
                                 merged.auto_pause = auto;
-                                if matches!(action, 6 | 11 | 12) {
+                                if matches!(action, 6 | 11 | 12 | 19) {
                                     merged.cursor = selected_cursor;
                                 }
                                 if action == 5 {
@@ -2247,7 +2283,11 @@ pub fn run(smoke: bool) -> Result<(), String> {
                     shortcuts.refresh(&engine.scene);
                     next_scan = now;
                 }
-                if cursor_mode != engine.scene.motion.settings.cursor {
+                if cursor_mode != engine.scene.motion.settings.cursor
+                    || attached != engine.scene.motion.settings.attached()
+                {
+                    attached = engine.scene.motion.settings.attached();
+                    pet.hide();
                     arrow.restore()?;
                     frames = CursorFrames::default();
                     cursor_mode.clone_from(&engine.scene.motion.settings.cursor);
@@ -2313,15 +2353,16 @@ pub fn run(smoke: bool) -> Result<(), String> {
                     arrow.restore()?;
                     frames = CursorFrames::default();
                     pending = Raw::default();
-                } else if frames
-                    .present_at(
-                        &mut arrow,
-                        active_role,
-                        marker_side(display.dpi),
-                        &cursor_mode,
-                        now,
-                    )
-                    .is_err()
+                } else if !attached
+                    && frames
+                        .present_at(
+                            &mut arrow,
+                            active_role,
+                            marker_side(display.dpi),
+                            &cursor_mode,
+                            now,
+                        )
+                        .is_err()
                 {
                     pet.hide();
                     prev = None;
@@ -2355,7 +2396,10 @@ pub fn run(smoke: bool) -> Result<(), String> {
                     engine.scene.motion.repress(repressed);
                 }
                 let points = engine.canvas_points(display.short_edge(), dt);
-                let screen = displays.connected(display, pt, points as usize);
+                let mut screen = displays.connected(display, pt, points as usize);
+                if attached {
+                    screen.n = screen.n.min(256);
+                }
                 let mut input = screen.input(
                     pt,
                     display.dpi,
@@ -2369,6 +2413,23 @@ pub fn run(smoke: bool) -> Result<(), String> {
                 input.buttons = buttons;
                 input.wheel = wheel;
                 let frame = engine.sample(input);
+                if attached && let Some(id) = active_role {
+                    match frames.present_attached(&mut arrow, id, &mut engine, &input, &frame, now)
+                    {
+                        Ok(()) => {
+                            pet.hide();
+                            let interval = display.interval.max(frame.interval());
+                            next = next_frame(next, Instant::now(), interval);
+                            continue;
+                        }
+                        Err(_) => {
+                            // A rejected size must never strand a missing cursor.
+                            arrow.restore()?;
+                            frames = CursorFrames::default();
+                        }
+                    }
+                }
+                pet.yarn(pt, &engine.pointer, input.scale)?;
                 // The frame origin is relative to the exact sample that drove
                 // pursuit. Re-sampling here would add a second pointer delta.
                 place.desktop_feedback(

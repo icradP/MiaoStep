@@ -73,7 +73,15 @@ impl Motion {
                 self.hold.reach = 0.;
                 return false;
             }
-            let target = if self.yaw.cos() < 0. { 1.51 } else { 1.31 };
+            let target = if self.settings.yarn() && self.settings.yarn_collision && !drag {
+                // A slight rear three-quarter view keeps the near elbow
+                // visible as the pads come to rest on the top of the yarn.
+                1.78
+            } else if self.yaw.cos() < 0. {
+                1.51
+            } else {
+                1.31
+            };
             let turn = wrap(sign * target - self.yaw);
             self.hold.steps = Some(Steps {
                 start: self.yaw,

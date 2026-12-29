@@ -18,6 +18,10 @@ typedef struct {
     float points;         // actual logical width for this frame
     const uint32_t *entry_data; // Optional trailing half, same format and dimensions.
     float entry_x, entry_y;
+    const uint32_t *marker_data; // Separate only if the cat trails outside the bitmap.
+    uint32_t marker_pixels;
+    float marker_x, marker_y, marker_points;
+    uint8_t attached, yarn;
 } MiaoFrame;
 
 typedef struct {
@@ -47,7 +51,7 @@ void miaostep_reload_profile(void);
 void miaostep_show_updates(void);
 void miaostep_reset_tracking(void);
 void miaostep_reset(void);
-MiaoFrame miaostep_frame(MiaoInput input, float short_edge);
+MiaoFrame miaostep_frame(MiaoInput input, float short_edge, uint8_t keep_arrow);
 
 // Unified WebView Panel Bridge
 char *miaostep_panel_rpc(const char *request_json);

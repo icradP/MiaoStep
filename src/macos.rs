@@ -27,6 +27,13 @@ pub struct Frame {
     entry_data: *const u32,
     entry_x: f32,
     entry_y: f32,
+    marker_data: *const u32,
+    marker_pixels: u32,
+    marker_x: f32,
+    marker_y: f32,
+    marker_points: f32,
+    attached: u8,
+    yarn: u8,
 }
 
 static PROFILE_DIRTY: AtomicBool = AtomicBool::new(false);
@@ -296,13 +303,16 @@ pub extern "C" fn miaostep_reset() {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn miaostep_frame(mut input: Input, short_edge: f32) -> Frame {
+pub extern "C" fn miaostep_frame(mut input: Input, short_edge: f32, keep_arrow: u8) -> Frame {
     catch_unwind(AssertUnwindSafe(|| {
         STATE.with_borrow_mut(|st| {
             sync_if_dirty(st);
             input.points = st.pet.canvas_points(short_edge, input.dt) as f32;
             input.skin = st.pet.scene.current() as u32;
+            st.pet.pointer.keep_arrow = keep_arrow != 0;
             let f = st.pet.sample(input);
+            let ball = &st.pet.pointer;
+            let side = ball.side as f32 * input.points / f.pixels.max(1) as f32;
             let (entry_data, entry_x, entry_y) = st
                 .pet
                 .portal_layer()
@@ -324,6 +334,17 @@ pub extern "C" fn miaostep_frame(mut input: Input, short_edge: f32) -> Frame {
                 entry_data,
                 entry_x,
                 entry_y,
+                marker_data: if ball.extra && f.pixels != 0 {
+                    ball.pixels.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+                marker_pixels: ball.side as u32,
+                marker_x: ball.center.x - side * 0.5,
+                marker_y: ball.center.y - side * 0.5,
+                marker_points: side,
+                attached: st.pet.scene.motion.settings.attached() as u8,
+                yarn: st.pet.scene.motion.settings.yarn() as u8,
             }
         })
     }))

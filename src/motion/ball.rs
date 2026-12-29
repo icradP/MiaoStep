@@ -13,13 +13,13 @@ pub(crate) struct Rotation {
 }
 
 impl Rotation {
-    const IDENTITY: Self = Self {
+    pub(crate) const IDENTITY: Self = Self {
         v: Vec3::ZERO,
         w: 1.,
     };
 
     // Axis multiplied by angle, in radians.
-    fn from_vector(turn: Vec3) -> Self {
+    pub(crate) fn from_vector(turn: Vec3) -> Self {
         let length = turn.length();
         if length < 1e-7 {
             return Self::IDENTITY;
@@ -31,7 +31,7 @@ impl Rotation {
         }
     }
 
-    fn then(self, next: Self) -> Self {
+    pub(crate) fn then(self, next: Self) -> Self {
         let v = self.v * next.w + next.v * self.w + next.v.cross(self.v);
         let w = next.w * self.w - next.v.dot(self.v);
         let n = (v.length_squared() + w * w).sqrt();

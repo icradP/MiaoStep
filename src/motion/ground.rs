@@ -393,7 +393,9 @@ impl Motion {
         let scale = self.pixels_per_unit;
         let offset = vec2(self.follow_offset.x, self.follow_offset.y / GROUND_Y) / scale;
         let start = self.ground.gap + offset;
-        let distance = if self.settings.idle_gap > 0. {
+        let distance = if self.settings.attached() {
+            0.
+        } else if self.settings.idle_gap > 0. {
             self.settings.idle_gap / scale
         } else if self.follow_offset.length() > 1. {
             start.x.hypot(start.y * GROUND_Y).max(REACH)
@@ -1036,7 +1038,11 @@ impl Motion {
         };
         let trail = scale * 38. * weight * curve(0.36, 0.25, self.since_travel - 0.115 * extension);
         g.approach = vec2(slope * trail, trail);
-        g.chase.delay(if self.pouncing { 0 } else { delay });
+        g.chase.delay(if self.pouncing || self.settings.attached() {
+            0
+        } else {
+            delay
+        });
         // The first throw already has a bounded lag in chased(). Keep
         // subsequent pointer movements on the usual following spring.
         let input = if self.roll.wake_age == Some(0.) {

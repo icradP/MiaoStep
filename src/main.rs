@@ -27,6 +27,7 @@ mod skins;
 mod updates;
 #[cfg(windows)]
 mod win;
+mod yarn;
 use cat::Cat;
 use model::Renderer;
 #[cfg(test)]

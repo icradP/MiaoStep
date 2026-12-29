@@ -1,0 +1,738 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! A rolling sphere with wrapped yarn and a small editable longitude/latitude
+//! texture. The same surface sampler drives the editor and both desktop hosts.
+use crate::{
+    cat::Ink,
+    fx,
+    motion::Rotation,
+    paint,
+    pose::{Vec2, Vec3, vec2, vec3},
+    raster::{mix, smooth},
+    settings::Settings,
+};
+use serde::{Deserialize, Serialize};
+use std::f32::consts::{PI, TAU};
+
+const W: usize = 128;
+const H: usize = 64;
+const BYTES: usize = W * H * 4;
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub(crate) struct Layer {
+    pub pixels: String,
+    visible: bool,
+    opacity: f32,
+}
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct Design {
+    pub size: f32,
+    pub base: Ink,
+    pub thread: Ink,
+    turns: f32,
+    pub tail: bool,
+    layers: Vec<Layer>,
+}
+impl Default for Design {
+    fn default() -> Self {
+        Self {
+            size: 20.,
+            base: Ink(0xefbd48),
+            thread: Ink(0xa76b15),
+            turns: 10.,
+            tail: true,
+            layers: vec![],
+        }
+    }
+}
+impl Design {
+    pub(crate) fn validate(&mut self) {
+        self.size = self.size.clamp(12., 30.);
+        self.turns = self.turns.clamp(6., 16.);
+        self.layers.truncate(4);
+        self.layers.retain_mut(|l| {
+            l.opacity = l.opacity.clamp(0., 1.);
+            l.pixels.is_empty()
+                || l.pixels.len() == BYTES.div_ceil(3) * 4
+                    && paint::base64_decode(&l.pixels).is_ok_and(|data| data.len() == BYTES)
+        });
+    }
+
+    fn flatten(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for layer in self
+            .layers
+            .iter()
+            .filter(|l| l.visible && l.opacity > 0. && !l.pixels.is_empty())
+        {
+            let Ok(bytes) = paint::base64_decode(&layer.pixels) else {
+                continue;
+            };
+            if bytes.len() != BYTES {
+                continue;
+            }
+            out.resize(W * H, 0);
+            for (d, c) in out.iter_mut().zip(bytes.chunks_exact(4)) {
+                *d = paint::blend_straight(
+                    *d,
+                    u32::from_be_bytes([0, c[0], c[1], c[2]]),
+                    c[3] as f32 / 255. * layer.opacity,
+                );
+            }
+        }
+        out
+    }
+}
+
+impl Settings {
+    pub(crate) fn attached(&self) -> bool {
+        self.cursor_mode && self.follow_enabled && self.pet_visible
+    }
+    pub(crate) fn yarn(&self) -> bool {
+        self.cursor == "yarn" && self.follow_enabled && self.pet_visible
+    }
+    pub(crate) fn radius(&self, points: f32) -> f32 {
+        if self.yarn() {
+            points * self.yarn_model.size / 200.
+        } else {
+            self.cursor_radius.min(0.16 * points)
+        }
+    }
+    pub(crate) fn collision(&self, points: f32) -> f32 {
+        if !self.follow_enabled || !self.pet_visible {
+            return 0.;
+        }
+        let enabled = if self.yarn() {
+            self.yarn_collision
+        } else {
+            self.cursor_collision
+        };
+        if enabled { self.radius(points) } else { 0. }
+    }
+}
+
+// Unwrap the visible normal in the same coordinate convention as the editor.
+// Wrap the east/west seam and clamp the poles. Sample premultiplied colours so
+// erased texels cannot add a dark fringe to fine painted marks.
+fn texture_at(map: &[u32], q: Vec3, base: u32) -> u32 {
+    if map.is_empty() {
+        return base;
+    }
+    let x = (0.5 + q.x.atan2(q.z) / TAU) * W as f32 - 0.5;
+    let y = (0.5 + q.y.clamp(-1., 1.).asin() / PI) * H as f32 - 0.5;
+    let mut alpha = 0.;
+    let mut channels = [0.; 3];
+    for j in 0..2 {
+        for i in 0..2 {
+            let u = x.floor() as i32 + i;
+            let v = y.floor() as i32 + j;
+            let c = map[v.clamp(0, H as i32 - 1) as usize * W + u.rem_euclid(W as i32) as usize];
+            let wt =
+                (1. - (u as f32 - x).abs()) * (1. - (v as f32 - y).abs()) * (c >> 24) as f32 / 255.;
+            for (k, val) in channels.iter_mut().enumerate() {
+                *val += ((c >> (8 * k)) & 255) as f32 * wt;
+            }
+            alpha += wt;
+        }
+    }
+    let mut rgb = 0;
+    for (i, component) in channels.iter().enumerate() {
+        let ch = component + ((base >> (8 * i)) & 255) as f32 * (1. - alpha);
+        rgb |= (ch.round().clamp(0., 255.) as u32) << (8 * i);
+    }
+    rgb
+}
+
+fn surface(model: &Design, map: &[u32], rot: Rotation, normal: Vec3, r: f32) -> u32 {
+    let q = rot.rotate(normal);
+    // Three overlapping wraps on the same sphere. A strand curves over
+    // the back and meets itself, so reversing the motion unwinds it.
+    let a = 0.95 * q.x - 0.20 * q.y + 0.24 * q.z;
+    let b = 0.36 * q.x + 0.87 * q.y - 0.32 * q.z;
+    let c = 0.64 * q.x - 0.69 * q.y + 0.33 * q.z;
+    let (axis, border) = if a.abs() < 0.39 {
+        (a, 0.39 - a.abs())
+    } else if c > 0.56 {
+        (0.71 * q.x + 0.69 * q.y, c - 0.56)
+    } else {
+        (b, (a.abs() - 0.39).min(0.56 - c))
+    };
+    let turns = model.turns.min((r * 0.96).max(5.));
+    let wave = (axis * turns * PI + 0.5 * q.z).cos();
+    let line = smooth((wave - 0.18) * 1.6).max(smooth(1. - border * r / 1.25));
+    let light = 0.76 * normal.z - 0.40 * normal.y - 0.21 * normal.x;
+    let dyed = texture_at(map, q, model.base.0);
+    let warm = mix(
+        dyed,
+        0xffffff,
+        (0.09 * light + 0.09 * (-wave).max(0.)).max(0.),
+    );
+    let yarn = mix(warm, model.thread.0, 0.72 * line);
+    mix(yarn, 0x241405, ((0.35 - light) * 0.24).clamp(0., 0.25))
+}
+
+fn sphere(
+    buf: &mut [u32],
+    n: usize,
+    center: Vec2,
+    r: f32,
+    model: &Design,
+    map: &[u32],
+    rotation: Rotation,
+) {
+    let rim = (r * 0.065).clamp(0.8, 4.);
+    let end = r + rim + 1.;
+    for y in ((center.y - end).max(0.) as usize)..((center.y + end).ceil() as usize).min(n) {
+        for x in ((center.x - end).max(0.) as usize)..((center.x + end).ceil() as usize).min(n) {
+            let delta = vec2(x as f32 + 0.5, y as f32 + 0.5) - center;
+            let d = delta.length();
+            if d > end {
+                continue;
+            }
+            let p = &mut buf[y * n + x];
+            fx::over(p, 0xfff9df, (r + rim + 0.5 - d).clamp(0., 1.));
+            if d > r + 0.5 {
+                continue;
+            }
+            let xy = delta / d.max(r);
+            let z = (1. - xy.length_squared()).max(0.).sqrt();
+            let mut color = surface(model, map, rotation, vec3(xy.x, xy.y, z), r);
+            color = mix(color, model.thread.0, 0.65 * smooth(1. - (r - d) / rim));
+            fx::over(p, color, (r + 0.5 - d).clamp(0., 1.));
+        }
+    }
+}
+
+pub(crate) fn preview(mut model: Design, yaw: f32, pitch: f32) -> String {
+    model.validate();
+    let map = model.flatten();
+    let mut pixels = vec![0; 256 * 256];
+    let rot = Rotation::from_vector(Vec3::X * pitch).then(Rotation::from_vector(Vec3::Y * yaw));
+    sphere(&mut pixels, 256, Vec2::splat(128.), 111., &model, &map, rot);
+    let mut bytes = Vec::with_capacity(pixels.len() * 4);
+    for px in pixels {
+        let [a, r, g, b] = px.to_be_bytes();
+        // Canvas ImageData expects unassociated colour.
+        let straight = |c: u8| ((c as u32 * 255) / (a as u32).max(1)).min(255) as u8;
+        bytes.extend_from_slice(&[straight(r), straight(g), straight(b), a]);
+    }
+    paint::base64_encode(&bytes)
+}
+
+fn thread(buf: &mut [u32], n: usize, center: Vec2, r: f32, sign: f32, phase: f32, model: &Design) {
+    let radius = (r * 0.072).max(0.75);
+    let steps = (r * 7.).ceil() as usize;
+    for j in 0..=steps {
+        let t = j as f32 / steps as f32;
+        let p = center
+            + vec2(
+                sign * (0.15 + 3.18 * t),
+                0.83 + 0.25 * t + 0.10 * (t * 7.2 + phase).sin(),
+            ) * r;
+        let edge = radius + 1.;
+        for y in (p.y - edge).max(0.) as usize..((p.y + edge).ceil() as usize).min(n) {
+            for x in (p.x - edge).max(0.) as usize..((p.x + edge).ceil() as usize).min(n) {
+                let d = (vec2(x as f32 + 0.5, y as f32 + 0.5) - p).length();
+                fx::over(
+                    &mut buf[y * n + x],
+                    mix(model.base.0, model.thread.0, 0.37),
+                    (radius + 0.2 - d).clamp(0., 1.),
+                );
+            }
+        }
+    }
+}
+
+// Blend two premultiplied BGRA texels without converting through straight alpha.
+pub(crate) fn over(top: u32, bottom: u32) -> u32 {
+    let inv = 255 - (top >> 24);
+    if inv == 0 {
+        return top;
+    }
+    if inv == 255 {
+        return bottom;
+    }
+    let part = |shift: u32| ((((bottom >> shift) & 255) * inv + 127) / 255) << shift;
+    top + part(0) + part(8) + part(16) + part(24)
+}
+
+// All placement vectors are expressed relative to the actual OS hotspot.
+// A separate frame is only needed while the pet is too far behind the ball.
+pub(crate) struct Pointer {
+    map: Vec<u32>,
+    orientation: Rotation,
+    previous: Option<Vec2>,
+    phase: f32,
+    tail_side: f32,
+    cached: Option<(f32, f32)>,
+    push: Vec2,
+    pub keep_arrow: bool,
+    pub center: Vec2,
+    pub extra: bool,
+    pub side: usize,
+    pub pixels: Vec<u32>,
+}
+impl Default for Pointer {
+    fn default() -> Self {
+        Self {
+            map: vec![],
+            orientation: Rotation::IDENTITY,
+            previous: None,
+            phase: 0.,
+            tail_side: 0.,
+            cached: None,
+            push: Vec2::ZERO,
+            keep_arrow: false,
+            center: Vec2::ZERO,
+            extra: false,
+            side: 0,
+            pixels: vec![],
+        }
+    }
+}
+
+impl Pointer {
+    pub fn sync(&mut self, cfg: &Settings) {
+        self.map = cfg.yarn_model.flatten();
+        self.reset();
+    }
+    pub fn reset(&mut self) {
+        self.cached = None;
+        self.previous = None;
+        self.extra = false;
+        self.push = Vec2::ZERO;
+    }
+
+    pub fn prepare(&mut self, cfg: &Settings, input: crate::desktop::Input) {
+        self.extra = false;
+        self.center = Vec2::ZERO;
+        if !cfg.yarn() {
+            self.previous = None;
+            return;
+        }
+        let point = vec2(input.x, input.y);
+        let radius = cfg.radius(input.points).max(1.);
+        // Where another Mac app owns the arrow, put the yarn just before
+        // its tip. The physical click stays exactly at the original point.
+        if self.keep_arrow {
+            self.center = Vec2::splat(-0.70 * radius);
+        }
+        if !cfg.attached() {
+            let pad = radius + 1.5;
+            self.center.x = self
+                .center
+                .x
+                .clamp((pad - input.left).min(0.), (input.right - pad).max(0.));
+            self.center.y = self
+                .center
+                .y
+                .clamp((pad - input.top).min(0.), (input.bottom - pad).max(0.));
+            if input.left < pad {
+                self.center.x = pad - input.left;
+            }
+            if input.top < pad {
+                self.center.y = pad - input.top;
+            }
+            if input.right < pad {
+                self.center.x = input.right - pad;
+            }
+            if input.bottom < pad {
+                self.center.y = input.bottom - pad;
+            }
+        }
+        if let Some(old) = self.previous.replace(point)
+            && point != old
+        {
+            self.cached = None;
+            let d = point - old;
+            // Accumulate the inverse rotation, from the camera to the material.
+            let spin = Rotation::from_vector(vec3(d.y, -d.x, 0.) / radius);
+            self.orientation = spin.then(self.orientation);
+            self.phase = (self.phase + d.length() / radius * 0.25).rem_euclid(TAU);
+        }
+    }
+
+    // Keep a clearance circle around the target. The torso projects much
+    // further above the feet than below them. The paws can reach into that
+    // gap while the body stays outside, even with no visible yarn.
+    pub fn resolve(
+        &mut self,
+        cfg: &Settings,
+        origin: Vec2,
+        foot: Vec2,
+        heading: f32,
+        size: f32,
+        dt: f32,
+        zoom: f32,
+        support: f32,
+    ) -> Vec2 {
+        let r = cfg.collision(size);
+        if r <= 0. {
+            self.push = Vec2::ZERO;
+            return origin;
+        }
+        let away = origin + foot - self.center;
+        let d = away.length();
+        let dir = if d > 0.5 {
+            away / d
+        } else {
+            vec2(-heading.sin(), -heading.cos()).normalize_or_zero()
+        };
+        let reach = size * zoom * (0.055 + 0.13 * dir.x.abs() + 0.30 * dir.y.max(0.));
+        let mut goal = dir * (reach + r - d).max(0.);
+        // Seen from the side, the ball sits on the same floor as the
+        // hind feet. The mouse marks the sphere, not its point of support.
+        if support > 0. && d < 0.53 * size {
+            let side = smooth((dir.x.abs() - 0.45) / 0.5);
+            let stance = vec2(dir.x.signum() * (r + 0.157 * size * zoom), r * 0.86);
+            goal = goal.lerp(stance - away, side * support);
+        }
+        let amount = if cfg.attached() {
+            1.
+        } else {
+            1. - (-dt * 28.).exp()
+        };
+        self.push = self.push.lerp(goal, amount);
+        origin + self.push
+    }
+
+    // Aim the pads at two points on the top arc, in projected pixels.
+    // The strike system still supplies wind-up, elbow bend and release.
+    pub fn contact(
+        &self,
+        scene: &mut crate::Scene,
+        pose: &mut crate::pose::Pose,
+        cursor: Vec2,
+        input: crate::desktop::Input,
+        n: usize,
+    ) {
+        let density = n as f32 / input.points;
+        let r = scene.motion.settings.collision(input.points) * density;
+        if r < 0.5 {
+            return;
+        }
+        let Some(hit) = scene.render.strike.as_mut() else {
+            return;
+        };
+        if hit.raised.is_some() {
+            return;
+        }
+        let center = cursor + self.center * density;
+        if (center - hit.target).length() > r + input.points * density * 0.17 {
+            return;
+        }
+        // Keep the chest behind the shoulders and the chin clear of
+        // both wrists. Only the upper body changes during a moving grip.
+        let moving = scene.motion.push_grip().map_or(0., |(_, amount)| amount);
+        let k = scene.motion.press_extension().max(moving).min(hit.reach);
+        let height = (r * 190. / n as f32).min(26.);
+        scene.render.paw_support = k;
+        pose.chest = pose.chest.lerp(vec3(0., 27. + 0.46 * height, 10.), k);
+        pose.head = pose.head.lerp(vec3(0., 51. + 0.62 * height, 11.), k);
+        pose.pelvis.y += k * (1. - moving) * (25. - pose.pelvis.y);
+        pose.head_pitch += k * (0.13 - pose.head_pitch);
+        pose.root_pitch *= 1. - k;
+        pose.squash += k * (1. - pose.squash);
+        let side = (0.5 * n as f32 - center.x) / (0.22 * n as f32);
+        let normal = vec2(side.clamp(-1., 1.) * 0.48, -1.).normalize_or_zero();
+        let across = vec2(-normal.y, normal.x);
+        let spread = if hit.mask == 3 { 1. } else { hit.partner };
+        // Project the separation continuously as the cat turns through
+        // profile. Flipping a sign here would exchange the wrists in a frame.
+        let facing = (hit.pad_offset.normalize_or_zero().x * 5.).clamp(-1., 1.);
+        let span = 0.36 * r * spread * facing;
+        hit.target = center + normal * (r * r - span * span).max(0.).sqrt() * 0.94;
+        hit.pad_offset = across * span;
+        hit.up = 0.14;
+        // The hand must emerge from behind the ball and settle on top,
+        // never through it. Preserve the high-edge reach when out of range.
+        hit.target.x = hit.target.x.clamp(0., n as f32 - 1.);
+        hit.target.y = hit.target.y.clamp(0., n as f32 - 1.);
+    }
+
+    pub fn compose(
+        &mut self,
+        cfg: &Settings,
+        frame: &crate::desktop::Frame,
+        points: f32,
+        cat: &mut [u32],
+        grasp: bool,
+    ) {
+        if !cfg.yarn() || frame.pixels == 0 {
+            self.extra = false;
+            return;
+        }
+        let n = frame.pixels as usize;
+        let scale = n as f32 / points;
+        let center = (self.center - vec2(frame.x, frame.y)) * scale;
+        let r = cfg.radius(points) * scale;
+        let pad = r + ((r * 0.065).max(1.)) + 1.;
+        let inside = center
+            .x
+            .min(center.y)
+            .min(n as f32 - center.x)
+            .min(n as f32 - center.y)
+            >= pad;
+        let width = 2
+            * ((if cfg.yarn_model.tail {
+                r * 3.5
+            } else {
+                r * 1.11
+            }) + 2.)
+                .ceil() as usize;
+        let mid = Vec2::splat(width as f32 / 2.);
+        let side = if center.x > 0.5 * n as f32 { -1. } else { 1. };
+        if self.tail_side == 0. || (center.x - 0.5 * n as f32).abs() > 0.09 * n as f32 {
+            self.tail_side = side;
+        }
+        let key = (r, self.tail_side);
+        if self.cached != Some(key) {
+            self.pixels.resize(width * width, 0);
+            self.pixels.fill(0);
+            self.side = width;
+            if cfg.yarn_model.tail {
+                thread(
+                    &mut self.pixels,
+                    width,
+                    mid,
+                    r,
+                    self.tail_side,
+                    self.phase,
+                    &cfg.yarn_model,
+                );
+            }
+            sphere(
+                &mut self.pixels,
+                width,
+                mid,
+                r,
+                &cfg.yarn_model,
+                &self.map,
+                self.orientation,
+            );
+            self.cached = Some(key);
+        }
+        self.extra = !inside && !cfg.attached();
+        if self.extra {
+            return;
+        }
+        let left = (center.x - mid.x).round() as isize;
+        let top = (center.y - mid.y).round() as isize;
+        for (k, &px) in self.pixels.iter().enumerate() {
+            if px == 0 {
+                continue;
+            }
+            let x = (left + (k % width) as isize) as usize;
+            let y = (top + (k / width) as isize) as usize;
+            if x >= n || y >= n {
+                continue;
+            }
+            let dest = &mut cat[y * n + x];
+            let thread = (vec2(x as f32, y as f32) - center).length() > pad;
+            *dest = if grasp || thread {
+                over(*dest, px)
+            } else {
+                over(px, *dest)
+            };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::{Input, Pet};
+    fn pointer(x: f32) -> Input {
+        Input {
+            x,
+            y: 540.,
+            left: x,
+            top: 540.,
+            right: 1920. - x,
+            bottom: 540.,
+            scale: 1.5,
+            points: 152.,
+            paint: 1,
+            dt: 1. / 60.,
+            ..Default::default()
+        }
+    }
+    fn cat(mode: bool, style: &str) -> Pet {
+        let mut pet = Pet::new();
+        let cfg = &mut pet.scene.motion.settings;
+        cfg.cursor_mode = mode;
+        cfg.cursor = style.into();
+        pet.sync_tracking();
+        pet
+    }
+    #[test]
+    fn a_held_pair_rests_on_the_upper_arc_for_every_cat_and_native_pointer() {
+        for skin in 0..3 {
+            for (mode, style, keep_arrow) in [
+                (true, "yarn", false),
+                (false, "yarn", true),
+                (false, "native", false),
+                (true, "native", false),
+            ] {
+                let mut pet = cat(mode, style);
+                pet.pointer.keep_arrow = keep_arrow;
+                pet.scene.motion.settings.cursor_collision = true;
+                let i = Input {
+                    skin,
+                    buttons: 1,
+                    ..pointer(960.)
+                };
+                for tick in 0..115 {
+                    let f = pet.sample(Input {
+                        paint: u8::from(tick >= 100),
+                        ..i
+                    });
+                    if tick < 100 {
+                        continue;
+                    }
+                    let r = pet.scene.motion.settings.collision(i.points) * i.scale;
+                    let center = (pet.pointer.center - vec2(f.x, f.y)) * i.scale;
+                    let pads = pet.scene.render.forepaws.map(|(x, y)| vec2(x, y) - center);
+                    for pad in pads {
+                        assert!(
+                            pad.y < -0.5 * r && (pad.length() - r).abs() < 0.12 * r,
+                            "{style} {skin} {mode} {keep_arrow} pad {pad:?} r{r}"
+                        );
+                    }
+                    assert!((pads[1] - pads[0]).length() > 0.55 * r);
+                    assert!(pet.scene.render.paw_support > 0.95);
+                }
+                for _ in 0..36 {
+                    pet.sample(Input { buttons: 0, ..i });
+                }
+                assert_eq!(pet.scene.render.paw_support, 0.);
+            }
+        }
+    }
+
+    #[test]
+    fn native_volume_and_yarn_volume_are_independent() {
+        let old: Settings = serde_json::from_str(r#"{"cursor":"native"}"#).unwrap();
+        assert_eq!(old.collision(112.), 0.);
+        assert!(!old.attached());
+        let mut cfg = old;
+        cfg.cursor_collision = true;
+        cfg.cursor_radius = 11.;
+        cfg.yarn_collision = false;
+        assert_eq!(cfg.collision(112.), 11.);
+        cfg.cursor = "yarn".into();
+        assert_eq!(cfg.collision(112.), 0.);
+        cfg.yarn_collision = true;
+        assert!((cfg.collision(112.) - 11.2).abs() < 0.001);
+        cfg.follow_enabled = false;
+        assert!(!cfg.yarn() && !cfg.attached() && cfg.collision(112.) == 0.);
+    }
+
+    #[test]
+    fn long_flick_detaches_the_yarn_only_in_desktop_mode() {
+        for attached in [false, true] {
+            let mut pet = cat(attached, "yarn");
+            let c = &mut pet.scene.motion.settings;
+            c.follow_speed = 0.4;
+            c.follow_ms = 140;
+            c.follow_gap = 150.;
+            c.dash = attached;
+            c.portal = attached;
+            pet.sync_tracking();
+            pet.sample(pointer(150.));
+            for x in [1630., 320., 1700.] {
+                let p = pointer(x);
+                let f = pet.sample(p);
+                let n = f.pixels as usize;
+                assert_eq!(pet.pointer.extra, !attached);
+                assert!(pet.portal_layer().is_none());
+                assert_eq!(n * n, pet.pixels.len());
+                if attached {
+                    let u = (-f.x * p.scale).round() as usize;
+                    let v = (-f.y * p.scale).round() as usize;
+                    assert!(u < n && v < n);
+                    assert_eq!(pet.pixels[v * n + u] >> 24, 255);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_texture_rolls_with_the_sphere_and_reversing_returns_to_the_same_texel() {
+        let mut cfg = Settings::desktop();
+        cfg.cursor = "yarn".into();
+        let mut runtime = Pointer::default();
+        let mut p = pointer(440.);
+        runtime.prepare(&cfg, p);
+        let start = runtime.orientation.rotate(Vec3::Z);
+        p.x += 20.;
+        runtime.prepare(&cfg, p);
+        assert!((runtime.orientation.rotate(Vec3::Z) - start).length() > 0.7);
+        p.x -= 20.;
+        runtime.prepare(&cfg, p);
+        assert!((runtime.orientation.rotate(Vec3::Z) - start).length() < 0.0001);
+        let img = preview(cfg.yarn_model, 0., 0.);
+        let bytes = paint::base64_decode(&img).unwrap();
+        assert_eq!(bytes.len(), 256 * 256 * 4);
+        assert_eq!(bytes[3], 0);
+        assert_eq!(bytes[(128 * 256 + 128) * 4 + 3], 255);
+    }
+
+    #[test]
+    fn painted_layers_wrap_and_round_trip_without_breaking_settings() {
+        let color = |rgb: [u8; 4]| Layer {
+            visible: true,
+            opacity: 1.,
+            pixels: paint::base64_encode(&rgb.repeat(W * H)),
+        };
+        let mut cfg = Settings::desktop();
+        let model = &mut cfg.yarn_model;
+        model.layers = vec![
+            color([255, 0, 0, 255]),
+            color([20, 30, 40, 255]),
+            color([1, 2, 3, 255]),
+            color([51, 53, 52, 255]),
+        ];
+        model.layers[2].visible = false;
+        model.layers[3].opacity = 0.;
+        let tex = model.flatten();
+        for dir in [Vec3::Y, -Vec3::Y, -Vec3::Z, Vec3::Z] {
+            assert_eq!(texture_at(&tex, dir, 0), 0x141e28);
+        }
+        let bytes = serde_json::to_vec_pretty(&cfg).unwrap();
+        assert!(bytes.len() > 65536 && bytes.len() < 320 * 1024);
+        let saved = serde_json::from_slice::<Settings>(&bytes)
+            .unwrap()
+            .validated();
+        assert_eq!(saved.yarn_model, cfg.yarn_model);
+    }
+
+    #[test]
+    fn a_fully_faded_cat_cannot_hide_the_pointer_at_the_edges() {
+        let mut pet = cat(true, "yarn");
+        pet.scene.motion.settings.pet_opacity = 0;
+        for size in [48., 112., 256.] {
+            for x in [0., 960., 1919.] {
+                for y in [0., 540., 1079.] {
+                    let input = Input {
+                        points: size,
+                        y,
+                        top: y,
+                        bottom: 1080. - y,
+                        ..pointer(x)
+                    };
+                    let f = pet.sample(input);
+                    assert!(!pet.pointer.extra);
+                    let ax = (-f.x * input.scale).round() as usize;
+                    let ay = (-f.y * input.scale).round() as usize;
+                    assert!(ax < f.pixels as usize && ay < f.pixels as usize);
+                    assert_eq!(pet.pixels[ay * f.pixels as usize + ax] >> 24, 255);
+                    for &p in &pet.pixels {
+                        let a = p >> 24;
+                        assert!((p >> 16 & 255) <= a && (p >> 8 & 255) <= a && (p & 255) <= a);
+                    }
+                }
+            }
+        }
+    }
+}

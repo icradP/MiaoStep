@@ -6,6 +6,18 @@
   "pet_opacity": 100,
   "shadow_strength": 1,
   "cursor": "ring",
+  "cursor_mode": false,
+  "cursor_collision": false,
+  "cursor_radius": 8,
+  "yarn_collision": true,
+  "yarn_model": {
+    "size": 20,
+    "base": "#efbd48",
+    "thread": "#a76b15",
+    "turns": 10,
+    "tail": true,
+    "layers": []
+  },
   "fps": 120,
   "transition_fps": 60,
   "idle_fps": 24,

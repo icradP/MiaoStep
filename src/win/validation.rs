@@ -284,6 +284,54 @@ impl CursorSink for PrivateSink {
 }
 
 #[test]
+fn attached_pointer_uses_one_private_cursor_at_the_rendered_hotspot() {
+    for mode in ["ring", "native", "yarn"] {
+        let mut engine = Engine::new();
+        engine.scene.motion.settings.cursor = mode.into();
+        engine.scene.motion.settings.cursor_mode = true;
+        engine.sync_tracking();
+        let mut frames = CursorFrames::default();
+        let mut sink = PrivateSink::default();
+        let mut last_tip = None;
+        for x in [640., 890., 1050.] {
+            let input = crate::desktop::Input {
+                x,
+                y: 350.,
+                left: x,
+                top: 350.,
+                right: 1280. - x,
+                bottom: 370.,
+                points: 112.,
+                scale: 1.5,
+                paint: 1,
+                dt: DT,
+                ..Default::default()
+            };
+            let frame = engine.sample(input);
+            frames
+                .present_attached(
+                    &mut sink,
+                    OCR_NORMAL,
+                    &mut engine,
+                    &input,
+                    &frame,
+                    Instant::now(),
+                )
+                .unwrap();
+            let (hot, pixels) = sink.0.last().unwrap().1.read();
+            let expected = (
+                (-frame.x * input.scale).round() as u32,
+                (-frame.y * input.scale).round() as u32,
+            );
+            assert_eq!(hot, expected);
+            assert_eq!(pixels, engine.pixels);
+            last_tip = Some(hot);
+        }
+        assert!(last_tip.is_some() && !engine.pointer.extra);
+    }
+}
+
+#[test]
 fn busy_role_and_dpi_switches_keep_the_same_phase_and_click_point() {
     let mut cursors = CursorFrames::default();
     let mut sink = PrivateSink::default();

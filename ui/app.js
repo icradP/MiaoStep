@@ -117,6 +117,7 @@
 
   // --- Metadata Constants ---
   const PAGE_META = {
+    pointer: ['鼠标与毛线球', '选择跟随方式、碰撞范围，或画一只属于自己的毛线球。'],
     updates: ['软件更新', '检查 GitHub 正式版并下载适合当前系统的更新包。'],
     general: ['角色与常规', '选择或管理桌面猫咪，调整画布尺寸、落地投影、指针样式与分级帧率。'],
     actions: ['动作开关', '开关立即生效。黑洞和飞扑可以分别开启，距离与速度在「动作参数」中调节。'],
@@ -751,7 +752,7 @@
       failedKeys = failed;
       Object.assign(state.settings,live);
       if (changed) updateSidebarHeader();
-      if (state.page === 'shortcuts' || (changed && (['general','follow'].includes(state.page) || state.search.trim()))) {
+      if (state.page === 'shortcuts' || (changed && (['general','follow','pointer'].includes(state.page) || state.search.trim()))) {
         renderCurrentPage();
       }
     } catch (e) { toast(e.message); }
@@ -953,16 +954,9 @@
         .then((buf) => paintRgbaCanvas(canvas, buf, 384))
         .catch(() => { preview.hidden = true; });
     }
-    if (state.platform === 'windows') {
-      appearanceRows.push(
-        segmentedRow(
-          'cursor',
-          '桌面指针样式',
-          [['空心定位环', 'ring'], ['保留系统指针', 'native'], ['金色点击点', 'dot']],
-          '猫咪始终在独立点击穿透层上跟随'
-        )
-      );
-    }
+    appearanceRows.push(h('div',{class:'setting-row','data-search':'鼠标模式 毛线球 指针 碰撞'},
+      h('span',{class:'row-title'},'鼠标与毛线球'),
+      h('button',{class:'link-btn',type:'button',onClick:()=>document.querySelector('[data-page="pointer"]').click()},'指针设置与涂装 ›')));
     out.push(makeSection('外观与显示', appearanceRows));
 
     out.push(
@@ -2986,6 +2980,278 @@
   window.addEventListener('miaostep-controls', () => { if (state.settings) performUpdate(); });
   window.addEventListener('focus', () => { if (state.settings) performUpdate(); });
 
+  // Yarn paintings live in the profile, independently of the current cat.
+  // Only RGBA texels travel to Rust, never a file path or photo metadata.
+  const yarnTools = { yaw:0, pitch:0, tool:'paint', color:'#c44e42', radius:10, layer:0, undo:[], redo:[] };
+  const yarnW = 128, yarnH = 64;
+  function yarnEncode(bytes) {
+    let text = '';
+    for (let i=0; i<bytes.length; i+=4096) text += String.fromCharCode(...bytes.subarray(i,i+4096));
+    return btoa(text);
+  }
+  function yarnDecode(text) {
+    if (!text) return new Uint8ClampedArray(yarnW*yarnH*4);
+    const bytes = atob(text);
+    if (bytes.length !== yarnW*yarnH*4) throw new Error('毛线球贴图尺寸不正确');
+    return Uint8ClampedArray.from(bytes, c => c.charCodeAt(0));
+  }
+  function yarnClone(o) { return JSON.parse(JSON.stringify(o)); }
+  function yarnButton(label, click, active=false) {
+    return h('button',{type:'button',class:'btn btn-sm ' + (active ? 'btn-ink' : 'btn-quiet'), onClick:click},label);
+  }
+
+  function buildPointerPage() {
+    const windows = state.platform === 'windows', s=state.settings;
+    const yarn=s.cursor==='yarn';
+    const shapes=[['原生鼠标','native'],['毛线球','yarn']];
+    if (windows) shapes.push(['空心定位环','ring'],['金色点击点','dot']);
+    const config=[
+      segmentedRow('cursor_mode','显示方式',[['桌宠模式',false],['鼠标模式',true]],
+        s.cursor_mode ? '猫与指针同步移动，暂停远距离追赶、飞扑和黑洞。' : '小猫可以落后、追赶，停下后走到待机位置。',renderCurrentPage),
+      selectRow('cursor','鼠标外观',shapes,yarn ? '球会沿移动方向滚动，涂装随球面一起旋转。' : '鼠标外观与碰撞设置可以独立调整。',renderCurrentPage),
+      toggleRow(yarn?'yarn_collision':'cursor_collision','指针碰撞体积',
+        yarn?'按球的大小留出空间，长按时双爪搭在球上。':'给指针留出圆形空间，不改变实际点击位置。',renderCurrentPage)
+    ];
+    if (!yarn && s.cursor_collision) config.push(sliderRow('cursor_radius','碰撞半径',2,24,1,'点',{integer:true,hint:'小尺寸猫咪的有效半径会按爪子能触及的距离缩小。'}));
+    const note=windows
+      ? '鼠标模式将小猫合成到系统光标中，尺寸上限为 256 像素。遇到应用专用指针时会暂时改用透明浮层。'
+      : 'macOS 仅在喵步试玩区内使用原生合成光标。在其他应用中保留系统指针，毛线球贴着箭头尖端，鼠标模式使用紧贴指针的小浮层。';
+    return [makeSection('鼠标设置',config,note),buildYarnStudio(yarn)];
+  }
+
+  function buildYarnStudio(active) {
+    const t = yarnTools;
+    const model=yarnClone(state.settings.yarn_model);
+    const save=()=>{state.settings.yarn_model=yarnClone(model);scheduleSave(true);};
+    const redraw=()=>{save();renderCurrentPage();};
+    const snapshot=()=>{
+      t.undo.push(yarnClone(model));
+      if (t.undo.length>18) t.undo.shift();
+      t.redo.length=0;
+    };
+    function restore(from, to) {
+      if (!from.length) return;
+      to.push(yarnClone(model));
+      state.settings.yarn_model=from.pop();
+      scheduleSave(true);renderCurrentPage();
+    }
+    const canvas=h('canvas',{width:256,height:256,'aria-label':'毛线球三维画布',class:'yarn-canvas'});
+    const context=canvas.getContext('2d');
+    const undo=yarnButton('撤销',()=>restore(t.undo,t.redo));
+    const redo=yarnButton('重做',()=>restore(t.redo,t.undo));
+    let pending=false, busy=false;
+    function preview(){
+      undo.disabled=!t.undo.length;redo.disabled=!t.redo.length;
+      pending=true;
+      if (busy) return;
+      busy=true;
+      requestAnimationFrame(async()=>{
+        pending=false;
+        try {
+          if (!canvas.isConnected) return;
+          const data=await rpc('yarn_preview',{model,yaw:t.yaw,pitch:t.pitch});
+          if (canvas.isConnected) {
+            const rgba=Uint8ClampedArray.from(atob(data),c=>c.charCodeAt(0));
+            context.putImageData(new ImageData(rgba,256,256),0,0);
+          }
+        }catch(err){ toast(err.message); }
+        finally { busy=false;if(pending) preview(); }
+      });
+    }
+    function oneMore(){
+      if (model.layers.length>=4){toast('最多可以保留 4 个图层');return false;}
+      model.layers.push({pixels:'',opacity:1,visible:true});
+      t.layer=model.layers.length-1;
+      return true;
+    }
+    const layers=h('div',{class:'yarn-layers'});
+    function renderLayers(){
+      layers.replaceChildren();
+      t.layer=Math.max(0,Math.min(t.layer,model.layers.length-1));
+      model.layers.forEach((l,i)=>{
+        const row=yarnButton('图层 '+(i+1),()=>{t.layer=i;renderLayers();},i===t.layer);
+        row.setAttribute('aria-pressed',String(i===t.layer));
+        layers.append(row);
+      });
+      if (model.layers.length<4) layers.append(yarnButton('＋ 图层',()=>{snapshot();oneMore();renderLayers();preview();save();}));
+      if (!model.layers.length) {
+        layers.append(h('span',{class:'row-hint'},'落笔后自动新建图层'));
+        return;
+      }
+      const current=model.layers[t.layer];
+      const opacity=h('input',{type:'range',min:0,max:100,value:Math.round(current.opacity*100),'aria-label':'图层不透明度'});
+      opacity.onpointerdown=snapshot;
+      opacity.oninput=()=>{current.opacity=Number(opacity.value)/100;preview();};
+      opacity.onchange=save;
+      const controls=h('div',{class:'yarn-layer-controls'},
+        yarnButton(current.visible?'隐藏':'显示',()=>{snapshot();current.visible=!current.visible;renderLayers();preview();save();}),
+        h('label',{},'不透明度 ',opacity),
+        yarnButton('置顶',()=>{snapshot();model.layers.push(model.layers.splice(t.layer,1)[0]);t.layer=model.layers.length-1;redraw();}),
+        yarnButton('删除',()=>{snapshot();model.layers.splice(t.layer,1);redraw();}));
+      layers.append(controls);
+    }
+    function row(label,control) {
+      return h('label',{class:'yarn-property'},h('span',{},label),control);
+    }
+    function color(key,label){
+      const input=h('input',{type:'color',value:model[key],'aria-label':label});
+      const before=model[key];
+      input.oninput=()=>{model[key]=input.value;preview();};
+      input.onchange=()=>{model[key]=before;snapshot();model[key]=input.value;redraw();};
+      return row(label,input);
+    }
+    function slider(label,key,min,max,unit,object=model){
+      const value=h('output',{},object[key]+unit);
+      const range=h('input',{type:'range',min,max,step:1,value:object[key],'aria-label':label});
+      let old=object[key];
+      range.oninput=()=>{object[key]=Number(range.value);value.textContent=range.value+unit;preview();};
+      range.onchange=()=>{
+        if (object===model) {
+          model[key]=old;snapshot();model[key]=Number(range.value);old=model[key];save();preview();
+        }
+      };
+      return row(label,h('span',{class:'yarn-scale'},range,value));
+    }
+    const tools=h('div',{class:'segmented yarn-tools'});
+    function switchTool(name) {
+      t.tool=name;
+      for (const b of tools.children) {
+        b.classList.toggle('active',b.dataset.tool===name);
+        b.setAttribute('aria-pressed',String(b.dataset.tool===name));
+      }
+      canvas.style.cursor=name==='rotate'?'grab':'crosshair';
+    }
+    for(const [name,title] of [['paint','画笔'],['erase','橡皮'],['rotate','旋转']]){
+      tools.append(h('button',{type:'button','data-tool':name,onClick:()=>switchTool(name)},title));
+    }
+    switchTool(t.tool);
+    const tint=h('input',{type:'color',value:t.color,'aria-label':'画笔颜色',onInput:e=>{t.color=e.target.value;switchTool('paint');}});
+    const tail=h('input',{type:'checkbox',checked:model.tail,'aria-label':'保留线头',
+      onChange:e=>{snapshot();model.tail=e.target.checked;save();preview();}});
+    const thumb=h('div',{class:'yarn-stage'},canvas,
+      h('button',{type:'button',class:'link-btn',onClick:()=>{t.yaw=0;t.pitch=0;preview();}},'回到正面'));
+    // Screen coordinates on the unit sphere. Apply the inverse camera
+    // rotation before stamping onto the equirectangular texture.
+    function local(x,y) {
+      const z=Math.sqrt(Math.max(0,1-x*x-y*y));
+      const py=y*Math.cos(t.pitch)-z*Math.sin(t.pitch);
+      const pz=y*Math.sin(t.pitch)+z*Math.cos(t.pitch);
+      return [x*Math.cos(t.yaw)+pz*Math.sin(t.yaw),py,pz*Math.cos(t.yaw)-x*Math.sin(t.yaw)];
+    }
+    const normals=new Float32Array(yarnW*yarnH*3);
+    for(let v=0;v<yarnH;v++){
+      const b=((v+0.5)/yarnH-0.5)*Math.PI;
+      for(let u=0;u<yarnW;u++){
+        const a=((u+0.5)/yarnW-0.5)*2*Math.PI;
+        normals.set([Math.sin(a)*Math.cos(b),Math.sin(b),Math.cos(a)*Math.cos(b)],(v*yarnW+u)*3);
+      }
+    }
+    let stroke=null;
+    function dab(x,y){
+      if(x*x+y*y>1)return;
+      const [nx,ny,nz]=local(x,y);
+      const c=parseInt(t.color.slice(1),16);
+      const cos=Math.cos(t.radius/111);
+      const bytes=stroke.bytes;
+      for(let j=0,p=0;j<normals.length;j+=3,p+=4){
+        if (normals[j]*nx+normals[j+1]*ny+normals[j+2]*nz<cos) continue;
+        if(t.tool==='erase'){bytes[p+3]=0;continue;}
+        bytes[p]=c>>16;bytes[p+1]=c>>8&255;bytes[p+2]=c&255;bytes[p+3]=255;
+      }
+    }
+    function strokeTo(e) {
+      const r=canvas.getBoundingClientRect();
+      const x=((e.clientX-r.left)*256/r.width-128)/111;
+      const y=((e.clientY-r.top)*256/r.height-128)/111;
+      if (stroke.x!==undefined) {
+        const dx=x-stroke.x, dy=y-stroke.y;
+        if(stroke.rotate){
+          t.yaw=(t.yaw-dx*1.5)%(2*Math.PI);
+          t.pitch=clampVal(t.pitch+dy*1.5,-Math.PI/2,Math.PI/2);
+        } else {
+          const count=Math.min(100,Math.ceil(222*Math.hypot(dx,dy)/t.radius));
+          for(let k=1;k<count;k++) dab(stroke.x+dx*k/count,stroke.y+dy*k/count);
+        }
+      }
+      if (!stroke.rotate) {
+        dab(x,y);
+        model.layers[t.layer].pixels=yarnEncode(stroke.bytes);
+      }
+      stroke.x=x;stroke.y=y;preview();
+    }
+    canvas.oncontextmenu=e=>e.preventDefault();
+    canvas.onpointerdown=e=>{
+      if(stroke || ![0,2].includes(e.button))return;
+      e.preventDefault();
+      const rotate=t.tool==='rotate'||e.button===2||e.altKey;
+      if(!rotate){
+        snapshot();
+        if(!model.layers.length) oneMore();
+        model.layers[t.layer].visible=true;
+        renderLayers();
+      }
+      stroke={id:e.pointerId,rotate,bytes:rotate?null:yarnDecode(model.layers[t.layer].pixels)};
+      canvas.setPointerCapture(e.pointerId);
+      strokeTo(e);
+    };
+    canvas.onpointermove=e=>{if(stroke?.id===e.pointerId) strokeTo(e);};
+    canvas.onlostpointercapture=canvas.onpointerup=canvas.onpointercancel=e=>{
+      if(stroke?.id!==e.pointerId)return;
+      if(!stroke.rotate)save();
+      stroke=null;
+    };
+    async function importFile(file){
+      if(!file)return;
+      try{
+        if(file.size>8*1024*1024) throw new Error('请使用小于 8 MB 的文件');
+        if(file.name.toLowerCase().endsWith('.json')){
+          if(file.size>200000) throw new Error('模型文件过大');
+          const d=JSON.parse(await file.text());
+          if(d.type!=='MiaoStep-Yarn' || d.version!==1 || !Array.isArray(d.layers) || d.layers.length>4 ||
+             ![d.base,d.thread].every(x=>/^#[0-9a-f]{6}$/i.test(x)) || !Number.isFinite(d.size) || !Number.isFinite(d.turns)) throw new Error('毛线球模型格式不正确');
+          const layers=d.layers.map(l=>{
+            if(typeof l.pixels!=='string'||!Number.isFinite(l.opacity))throw new Error('图层数据不正确');
+            yarnDecode(l.pixels);
+            return {pixels:l.pixels,visible:!!l.visible,opacity:clampVal(l.opacity,0,1)};
+          });
+          snapshot();
+          Object.assign(model,{base:d.base,thread:d.thread,tail:!!d.tail,size:clampVal(d.size,12,30),turns:clampVal(d.turns,6,16),layers});
+        }else{
+          if(!['image/png','image/jpeg','image/webp'].includes(file.type)) throw new Error('请选择 PNG、JPEG、WebP 或毛线球 JSON');
+          if(model.layers.length>=4) throw new Error('请先腾出一个图层');
+          const img=await createImageBitmap(file,{resizeWidth:yarnW,resizeHeight:yarnH,resizeQuality:'high'});
+          const tmp=h('canvas',{width:yarnW,height:yarnH}).getContext('2d');
+          tmp.drawImage(img,0,0,yarnW,yarnH);img.close();
+          snapshot();oneMore();
+          model.layers[t.layer].pixels=yarnEncode(tmp.getImageData(0,0,yarnW,yarnH).data);
+        }
+        redraw();toast('已导入毛线球');
+      }catch(e){toast(e.message);}
+    }
+    const file=h('input',{type:'file',hidden:true,accept:'image/png,image/jpeg,image/webp,.json',
+      onChange:e=>importFile(e.target.files[0])});
+    const download=()=>{
+      const json=JSON.stringify({type:'MiaoStep-Yarn',version:1,...model});
+      const a=h('a',{href:URL.createObjectURL(new Blob([json],{type:'application/json'})),download:'MiaoStep-Yarn.json'});
+      a.click();setTimeout(()=>URL.revokeObjectURL(a.href),10000);
+    };
+    const apply=yarnButton(active?'已用作鼠标':'用作鼠标',()=>{
+      state.settings.cursor='yarn';redraw();
+    },!active);
+    apply.disabled=active;
+    renderLayers();preview();
+    return h('section',{class:'section-block yarn-studio'},
+      h('div',{class:'section-title'},h('span',{},'毛线球涂装'),apply),
+      h('div',{class:'yarn-body'},thumb,
+        h('div',{class:'yarn-properties'},slider('毛线球大小','size',12,30,'%'),slider('绕线密度','turns',6,16,''),
+          h('div',{class:'yarn-pair'},color('base','底色'),color('thread','线色')),
+          row('保留线头',tail),tools,h('div',{class:'yarn-pair'},row('画笔',tint),slider('粗细','radius',3,30,'',t)))),
+      h('div',{class:'yarn-controls'},layers,
+        h('div',{class:'yarn-actions'},file,undo,redo,yarnButton('导入贴图或模型',()=>file.click()),yarnButton('导出模型',download),
+          yarnButton('恢复原色',()=>{snapshot();Object.assign(model,yarnClone(state.defaults.yarn_model));redraw();}))),
+      h('p',{class:'section-foot'},'直接在球上画。右键拖动或选择“旋转”可查看背面。图片按 2∶1 环绕球面，最多 4 个图层。修改会自动保存，切换猫咪时保留。'));
+  }
+
   // --- Page Router & Global Shortcuts ---
   function switchPage(page) {
     state.page = page;
@@ -3045,6 +3311,8 @@
     if (state.page === 'general') {
       blocks = buildGeneralPage();
       container.append(h('div', { class: 'content-column' }, ...blocks));
+    } else if (state.page === 'pointer') {
+      container.append(h('div', {class:'content-column pointer-page'}, ...buildPointerPage()));
     } else if (state.page === 'updates') {
       container.append(buildUpdatesPage());
       displayUpdateInfo();

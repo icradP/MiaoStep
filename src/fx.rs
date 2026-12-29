@@ -61,7 +61,7 @@ fn fade(x: f32) -> f32 {
 
 // The backdrop is premultiplied. Round all channels the same way,
 // including alpha, so a translucent edge cannot develop a light fringe.
-fn over(dst: &mut u32, rgb: u32, a: f32) {
+pub(crate) fn over(dst: &mut u32, rgb: u32, a: f32) {
     let k = (a.clamp(0., 1.) * 255. + 0.5) as u32;
     if k == 0 {
         return;

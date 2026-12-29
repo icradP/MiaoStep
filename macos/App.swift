@@ -190,6 +190,9 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
     private var screens: [NSScreen] = []
     private var screenFrames: [NSRect] = []
     private var surfaces: [PetSurface] = []
+    private var markerSurfaces: [PetSurface] = []
+    private var installedCursor: NSCursor?
+    private var previousCursor: NSCursor?
     private var entrySurfaces: [PetSurface] = []
     private var entryBounds: NSRect = .zero
     private var lastBounds: NSRect = .zero
@@ -270,7 +273,19 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func releaseCursor() {
+        guard let cursor = installedCursor else { return }
+        if NSCursor.current === cursor { (previousCursor ?? NSCursor.arrow).set() }
+        installedCursor = nil
+        previousCursor = nil
+    }
+
+    func applicationWillResignActive(_ notification: Notification) { releaseCursor() }
+    func applicationWillTerminate(_ notification: Notification) { releaseCursor() }
+
     private func hideSurfaces() {
+        releaseCursor()
+        markerSurfaces.forEach { $0.hide() }
         surfaces.forEach { $0.hide() }
         entrySurfaces.forEach { $0.hide() }
         entryBounds = .zero
@@ -278,6 +293,7 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
 
     private func refreshSurfaces() {
         hideSurfaces()
+        markerSurfaces.removeAll()
         entrySurfaces.removeAll()
         screens = NSScreen.screens
         surfaces = screens.map { PetSurface(screen: $0) }
@@ -446,6 +462,12 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
         // Pause desktop cat rasterization when hovering or dragging controls in our own PanelWindow,
         // except on the interactive Playground test stage where the user may want to watch the cat!
         let allowOverPanel = miaostep_allow_cat_over_panel() != 0
+        // NSCursor only owns pointer presentation inside our own views.
+        // Other applications keep their own cursor and input semantics.
+        let ownsPointer = allowOverPanel && NSApp.isActive && panelWindow?.isKeyWindow == true
+            && panelWindow?.frame.contains(point) == true
+        input.keepArrow = !ownsPointer
+        if !ownsPointer { releaseCursor() }
         let inOwnDrag = !allowOverPanel && NSApp.isActive && buttons != 0 && panelWindow?.isKeyWindow == true
             && panelWindow?.frame.contains(point) == false && lastButtons != 0 && hiddenOverPanel
         let overPanel = followEnabled && !allowOverPanel && (panelWindow.map { win in
@@ -500,7 +522,10 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
         let n = Int(frame.pixels)
         guard n > 0, let pixels = frame.data else { return }
         let width = CGFloat(frame.points)
-        func present(_ data: UnsafePointer<UInt32>, _ dx: Float, _ dy: Float, on windows: [PetSurface]) -> NSRect {
+        func present(_ data: UnsafePointer<UInt32>, _ dx: Float, _ dy: Float,
+                     on windows: [PetSurface], count: Int, extent: CGFloat, primary: Bool = false) -> NSRect {
+            let n = count
+            let width = extent
             guard let provider = CGDataProvider(data: Data(bytes: data, count: n * n * 4) as CFData),
                 let image = CGImage(
                     width: n, height: n, bitsPerComponent: 8, bitsPerPixel: 32,
@@ -511,7 +536,38 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
                     provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
             else {
                 windows.forEach { $0.hide() }
+                if primary { releaseCursor() }
                 return .zero
+            }
+            if primary && ownsPointer && frame.attached != 0 {
+                let canvas = NSSize(width: width, height: width)
+                let art = NSImage(cgImage: image, size: canvas)
+                let hot = NSPoint(x: min(width - 1, max(0, -CGFloat(dx))),
+                                  y: min(width - 1, max(0, -CGFloat(dy))))
+                if previousCursor == nil { previousCursor = NSCursor.current }
+                if frame.yarn == 0 {
+                    let glyph = previousCursor ?? NSCursor.arrow
+                    art.lockFocus()
+                    glyph.image.draw(at: NSPoint(x: hot.x - glyph.hotSpot.x,
+                        y: width - hot.y - glyph.image.size.height + glyph.hotSpot.y),
+                        from: .zero, operation: .sourceOver, fraction: 1)
+                    art.unlockFocus()
+                }
+                let cursor = NSCursor(image: art, hotSpot: hot)
+                cursor.set()
+                installedCursor = cursor
+                windows.forEach { $0.hide() }
+                return .zero
+            }
+            if primary {
+                if ownsPointer && frame.yarn != 0 {
+                    // The pet bitmap already carries the yarn at the tip.
+                    if installedCursor == nil || installedCursor?.image.size.width != 2 {
+                        if previousCursor == nil { previousCursor = NSCursor.current }
+                        installedCursor = NSCursor(image: NSImage(size: NSSize(width: 2, height: 2)), hotSpot: .zero)
+                    }
+                    installedCursor?.set()
+                } else { releaseCursor() }
             }
             let x = point.x + CGFloat(dx)
             let y = point.y - CGFloat(dy) - width
@@ -526,12 +582,19 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
         CATransaction.setDisableActions(true)
         if let entry = frame.entry_data {
             if entrySurfaces.isEmpty { entrySurfaces = screens.map { PetSurface(screen: $0) } }
-            entryBounds = present(entry, frame.entry_x, frame.entry_y, on: entrySurfaces)
+            entryBounds = present(entry, frame.entry_x, frame.entry_y, on: entrySurfaces, count: n, extent: width)
         } else if !entryBounds.isEmpty {
             entrySurfaces.forEach { $0.hide() }
             entryBounds = .zero
         }
-        lastBounds = present(pixels, frame.x, frame.y, on: surfaces)
+        if let marker = frame.marker_data {
+            if markerSurfaces.isEmpty { markerSurfaces = screens.map { PetSurface(screen: $0) } }
+            _ = present(marker, frame.marker_x, frame.marker_y, on: markerSurfaces,
+                        count: Int(frame.marker_pixels), extent: CGFloat(frame.marker_points))
+        } else {
+            markerSurfaces.forEach { $0.hide() }
+        }
+        lastBounds = present(pixels, frame.x, frame.y, on: surfaces, count: n, extent: width, primary: true)
         CATransaction.commit()
     }
 }

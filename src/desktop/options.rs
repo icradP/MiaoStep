@@ -171,6 +171,7 @@ impl Pet {
 
     pub(crate) fn sync_tracking(&mut self) {
         let s = &self.scene.motion.settings;
+        self.pointer.sync(s);
         let idle = (s.idle_position, s.idle_gap);
         if self.idle_settings != idle {
             self.idle_settings = idle;

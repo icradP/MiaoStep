@@ -99,6 +99,7 @@ final class Input {
     private var lastTime = 0.0
     private var buttons: UInt8 = 0
     var loading = false
+    var keepArrow = true
     var activity = true
 
     func start() {
@@ -238,6 +239,6 @@ final class Input {
         } else {
             input.scale = Float(display?.backingScaleFactor ?? 1)
         }
-        return miaostep_frame(input, Float(min(size.width, size.height)))
+        return miaostep_frame(input, Float(min(size.width, size.height)), keepArrow ? 1 : 0)
     }
 }

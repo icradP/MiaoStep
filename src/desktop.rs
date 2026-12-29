@@ -359,6 +359,8 @@ impl Placement {
 }
 
 pub(crate) struct Pet {
+    pub(crate) pointer: crate::yarn::Pointer,
+    attached: bool,
     pub(crate) scene: Scene,
     pub(crate) originals: Vec<cat::Cat>,
     tracking: Tracking,
@@ -402,6 +404,8 @@ impl Pet {
             ..crate::settings::Settings::desktop()
         };
         let mut pet = Self {
+            pointer: Default::default(),
+            attached: false,
             originals: scene.cats.clone(),
             tracking: Tracking::default(),
             idle_settings: (0, 0.),
@@ -471,6 +475,7 @@ impl Pet {
     // A topology change can invalidate coordinates while the native event
     // queue still owns a physical press.
     pub(crate) fn reset_tracking(&mut self) {
+        self.pointer.reset();
         self.pursuit = Pursuit::default();
         self.pounce = pounce::Pounce::default();
         self.air_pat = actions::AirPat::default();
@@ -544,10 +549,29 @@ impl Pet {
             false,
         );
         scene.render.shade(&mut self.pixels, (0, 0), |_, _| true);
-        let origin = -vec2(95., 126.) * scale - self.pursuit.spacing - self.pursuit.behind
-            + vec2(25., -10.) * (scale * (1. - self.tracking.centered()));
+        let foot = vec2(95., 126.) * scale;
+        let origin = if self.attached {
+            -foot + vec2(25., -10.) * scale
+        } else {
+            -foot - self.pursuit.spacing - self.pursuit.behind
+                + vec2(25., -10.) * (scale * (1. - self.tracking.centered()))
+        };
+        let origin = self.pointer.resolve(
+            &scene.motion.settings,
+            origin,
+            foot,
+            -std::f32::consts::FRAC_PI_4,
+            input.points,
+            input.dt,
+            scene.cats[scene.index].cursor_scale,
+            0.,
+        );
         let surface = self.displays.body(input, origin, &self.placement);
-        let at = self.placement.place(surface, origin, &self.pixels, n);
+        let at = if self.attached {
+            origin
+        } else {
+            self.placement.place(surface, origin, &self.pixels, n)
+        };
         Frame {
             x: at.x,
             y: at.y,
@@ -562,6 +586,11 @@ impl Pet {
 
     pub(crate) fn sample(&mut self, input: Input) -> Frame {
         let pinned = !self.scene.motion.settings.follow_enabled;
+        let attached = self.scene.motion.settings.attached();
+        if self.attached != attached {
+            self.reset_tracking();
+            self.attached = attached;
+        }
         if self.parked != pinned {
             self.reset();
             self.parked = pinned;
@@ -574,6 +603,9 @@ impl Pet {
                 // Resume from the visible pet, even after a long pause.
                 self.pursuit.previous = self.last_ground;
             }
+        }
+        if input.paint != 0 {
+            self.pointer.prepare(&self.scene.motion.settings, input);
         }
         // Native button edges between display ticks must not consume the
         // cue before it can be shown. Use the existing speech duration.
@@ -633,6 +665,21 @@ impl Pet {
             }
             // Fading cannot affect the measured silhouette or grip.
             appearance::fade(&mut self.pixels, self.scene.motion.settings.pet_opacity);
+            // Keep the pointer visible even on a translucent pet.
+            let cfg = &self.scene.motion.settings;
+            let grasp = cfg.yarn_collision
+                && self
+                    .scene
+                    .render
+                    .strike
+                    .is_some_and(|hit| hit.reach > 0.05 && hit.raised.is_none());
+            self.pointer.compose(
+                cfg,
+                &frame,
+                input.points.clamp(16., 512.),
+                &mut self.pixels,
+                grasp,
+            );
         }
         frame
     }
@@ -755,13 +802,22 @@ impl Pet {
         let (raw, mut step) = if holding_fall {
             self.pursuit.destination = None;
             (Vec2::ZERO, Vec2::ZERO)
+        } else if self.attached {
+            // The OS moves the whole cursor. Drive the gait from deltas
+            // but never queue a second, delayed trip to the same point.
+            let d = point - self.pursuit.previous.replace(point).unwrap_or(point);
+            self.pursuit.behind = Vec2::ZERO;
+            self.pursuit.spacing = Vec2::ZERO;
+            self.pursuit.destination = None;
+            (d, d)
         } else {
             self.pursuit
                 .step(point, dt, pressing && planted.is_none(), &self.tracking)
         };
         let scene = &mut self.scene;
         let motion = &mut scene.motion;
-        let interrupted = holding_fall
+        let interrupted = self.attached
+            || holding_fall
             || (moving_press && down)
             || motion.is_dragging()
             || motion.effects.dizzy > 0.
@@ -832,7 +888,7 @@ impl Pet {
             motion.at_destination = false;
         }
         motion.follow_offset = self.pursuit.spacing + self.pursuit.behind;
-        motion.center_weight = if self.pursuit.contact_left > 0. {
+        motion.center_weight = if self.attached || self.pursuit.contact_left > 0. {
             0.
         } else {
             self.tracking.centered()
@@ -883,15 +939,20 @@ impl Pet {
         // the pivot and the spring independently makes slow turns shiver.
         let mut hot = scene.motion.desktop_hotspot(n as usize);
         hot.y += scene.motion.pointer_lift(n as usize) as f32;
-        let origin = scene.motion.desktop_trail()
-            - hot / density
-            - self.pursuit.behind
-            - self.pursuit.spacing;
+        let trail = if self.attached {
+            Vec2::ZERO
+        } else {
+            scene.motion.desktop_trail()
+        };
+        let origin = trail - hot / density - self.pursuit.behind - self.pursuit.spacing;
         // The physical pointer is the origin of our desktop coordinates.
         // Include both pursuit stages, pointer form and monitor clipping.
         let fallen = scene.motion.fallen();
         let foot = vec2(95., 126.) * (input.points / 190.);
-        let fixed = self.fallen_at.map(|at| at - point - foot);
+        let fixed = self
+            .fallen_at
+            .filter(|_| !self.attached)
+            .map(|at| at - point - foot);
         // Rotate the body around the moving grip, not the cursor around
         // the body. The ground-plane projection keeps diagonals aligned.
         scene.render.drag_view = 0.;
@@ -918,6 +979,24 @@ impl Pet {
             origin.lerp(-foot - vec2(sn, cs * pitch) * distance, weight)
         } else {
             origin
+        };
+        let origin = if tunneling || self.pounce.airborne() || fallen {
+            origin
+        } else {
+            let support = scene
+                .motion
+                .press_extension()
+                .max(grip.map_or(0., |(_, w)| w));
+            self.pointer.resolve(
+                &scene.motion.settings,
+                origin,
+                foot,
+                state.1,
+                input.points,
+                dt,
+                scene.cats[scene.index].cursor_scale,
+                support,
+            )
         };
         // A delayed pet can still be on another display. Resolve its
         // footprint separately from cursor roles and contact effects.
@@ -947,6 +1026,15 @@ impl Pet {
         }
         let waiting = at_top && planted.is_some() && scene.motion.pending_strike();
         let predicted = match (fixed, planted) {
+            _ if self.attached => {
+                let inset = if scene.motion.settings.yarn() {
+                    scene.motion.settings.radius(input.points) + 3.
+                } else {
+                    2.
+                };
+                let lo = inset - input.points;
+                vec2(origin.x.clamp(lo, -inset), origin.y.clamp(lo, -inset))
+            }
             (Some(pos), _) => pos,
             (_, Some((_, pos, _))) if waiting || at_top && scene.motion.strike().is_some() => pos,
             _ => self.placement.predict(surface, origin),
@@ -961,6 +1049,7 @@ impl Pet {
         let cursor = -predicted * density;
         let fx = scene.motion.effects;
         scene.render.strike = None;
+        scene.render.paw_support = 0.;
         scene.render.lift = 0.;
         if !fallen
             && grip.is_none()
@@ -1040,6 +1129,8 @@ impl Pet {
             n as usize,
             swing,
         );
+        self.pointer
+            .contact(scene, &mut state.0, cursor, input, n as usize);
         scene.paint_frame_into(&mut self.pixels, state, n as usize);
         if let Some(portal) = &self.portal {
             portal.paint(&mut self.pixels, n as usize, &scene.render, subpixel);
@@ -1059,14 +1150,14 @@ impl Pet {
                 self.fallen_at = None;
             }
             pos
-        } else if striking || waiting {
+        } else if striking || waiting || self.attached {
             self.placement.offset = predicted - origin;
             predicted
         } else {
             self.placement
                 .place(surface, origin, &self.pixels, n as usize)
         };
-        if fallen && self.fallen_at.is_none() {
+        if fallen && !self.attached && self.fallen_at.is_none() {
             self.fallen_at = Some(point + pos + foot);
             self.pounce = pounce::Pounce::default();
         }

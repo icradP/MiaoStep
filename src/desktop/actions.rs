@@ -168,7 +168,8 @@ pub(super) fn strike(
     let up = ease(height, 10., 38.);
     // Pick the shoulder facing the target. Directly overhead, either
     // side works, so preserve the usual left/right button preference.
-    if height > 24. {
+    let support = scene.motion.settings.collision(input.points) * units;
+    if height > 24. + support {
         let (sn, cs) = yaw.sin_cos();
         // A profile exposes the near foreleg; its screen direction
         // must not invert when the character turns past 90 degrees.

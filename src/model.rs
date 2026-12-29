@@ -239,6 +239,7 @@ pub(crate) struct Passage {
 pub struct Renderer {
     pub(crate) passage: Option<Passage>,
     pub strike: Option<Strike>,
+    pub(crate) paw_support: f32,
     pub lift: f32,
     pub(crate) subpixel: crate::pose::Vec2,
     shadow: shadow::Shadow,
@@ -265,6 +266,7 @@ impl Renderer {
             passage: None,
             shadow: shadow::Shadow::default(),
             strike: None,
+            paw_support: 0.,
             lift: 0.,
             subpixel: Default::default(),
             shadow_amount: 1.,
@@ -880,7 +882,7 @@ impl Renderer {
                         (root.z + 9.).max(head.o.z + cat.head[2] + 5.) * hit.up
                             + (root.z + 9.) * (1. - hit.up),
                     );
-                    if self.drag_view > 0. && hit.raised.is_none() {
+                    if self.drag_view > 0. && hit.raised.is_none() && self.paw_support == 0. {
                         // Rest each pad on the same desk plane as its shadow.
                         let depth = (4.8 * cat.paw - (goal.y - shift.y) * pitch_c) / pitch_s;
                         goal.z = depth.clamp(root.z - 48., root.z + 48.);
@@ -948,7 +950,10 @@ impl Renderer {
                     let elbow = bend.unwrap_or_else(|| {
                         root.lerp(paw.o, 0.54) + v(side * 9.4, -1.8, 5.) * hit.up
                     });
-                    joint = joint.lerp(elbow, hit.reach);
+                    // Rest the near wrist over the curve of the ball while
+                    // letting the elbow hang slightly below the wrist.
+                    let bend = v(side * 1.6, -5.2, 1.5) * self.paw_support;
+                    joint = joint.lerp(elbow + bend, hit.reach);
                 }
                 // Keep the outer pad in view without moving the body. At
                 // impact the ground paw uses the original pointer inset.
