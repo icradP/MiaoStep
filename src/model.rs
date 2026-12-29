@@ -1212,7 +1212,7 @@ impl Renderer {
             start = next;
         }
         let rest = resting.max(shape.loaf).max(smooth((20. - hip.y) / 7.));
-        let mut blocking = None;
+        let mut sweep = None;
         if let Some((offset, phase)) = self.sleep_flick {
             self.tail.swishing();
             let target = v(offset.x / zoom, -offset.y / zoom, head.o.z);
@@ -1220,15 +1220,21 @@ impl Renderer {
                 .windows(2)
                 .map(|pair| (pair[1] - pair[0]).length())
                 .sum();
-            let delta = tail::contact(world(origin), target, reach);
+            let delta = tail::sweep(
+                world(origin),
+                world((hip + chest) * 0.5),
+                target,
+                reach,
+                phase,
+            );
             let axes = [rotation(V::X), rotation(V::Y), rotation(V::Z)];
             tail::flick(&mut curve, delta, phase, axes, columbia);
-            blocking = Some((curve, phase));
+            sweep = Some((curve, phase));
         }
         self.tail
             .follow(&mut curve, yaw, tuck, rest, [root, tip], self.lift);
-        if let Some((guide, phase)) = blocking {
-            tail::block(&mut curve, &guide, phase);
+        if let Some((guide, phase)) = sweep {
+            tail::follow_through(&mut curve, &guide, phase);
         }
         if let Some(pass) = passage
             && pass.thread > 0.

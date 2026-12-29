@@ -63,6 +63,16 @@ fn bearing(d: Vec2) -> f32 {
     d.x.atan2(d.y / GROUND_Y)
 }
 
+// Integrate the same drag as Toy::step for a short lead. The next
+// sample corrects a bounce unless the flight already has a landing.
+fn lead(ball: &Toy, board: Board, cfg: &Settings, seconds: f32) -> Vec2 {
+    let drag = 2.65 / cfg.toy_inertia;
+    board.limit(
+        ball.pos + ball.velocity * ((1. - (-drag * seconds).exp()) / drag),
+        ball.radius + 2.,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,9 +106,11 @@ mod tests {
 #[derive(Default)]
 pub(super) struct Behavior {
     pub(super) blocked: bool,
+    pub(super) carried: bool,
     pub(super) deliver: bool,
     pub(super) invites: u8,
     pub(super) chase: Option<Chase>,
+    pub(super) player: Option<Vec2>,
     gaze_yaw: Option<f32>,
     fixated: f32,
     last_pose: Option<Pose>,
@@ -111,7 +123,7 @@ pub(super) struct Behavior {
     speed: f32,
     from: Vec2,
     landing: Vec2,
-    flight: Option<Pounce>,
+    pub(super) flight: Option<Pounce>,
     sound: bool,
     called: bool,
     call: f32,
@@ -128,6 +140,7 @@ impl Behavior {
     pub(super) fn clear(&mut self) {
         *self = Self {
             blocked: self.blocked,
+            carried: self.carried,
             last_pose: self.last_pose,
             gaze_yaw: self.gaze_yaw,
             ..Self::default()
@@ -170,6 +183,7 @@ impl Behavior {
 
 impl World {
     pub(in crate::desktop) fn perceive(&mut self, scene: &Scene, carried: bool) {
+        self.behavior.carried = carried;
         self.behavior.blocked = carried || !scene.motion.ready_for_play();
         let face = scene.render.gaze.forward;
         self.behavior.gaze_yaw =
@@ -293,6 +307,13 @@ impl World {
         if self.phase == Phase::Rest && !self.decide(cfg, ground, prev_yaw, points, board, mouse) {
             return;
         }
+        // Keep the return point for this round. Editing text or clicking
+        // elsewhere cannot redirect a fetch, its last glance or an offer.
+        let mouse = if cfg.follow_enabled {
+            mouse
+        } else {
+            *self.behavior.player.get_or_insert(mouse)
+        };
         if self.phase == Phase::Next {
             let more = if self.solo.game.is_none() && self.pending.is_none() {
                 self.start_solo(cfg, board, mouse, points, None)
@@ -314,19 +335,17 @@ impl World {
         self.solo.swipe = 0.;
         let phase = self.phase;
         if matches!(phase, Phase::Notice | Phase::Track) && self.behavior.chase.is_none() {
-            let distance = (self.balls[self.which].pos - ground).length() / points;
-
-            // Base the choice on how far the ball has really travelled.
-            // A throw may still be within paw reach at the first sample.
-            if phase == Phase::Notice
-                || self.age >= 1.25
-                || (self.age >= 0.48 && self.balls[self.which].velocity.length() < points * 1.25)
-            {
-                self.behavior.chase = Chase::choose(cfg, distance, self.next());
-                if self.behavior.chase.is_none() {
-                    self.rest(cfg.toy_idle_s);
-                    return;
-                }
+            let ball = &self.balls[self.which];
+            self.behavior.chase = if phase == Phase::Track {
+                let distance = (lead(ball, board, cfg, 0.37) - ground).length() / points;
+                lure::choose_approach(cfg, distance, self.next())
+            } else {
+                let distance = (ball.pos - ground).length() / points;
+                Chase::choose(cfg, distance, self.next())
+            };
+            if self.behavior.chase.is_none() {
+                self.rest(cfg.toy_idle_s);
+                return;
             }
         }
         if !matches!(phase, Phase::Flight | Phase::Spring)
@@ -411,10 +430,9 @@ impl World {
             )
         };
         match phase {
-            Phase::Notice | Phase::Track => {
+            Phase::Notice => {
                 weight = smooth(age / 0.30);
-                // The first movement is the ears and head. No displacement
-                // is allowed even when the throw spans the whole monitor.
+                // Only an autonomous discovery needs an observation pause.
                 if age < 0.28 {
                     aim = Vec2::ZERO;
                 }
@@ -489,10 +507,19 @@ impl World {
                     brain.flight = None;
                     self.portal = None;
                     brain.fixated = 0.;
-                    next = Some(Phase::Turn);
+                    next = Some(if self.fetching {
+                        Phase::Approach
+                    } else {
+                        Phase::Turn
+                    });
                 }
             }
-            Phase::Approach => {
+            Phase::Track | Phase::Approach => {
+                // A released toy already has the cat's full attention.
+                // Step and turn on the release frame, even at full speed.
+                if phase == Phase::Track && age > dt {
+                    next = Some(Phase::Approach);
+                }
                 if deliver {
                     self.destination = handoff(b.pos);
                 }
@@ -511,6 +538,21 @@ impl World {
                 } else {
                     board.around(ground, b.pos, behind, points, r)
                 };
+                let future = if self.fetching {
+                    lead(b, board, cfg, 0.22)
+                } else {
+                    b.pos
+                };
+                let moving = if self.fetching {
+                    smooth((b.velocity.length() - 65.) / points)
+                } else {
+                    0.
+                };
+                let intercept = board.stance(
+                    future + (ground - future).normalize_or_zero() * (r + points * 0.21),
+                    points,
+                );
+                let aim_at = aim_at.lerp(intercept, moving);
                 let remaining = aim_at - ground;
                 let d = remaining.length();
                 let face = if hook {
@@ -536,7 +578,7 @@ impl World {
                         // Commit a point short of the ball so the landing
                         // cannot pass straight through it on the way round.
                         let near =
-                            b.pos + (ground - b.pos).normalize_or_zero() * (r + points * 0.26);
+                            future + (ground - future).normalize_or_zero() * (r + points * 0.26);
                         brain.landing = board.stance(near, points);
                         if style == Chase::Portal {
                             self.portal = Some(Portal::for_toy(ground, brain.landing));
@@ -552,6 +594,11 @@ impl World {
                     };
                     running = style == Chase::Run && d > points * 0.45;
                     let pace = if running { 3.12 } else { 1.27 };
+                    let alignment = if self.fetching {
+                        alignment.max(0.15)
+                    } else {
+                        alignment
+                    };
                     let desired = (pace * points).min(0.31 * points + d * 4.6) * alignment;
                     brain.speed +=
                         (desired - brain.speed).clamp(-dt * points * 12., dt * points * 7.);
@@ -842,8 +889,7 @@ impl World {
                 // Look from the delivered toy up to the player before
                 // calling. Each invitation emits at most one audio edge.
                 weight = 1. - smooth(age / 0.3);
-                // After settling, let the head track the player without
-                // spinning a seated or lying torso around the ball.
+                // The call can lift the chin without spinning the torso.
                 aim = if self.waiting.weight > 0.12 {
                     Vec2::ZERO
                 } else {
@@ -898,7 +944,7 @@ impl World {
         }
         let rate = match phase {
             Phase::Flight => 0.,
-            Phase::Notice | Phase::Track | Phase::Watch | Phase::Offer => 2.6,
+            Phase::Notice | Phase::Watch | Phase::Offer => 2.6,
             _ => 4.2,
         } * cfg.turn_rate.sqrt();
         let before = self.yaw;
@@ -932,13 +978,17 @@ impl World {
         } else {
             visible
         };
-        let look = mouse.lerp(visible, weight);
+        let look = if cfg.follow_enabled || phase == Phase::Offer {
+            mouse.lerp(visible, weight)
+        } else {
+            visible
+        };
         let toward = look + vec2(0., (r * 0.9 + b.lift) * weight) - at;
         let gaze =
             (cfg.gaze_enabled && toward.length() > 0.5 && phase != Phase::Flight).then(|| {
                 let goal = bearing(toward);
                 if phase == Phase::Offer {
-                    // Look up at the player for the call, then back to their pointer.
+                    // Look up for the call, then back at the delivery point.
                     goal * (1. - brain.call * 0.38)
                 } else {
                     goal

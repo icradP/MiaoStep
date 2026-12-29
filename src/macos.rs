@@ -306,6 +306,81 @@ pub(crate) unsafe extern "C" fn miaostep_set_displays(displays: *const DisplayRe
 }
 
 #[unsafe(no_mangle)]
+pub(crate) extern "C" fn miaostep_parked_hit(x: f32, y: f32) -> u32 {
+    catch_unwind(|| STATE.with_borrow(|st| st.pet.parked_hit(crate::pose::vec2(x, y)))).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn miaostep_hit_boxes(
+    boxes: *mut DisplayRect,
+    capacity: usize,
+) -> usize {
+    if boxes.is_null() {
+        return 0;
+    }
+    catch_unwind(|| {
+        STATE.with_borrow(|st| {
+            let mut used = 0;
+            st.pet.interiors(|p, r| {
+                if used < capacity {
+                    // SAFETY: the host lends capacity writable, aligned rects.
+                    unsafe {
+                        boxes.add(used).write(DisplayRect {
+                            left: p.x - r,
+                            top: p.y - r,
+                            right: p.x + r,
+                            bottom: p.y + r,
+                        });
+                    }
+                    used += 1;
+                }
+            });
+            used
+        })
+    })
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn miaostep_screen_mode(x: *mut f32, y: *mut f32) -> u8 {
+    catch_unwind(|| {
+        STATE.with_borrow(|st| {
+            let Some(p) = st.pet.focus.wanted() else {
+                return u8::from(st.pet.check_screen_access());
+            };
+            // SAFETY: The main-thread caller supplies two writable floats.
+            unsafe {
+                *x = p.x;
+                *y = p.y;
+            }
+            2
+        })
+    })
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn miaostep_screen_access(available: u8) {
+    let _ = catch_unwind(|| STATE.with_borrow_mut(|st| st.pet.focus.access(available != 0)));
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn miaostep_screen_grid(
+    display: DisplayRect,
+    luma: *const u8,
+    count: usize,
+) {
+    if luma.is_null() || count != crate::desktop::focus::CELLS {
+        return;
+    }
+    let _ = catch_unwind(|| {
+        // SAFETY: Swift lends the grid for this main-thread callback only.
+        let grid = unsafe { std::slice::from_raw_parts(luma, count) };
+        STATE.with_borrow_mut(|st| st.pet.focus.sample(display, grid));
+    });
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn miaostep_reset_tracking() {
     let _ = catch_unwind(|| {
         STATE.with_borrow_mut(|st| st.pet.reset_tracking());

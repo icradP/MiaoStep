@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! A toy held by the player stays in the player's hand. Notice a reversal
-//! or loop, make one interest decision per grip and pursue short, fixed
-//! targets. Losing interest is terminal until the next grip.
+//! The hand owns the ball. Look and travel aim at the centre of a rapid
+//! wobble. Each pounce has a committed target and only touchdown spends
+//! an attempt. A new close pass or an actual pause can invite another bout.
 use super::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -26,6 +26,13 @@ pub(in crate::desktop::toys) struct Lure {
     path: f32,
     quiet: f32,
     window: f32,
+    focus: Vec2,
+    intercept: Option<(Vec2, f32)>,
+    nearby: bool,
+    close_time: f32,
+    renewed: bool,
+    pause_armed: bool,
+    drift: f32,
     time: f32,
     total: f32,
     pub(in crate::desktop::toys) attempts: u8,
@@ -40,6 +47,7 @@ pub(in crate::desktop::toys) struct Lure {
     max_tries: u8,
     quit_after: Option<f32>,
 }
+
 impl Lure {
     pub(in crate::desktop::toys) fn sitting(&self) -> bool {
         self.stage == Stage::Sit
@@ -48,26 +56,115 @@ impl Lure {
         matches!(self.stage, Stage::Flight | Stage::Catch)
     }
     fn enter(&mut self, next: Stage) {
+        if matches!(next, Stage::Look | Stage::Ready | Stage::Sit) {
+            self.intercept = None;
+        }
+        if next == Stage::Catch {
+            self.pause_armed = false;
+            self.drift = 0.;
+        }
         self.stage = next;
         self.time = 0.;
     }
 
-    fn wiggle(&mut self, point: Vec2, size: f32, dt: f32) -> bool {
-        let old = self.previous.replace(point).unwrap_or(point);
-        let d = (point - old).length();
-        self.quiet = if d < 0.3 { self.quiet + dt } else { 0. };
+    fn observe(&mut self, point: Vec2, ground: Vec2, n: f32, dt: f32) -> bool {
+        let old = self.previous.replace(point);
+        let d = old.map_or(0., |p| (point - p).length());
+        if old.is_none() {
+            self.focus = point;
+        }
+        self.quiet = if d < (dt * n * 0.12).max(0.3) {
+            self.quiet + dt
+        } else {
+            0.
+        };
+        self.focus = self.focus.lerp(
+            point,
+            1. - (-dt * if self.quiet > 0.08 { 29. } else { 7. }).exp(),
+        );
+        self.intercept = self
+            .intercept
+            .and_then(|(p, left)| (left > dt && self.quiet < 0.12).then_some((p, left - dt)));
         self.window += dt;
-        if self.path == 0. || self.window > 1.35 || self.quiet > 0.28 || d > 1.6 * size {
-            self.start = old;
+        if self.path == 0. || self.window > 1.35 || self.quiet > 0.30 {
+            self.start = old.unwrap_or(point);
             self.window = dt;
             self.path = 0.;
         }
+        // A large sample can be one half of a fast shake. Don't drop it.
         self.path += d;
-        // Direct motion adds equal path length and displacement. A
-        // deliberate back-and-forth stroke or a circle adds excess travel.
+        self.drift += d;
+        if self.drift > n * 0.37 {
+            self.pause_armed = true;
+        }
+        let dist = (point - ground).length();
+        if dist > n * 1.18 {
+            self.nearby = false;
+            self.close_time = 0.;
+        } else if dist < n * 0.82 {
+            self.close_time += dt;
+        } else {
+            self.close_time = 0.;
+        }
+        let close = !self.nearby && self.close_time >= 0.12;
+        if close {
+            self.nearby = true;
+        }
+        let stopped = self.pause_armed && self.quiet >= 0.27;
+        if stopped {
+            self.pause_armed = false;
+            self.drift = 0.;
+        }
+        // A still hand doesn't repeat its cue every time a timer expires.
+        if self.stage == Stage::Sit || self.stage == Stage::Uninterested {
+            self.renewed |= close || stopped;
+            if !self.nearby && self.quiet == 0. {
+                self.renewed = false;
+            }
+        }
+        if matches!(self.stage, Stage::Catch | Stage::Recover) {
+            // A dodge can finish while the cat is still landing. Save a
+            // genuine pause for the next bout, but not a passing sample.
+            self.renewed = (self.renewed || stopped) && self.quiet > 0.;
+        }
         let excess = self.path - (point - self.start).length();
-        self.path > 0.72 * size && excess > (0.27 * size).max(12.) && self.window > 0.065
+        let shake = self.path > 0.72 * n && excess > (0.27 * n).max(12.) && self.window > 0.065;
+        // Passing through the near zone on a straight drag is not a pat.
+        shake || stopped || (self.close_time >= 0.18 && self.quiet >= 0.15)
     }
+
+    fn approach(&mut self, point: Vec2, ground: Vec2, board: Board, n: f32, r: f32) -> Vec2 {
+        let centre = if self.quiet > 0.10 { point } else { self.focus };
+        let delta = centre - ground;
+        if self.intercept.is_none()
+            && (point - centre).length() > n * 0.72
+            && (delta.length() < n * 1.65 || (self.stage == Stage::Travel && self.time > 1.2))
+        {
+            // A wide circle has an empty centre. Pick a real point on
+            // the path and wait there for the next pass. A stopped hand
+            // cancels the prediction immediately.
+            let range = (point - ground).length() / n;
+            let stance = board.stance(
+                point - (point - ground).normalize_or_zero() * (r + n * 0.27),
+                n,
+            );
+            self.intercept = Some((stance, (0.95 + range * 0.68).clamp(1.2, 5.5)));
+        }
+        if let Some((goal, _)) = self.intercept {
+            return goal;
+        }
+        board.stance(centre - delta.normalize_or_zero() * (r + n * 0.38), n)
+    }
+}
+
+pub(super) fn choose_approach(s: &Settings, d: f32, roll: f32) -> Option<Chase> {
+    // Never discard an invitation merely because the last few steps
+    // are shorter than the minimum distance for a portal or jump.
+    Chase::choose(s, d, roll).or_else(|| {
+        [Chase::Run, Chase::Walk, Chase::Jump, Chase::Portal]
+            .into_iter()
+            .find(|mode| mode.allowed(s))
+    })
 }
 
 impl World {
@@ -81,22 +178,36 @@ impl World {
         board: Board,
         cfg: &Settings,
     ) {
-        // Only read the held ball. Even a successful catch cannot move it,
-        // replace its throw velocity or transfer the grab to a second ball.
         let point = self.balls[index].pos;
         let radius = self.balls[index].radius;
-        if self.lure.stage == Stage::Listening {
-            if !self.lure.wiggle(point, n, dt) {
-                return;
-            }
-            if self.next() * 100. >= cfg.toy_tease_chance {
+        let shaking = self.lure.observe(point, ground, n, dt);
+        let close = (point - ground).length() < n * 0.82;
+        let fresh = self.lure.stage == Stage::Listening && shaking;
+        let again = matches!(self.lure.stage, Stage::Sit | Stage::Uninterested)
+            && self.lure.renewed
+            && self.lure.time >= 0.52;
+        if fresh || again {
+            let guaranteed = again || close || self.lure.quiet >= 0.15;
+            if cfg.toy_tease_chance <= 0.
+                || !guaranteed && self.next() * 100. >= cfg.toy_tease_chance
+            {
+                self.lure.renewed = false;
                 self.lure.enter(Stage::Uninterested);
                 return;
             }
             self.yaw = initial_yaw;
-            if cfg.toy_random && self.next() * 100. < cfg.toy_quit_chance {
-                self.lure.quit_after = Some(0.27 + 0.64 * self.next());
-            }
+            self.behavior.reassess();
+            self.behavior.speed = 0.;
+            self.lure.renewed = false;
+            self.lure.attempts = 0;
+            self.lure.total = 0.;
+            self.lure.touched = false;
+            self.lure.caught = false;
+            self.lure.quit_after = if cfg.toy_random && self.next() * 100. < cfg.toy_quit_chance {
+                Some(0.27 + 0.64 * self.next())
+            } else {
+                None
+            };
             self.lure.max_tries = if cfg.toy_random && cfg.toy_varied_counts {
                 super::super::mood::Mood::count(cfg.toy_tease_tries, self.next())
             } else {
@@ -110,11 +221,16 @@ impl World {
             self.which = index;
             self.lure.enter(Stage::Look);
         }
-        if self.lure.stage == Stage::Uninterested {
+        if matches!(self.lure.stage, Stage::Listening | Stage::Uninterested) {
+            self.lure.time += dt;
             return;
         }
-        if self.lure.stage == Stage::Look && self.behavior.chase.is_none() {
-            self.behavior.chase = Chase::choose(cfg, (point - ground).length() / n, self.next());
+        let distance = (point - ground).length() / n;
+        if !self.lure.committed()
+            && !self.lure.sitting()
+            && self.behavior.chase.is_none_or(|m| !m.allowed(cfg))
+        {
+            self.behavior.chase = choose_approach(cfg, distance, self.next());
             if self.behavior.chase.is_none() {
                 self.lure.enter(Stage::Sit);
             }
@@ -128,15 +244,13 @@ impl World {
         self.solo.wiggle = 0.;
         self.solo.impact = (self.solo.impact - dt * 1000. / cfg.impact_ms).max(0.);
         let out_of_time = game.total >= cfg.toy_tease_seconds.min(game.patience);
-        if !game.committed()
-            && !game.sitting()
-            && (out_of_time || brain.chase.is_some_and(|mode| !mode.allowed(cfg)))
-        {
+        if game.attempts > 0 && out_of_time && matches!(game.stage, Stage::Look | Stage::Travel) {
             game.enter(Stage::Sit);
         }
         let t = game.time;
         let to_ball = point + vec2(0., 0.9 * radius) - ground;
-        let mut aim = to_ball;
+        let focus = game.focus + vec2(0., 0.9 * radius) - ground;
+        let mut aim = focus;
         let mut pos = ground;
         let mut contact = point;
         let mut reach = 0.;
@@ -145,75 +259,86 @@ impl World {
         let mut next = None;
         match game.stage {
             Stage::Look => {
-                if t < 0.25 {
+                if t < 0.16 {
                     aim = Vec2::ZERO;
                 }
-                let heading = bearing(to_ball);
+                let heading = bearing(focus);
                 let seen = !cfg.toy_watch
                     || !cfg.gaze_enabled
-                    || wrap(heading - brain.gaze_yaw.unwrap_or(self.yaw)).abs() < 0.85;
-                let aligned = wrap(heading - self.yaw).abs() < 0.58;
-                brain.fixated = if seen && aligned {
-                    brain.fixated + dt
-                } else {
-                    0.
-                };
+                    || wrap(heading - brain.gaze_yaw.unwrap_or(self.yaw)).abs() < 1.0;
+                let aligned = wrap(heading - self.yaw).abs() < 0.72;
+                // Brief changes of bearing decay attention, they don't
+                // restart a full observation interval on every mouse event.
+                brain.fixated =
+                    (brain.fixated + if seen && aligned { dt } else { -dt * 0.4 }).max(0.);
                 let watch = if cfg.toy_watch {
-                    cfg.toy_watch_s.min(0.48)
+                    cfg.toy_watch_s.min(0.42)
                 } else {
                     0.05
                 };
-                if t > 0.5 && brain.fixated >= watch {
-                    game.attempts += 1;
+                if t > 0.39
+                    && (brain.fixated >= watch || t > 0.65 + watch || close || game.quiet > 0.25)
+                {
                     game.from = ground;
-                    let d = (point - ground).normalize_or_zero();
-                    // Stop short, then reassess before the last paw reach.
-                    game.landing = board.stance(point - d * (radius + n * 0.39), n);
-                    next = Some(if to_ball.length() <= 0.85 * n {
-                        Stage::Ready
+                    game.landing = game.approach(point, ground, board, n, radius);
+                    if distance <= 0.96 {
+                        game.mark = point;
+                        next = Some(Stage::Ready);
                     } else {
-                        Stage::Travel
-                    });
-                } else if t > 2.35 {
-                    next = Some(Stage::Sit);
+                        next = Some(Stage::Travel);
+                    }
                 }
             }
             Stage::Travel => {
-                // A short, bounded correction on foot follows a wobble.
-                // Committed jumps and portals never chase a moving target.
-                if matches!(brain.chase, Some(Chase::Run | Chase::Walk)) && t < 1.25 {
-                    let goal = board.stance(
-                        point - (point - ground).normalize_or_zero() * (radius + 0.39 * n),
-                        n,
-                    );
-                    let error = goal - game.landing;
-                    game.landing += error.normalize_or_zero() * error.length().min(dt * n * 0.6);
+                // Retarget every walking stride. Only an airborne target
+                // is immutable. Upgrade the gait when a long chase stalls.
+                let mut mode = brain.chase.unwrap_or_default();
+                if t > 0.52 && distance > 2.6 {
+                    if distance > 5.0 && Chase::Portal.allowed(cfg) {
+                        mode = Chase::Portal;
+                    } else if Chase::Jump.allowed(cfg) {
+                        mode = Chase::Jump;
+                    } else if Chase::Run.allowed(cfg) {
+                        mode = Chase::Run;
+                    }
+                    brain.chase = Some(mode);
                 }
+                let goal = game.approach(point, ground, board, n, radius);
+                if t < dt * 1.5 {
+                    game.landing = goal;
+                }
+                let error = goal - game.landing;
+                let retarget = (n * 3.8 + error.length() * 4.) * dt;
+                game.landing += error.normalize_or_zero() * error.length().min(retarget);
                 let remaining = game.landing - ground;
-                let distance = remaining.length();
-                let mode = brain.chase.unwrap_or_default();
-                aim = remaining;
-                let error = wrap(bearing(aim) - self.yaw).abs();
-                if game.quit_after.is_some_and(|delay| t >= delay) {
-                    next = Some(Stage::Sit);
-                } else if distance < 2. || t > 3.0 {
+                let span = remaining.length();
+                aim = if span > 0.05 * n { remaining } else { focus };
+                let turn = wrap(bearing(aim) - self.yaw).abs();
+                if distance < 0.94 {
+                    game.mark = point;
                     next = Some(Stage::Ready);
-                } else if matches!(mode, Chase::Jump | Chase::Portal) && distance > 0.45 * n {
-                    if error < 0.27 {
+                } else if game.attempts > 0 && game.quit_after.is_some_and(|delay| t >= delay) {
+                    next = Some(Stage::Sit);
+                } else if matches!(mode, Chase::Jump | Chase::Portal) && span > n * 0.34 {
+                    if turn < 0.32 || t > 0.85 {
                         game.from = ground;
                         if mode == Chase::Portal {
                             self.portal = Some(Portal::for_toy(ground, game.landing));
                         }
-                        game.duration = (distance / n / 6. / cfg.dash_speed).clamp(0.22, 0.62);
+                        game.duration = (span / n / 6. / cfg.dash_speed).clamp(0.23, 0.63);
                         next = Some(Stage::Flight);
                     }
                 } else {
-                    run = mode == Chase::Run && distance > 0.42 * n;
-                    let pace = if run { 3.1 } else { 1.32 };
-                    let want =
-                        (pace * n).min(0.32 * n + distance * 4.8) * smooth(1. - error / 1.12);
-                    brain.speed += (want - brain.speed).clamp(-dt * n * 11., dt * n * 7.);
-                    pos += remaining.normalize_or_zero() * (brain.speed * dt).min(distance);
+                    run = mode == Chase::Run && span > 0.37 * n;
+                    let pace = if run {
+                        3.1 + smooth((distance - 2.) / 5.) * 1.45
+                    } else {
+                        1.38 + smooth((distance - 2.) / 5.) * 0.48
+                    };
+                    let alignment = smooth(1. - turn / 1.48);
+                    let speed = (pace * n).min(0.55 * n + span * 5.) * alignment;
+                    brain.speed += (speed - brain.speed).clamp(-dt * n * 11., dt * n * 7.);
+                    pos += remaining.normalize_or_zero() * (brain.speed * dt).min(span);
                 }
             }
             Stage::Flight => {
@@ -233,32 +358,44 @@ impl World {
                 if done {
                     self.portal = None;
                     brain.flight = None;
-                    next = Some(Stage::Ready);
+                    brain.speed = 0.;
+                    if (point - pos).length() <= n * 0.98 {
+                        game.mark = point;
+                        next = Some(Stage::Ready);
+                    } else {
+                        game.landing = game.approach(point, pos, board, n, radius);
+                        next = Some(Stage::Travel);
+                    }
                 }
             }
             Stage::Ready => {
-                let angle = bearing(to_ball);
-                let aligned = wrap(angle - self.yaw).abs() < 0.34;
-                if to_ball.length() > 0.98 * n || t > 1.05 {
-                    game.caught = false;
-                    next = Some(Stage::Recover);
+                // Reserve a point the ball actually passed through within
+                // reach. A fast dodge is a miss, not a cancelled attempt.
+                if distance < 1. && (game.quiet > 0.09 || (point - game.mark).length() < n * 0.22) {
+                    game.mark = point;
+                }
+                aim = game.mark + vec2(0., radius * 0.9) - ground;
+                let angle = bearing(aim);
+                let aligned = wrap(angle - self.yaw).abs() < 0.36;
+                let pause = if game.quiet > 0.1 || distance < 0.55 {
+                    0.14
                 } else {
-                    self.solo.crouch = 0.65 * smooth(t / 0.21);
-                    self.solo.wiggle = 0.6 * (22. * t).sin() * self.solo.crouch;
-                    if t > 0.25 && aligned {
-                        game.from = ground;
-                        game.mark = point;
-                        game.landing = board.stance(
-                            point + crate::yarn::stance(angle, radius, n, smooth(-angle.cos())),
-                            n,
-                        );
-                        let span = (game.landing - ground).length() / n;
-                        game.jump = Chase::Jump.allowed(cfg) && span > 0.19;
-                        game.duration = (0.17 + 0.18 * span).clamp(0.18, 0.36);
-                        game.touched = false;
-                        game.caught = false;
-                        next = Some(Stage::Catch);
-                    }
+                    0.23
+                };
+                self.solo.crouch = 0.68 * smooth(t / pause);
+                self.solo.wiggle = 0.52 * (22. * t).sin() * self.solo.crouch;
+                if t >= pause && (aligned || t > 0.88) {
+                    game.from = ground;
+                    game.landing = board.stance(
+                        game.mark + crate::yarn::stance(angle, radius, n, smooth(-angle.cos())),
+                        n,
+                    );
+                    let span = (game.landing - ground).length() / n;
+                    game.jump = cfg.toy_tease_pounce;
+                    game.duration = (0.16 + 0.18 * span).clamp(0.16, 0.36);
+                    game.touched = false;
+                    game.caught = false;
+                    next = Some(Stage::Catch);
                 }
             }
             Stage::Catch => {
@@ -282,6 +419,7 @@ impl World {
                 reach = smooth((progress - 0.42) / 0.58);
                 if progress >= 1. && !game.touched {
                     game.touched = true;
+                    game.attempts += 1;
                     let pad = game.landing
                         - crate::yarn::stance(self.yaw, radius, n, smooth(-self.yaw.cos()));
                     game.caught = (point - game.mark).length() < radius * 1.35
@@ -304,7 +442,10 @@ impl World {
                     hug = if held { smooth(t / 0.16) * reach } else { 0. };
                 }
                 if t > 0.64 {
-                    if game.caught || game.attempts >= cfg.toy_tease_tries.min(game.max_tries) {
+                    if game.caught
+                        || out_of_time
+                        || game.attempts >= cfg.toy_tease_tries.min(game.max_tries)
+                    {
                         next = Some(Stage::Sit);
                     } else {
                         brain.chase = None;
@@ -334,7 +475,13 @@ impl World {
             yaw: self.yaw,
             radius,
             pose: reach,
-            gaze: cfg.gaze_enabled.then(|| bearing(to_ball)),
+            gaze: cfg.gaze_enabled.then(|| {
+                bearing(if matches!(game.stage, Stage::Look | Stage::Travel) {
+                    focus
+                } else {
+                    to_ball
+                })
+            }),
             bubble: 0.,
             paw_mask: 3,
             hug,
@@ -342,6 +489,13 @@ impl World {
         if let Some(stage) = next {
             if stage != Stage::Travel {
                 brain.speed = 0.;
+            }
+            if stage == Stage::Sit {
+                game.drift = 0.;
+                game.renewed &= !game.caught && game.quiet >= 0.27;
+                game.pause_armed = game.quiet < 0.14;
+                game.close_time = 0.;
+                game.nearby = (point - pos).length() < n * 1.05;
             }
             game.enter(stage);
         }

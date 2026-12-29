@@ -2758,23 +2758,41 @@ impl Motion {
         (sleepy, nod)
     }
 
-    // Idle activity owns the face during a stretch, a wash or a sleepy
-    // nod. An awake loaf or a normal sit can still watch the pointer.
-    pub(crate) fn parked_attention(&self) -> f32 {
-        if self.wake > 0. || self.stretching() || self.grooming().is_some() {
-            return 0.;
-        }
-        let (_, nod) = self.doze_pose();
-        (1. - curve(0.025, 0.40, nod)) * (1. - self.effects.meow)
+    pub(crate) fn settled_sit(&self) -> bool {
+        self.settings.sit
+            && self.rest >= self.sit_at() + 0.55
+            && self.rest < self.seated_until() - 0.35
+            && self.parked_attention() > 0.95
     }
 
-    // A toy is a low-priority stimulus. It cannot interrupt a nap, a
-    // stretch, a wash or the recovery from a fall/real user gesture.
+    // Let gestures finish without a pointer event turning the face.
+    pub(crate) fn parked_attention(&self) -> f32 {
+        if self.wake > 0.
+            || self.stretching()
+            || self.grooming().is_some()
+            || self.dozing().is_some()
+            || self.effects.sleep > 0.01
+            || self.fallen()
+            || self.rolling()
+            || self.effects.happy > 0.01
+            || self.settings.sit && (0.0..0.49).contains(&(self.rest - self.sit_at()))
+            || self.settings.lie && (0.0..0.63).contains(&(self.rest - self.lie_at()))
+        {
+            return 0.;
+        }
+        1. - self.effects.meow
+    }
+
+    // Dozing can overlap the sleep blend. As soon as sleep starts its
+    // own preference takes precedence, even when dozing is enabled.
     pub(crate) fn ready_for_play(&self) -> bool {
-        let sleeping = self.effects.sleep > 0.01
-            || (self.settings.sleep && self.sleep_age() >= 0.)
-            || self.dozing().is_some();
-        (!self.settings.toy_no_wake || !sleeping)
+        let sleeping = self.effects.sleep > 0.01 || (self.settings.sleep && self.sleep_age() >= 0.);
+        let receptive = if sleeping {
+            !self.settings.toy_no_wake
+        } else {
+            self.settings.toy_play_dozing || self.dozing().is_none()
+        };
+        receptive
             && self.wake <= 0.
             && !self.stretching()
             && self.grooming().is_none()

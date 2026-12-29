@@ -275,6 +275,10 @@ impl Scene {
     }
     fn paint_frame_into(&mut self, pix: &mut Vec<u32>, state: (pose::Pose, f32, f32), n: usize) {
         self.paint_body_into(pix, state, n);
+        self.paint_overlays(pix, n);
+    }
+
+    fn paint_overlays(&mut self, pix: &mut [u32], n: usize) {
         let (amount, time) = self.dream();
         if amount > 0.01 {
             let (x, y) = self.render.head_pos;

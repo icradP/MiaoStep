@@ -988,7 +988,7 @@
     ['移动与转向', [
       ['walk', '走路'], ['run', '奔跑'], ['backstep', '后退'],
       ['stop_bounce', '急停回弹'], ['reposition', '停步后回正'],
-      ['gaze_enabled', '视线跟随鼠标', '暂停移动跟随后，清醒时仍会看向鼠标'], ['edge', '边缘转向'], ['edge_line', '顶边引导线'],
+      ['gaze_enabled', '目光追踪', '跟随时看鼠标，暂停后优先看手里的球。画面变化可在「跟随与转向」中设置'], ['edge', '边缘转向'], ['edge_line', '顶边引导线'],
     ]],
     ['拍击与拖动', [
       ['left_click', '左键拍击'], ['right_click', '右键拍击'],
@@ -1119,7 +1119,7 @@
         [
           desktopToggles()[0],
           sliderRow('pickup_delay','长按提起小猫',0.12,1.2,0.05,'秒',{
-            toggleKey:'pickup',hint:'暂停跟随后，按住猫身再拖动，松手落地。点击会穿透，建议在桌面空白处操作。'
+            toggleKey:'pickup',hint:'暂停跟随后，按住猫身再拖动，松手落地。点猫或球时，下面的窗口不会收到点击。'
           }),
           sliderRow('follow_speed', '跟随移动速度', 0.4, 2.0, 0.05, '倍'),
           selectRow(
@@ -1142,6 +1142,20 @@
       )
     );
 
+    const access = state.platform === 'macos' ? h('button', {
+      type: 'button', class: 'btn btn-quiet btn-sm',
+      onClick: async () => {
+        try {
+          const allowed = await rpc('screen_access');
+          toast(allowed ? '已允许观察画面' : '授权后按系统提示重新打开喵步，也可继续使用球和鼠标');
+        } catch (e) { toast(e.message); }
+      },
+    }, '屏幕录制权限') : null;
+    out.push(makeSection('暂停跟随时的视线', [
+      toggleRow('screen_gaze', '坐稳后观察画面变化', '只看小猫所在的屏幕。走动、玩耍和休息时，普通移动或点击不会打断动作。'),
+      segmentedRow('focus_nearest', '优先看哪里', [['变化最大', false], ['离猫最近', true]],
+        '每次只看一处。拿起球时优先看球。'),
+    ], '仅在本机比较低分辨率的明暗变化，不保存或上传画面。关闭或无法访问时，清醒停稳后看附近的球，没有球时看鼠标。', access));
     out.push(buildGaitSettings());
     out.push(
       makeSection(
@@ -1372,7 +1386,7 @@
       sliderRow('parked_wake_chance','轻拍唤醒概率',0,100,1,'%',{
         integer:true,toggleKey:'parked_pat',hint:'左键点在小猫身上才算轻拍。100% 总会醒，0% 让它继续睡。'
       }),
-      toggleRow('parked_tail_reply','不想醒时扫一下尾巴','朝轻拍的位置甩尾巴，之后接着睡。')
+      toggleRow('parked_tail_reply','不想醒时扫一下尾巴','尾巴扫过轻拍的位置，向外甩开，再收回来继续睡。')
     ],'轻拍仍会点击下面的窗口。睡眠计时和轻拍都不会让小猫移动到鼠标旁。'));
 
     out.push(
@@ -3040,12 +3054,12 @@
         sliderRow('toy_count','玩具数量',1,24,1,'个',{integer:true}),
         toggleRow('toy_mixed','混合球款','按毛线球、网球和足球的顺序摆放。关闭后使用当前球款。'),
         sliderRow('toy_inertia','滚动惯性',0.3,3,0.05,'倍',{hint:'数值越大，松开后滚得越远。'}),
-        toggleRow('toy_fetch','抛球巡回','桌宠模式下，猫会把甩出去的球推回鼠标旁。', renderCurrentPage),
+        toggleRow('toy_fetch','抛球巡回','快速甩球后松手，小猫立即追球，捡到后推回松手的位置。', renderCurrentPage),
         toggleRow('toy_autoplay','小猫自己玩','暂停跟随后，小猫会自己挑球，也可能邀请你一起玩。', renderCurrentPage),
         toggleRow('follow_enabled','跟随鼠标','关掉跟随即可让猫自己玩。恢复跟随后仍保留桌面上的球。',()=>renderCurrentPage())
       );
     }
-    const toysBlock=makeSection('桌面玩具',toys,s.toys_enabled?'玩具窗口允许点击穿透。请在桌面空白处操作，避免误点下面的窗口。':'');
+    const toysBlock=makeSection('桌面玩具',toys,s.toys_enabled?'暂停跟随后，点击猫和球不会穿透。跟随模式下点击会传给下方窗口。':'');
     if (toysBlock) toysBlock.id='toySettings';
     return [toysBlock, ...(s.toys_enabled ? buildToyBehavior(s) : [])].filter(Boolean);
   }
@@ -3098,9 +3112,10 @@
 
   function buildToyBehavior(s) {
     const interest = [
-      toggleRow('toy_no_wake','睡觉时不追球','打盹和熟睡时暂停邀玩。此时抛球仍会滚动。'),
+      toggleRow('toy_play_dozing','打盹时可以邀玩','趴着打盹时可以晃球、抛球，也可以主动开始玩耍。'),
+      toggleRow('toy_no_wake','睡觉时不追球','入睡后暂停邀玩，直到醒来。球仍能滚动。'),
       sliderRow('toy_watch_s','追之前先看球',0.15,2,0.05,'秒',{
-        toggleKey:'toy_watch',hint:'对准球后开始计时。关闭后仍会起身和转向。'
+        toggleKey:'toy_watch',hint:'自己玩时从看见球开始计时。抛球巡回时直接追。'
       })
     ];
     if (s.toy_autoplay) {
@@ -3137,11 +3152,12 @@
         ]:[])
       ]),
       makeSection('拿球逗猫',[
-        toggleRow('toy_tease','晃动手里的球吸引小猫','暂停跟随后，按住桌面球来回晃动或画圈。单向拖动不会引它追。',renderCurrentPage),
+        toggleRow('toy_tease','晃动手里的球吸引小猫','暂停跟随后，按住桌面球来回晃动或画圈。拖动后停住也会引它扑抓。',renderCurrentPage),
         ...(s.toy_tease ? [
-          sliderRow('toy_tease_chance','愿意追的概率',0,100,1,'%',{integer:true,hint:'每次拿起球只判断一次。没兴趣时留在原地看。'}),
+          toggleRow('toy_tease_pounce','近身短扑','拿球停住或再次靠近时会引它扑抓。关闭后改成贴地伸爪。'),
+          sliderRow('toy_tease_chance','晃球引起兴趣的概率',0,100,1,'%',{integer:true,hint:'有兴趣后至少会到球旁抓一次。设为 0 时不追。'}),
           sliderRow('toy_tease_tries','最多追几次',1,5,1,'次',{integer:true}),
-          sliderRow('toy_tease_seconds','最多追多久',2,20,1,'秒',{integer:true,hint:'追不到就坐下看。放下球再拿起，才能重新邀请。'})
+          sliderRow('toy_tease_seconds','追球耐心',2,20,1,'秒',{integer:true,hint:'第一次出爪前不会放弃。坐下后，把球停住或再次送到近处可以继续逗它。'})
         ]:[])
       ]),
       makeSection('追球方式',modes,'开关与「动作开关」同步。权重越高，追球时越常选中。设为 0 只停用这一种追球方式，全部为 0 时不追球。')

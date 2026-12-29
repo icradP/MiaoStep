@@ -31,24 +31,8 @@ impl Nap {
     }
 }
 
-pub(super) fn hit(pixels: &[u32], relative: Vec2, opacity: u8) -> bool {
-    let n = pixels.len().isqrt();
-    if n == 0 || opacity == 0 {
-        return false;
-    }
-    let p = relative + vec2(0.5, 126. / 190.);
-    // Exclude letters, the translucent floor shadow and transparent
-    // pixels inside the rectangular overlay.
-    if !(0.0..1.0).contains(&p.x) || !(0.24..0.78).contains(&p.y) {
-        return false;
-    }
-    let x = (p.x * n as f32) as usize;
-    let y = (p.y * n as f32) as usize;
-    (pixels[y * n + x] >> 24) > opacity as u32
-}
-
 impl Pet {
-    pub(super) fn nap_input(&mut self, input: Input) {
+    pub(super) fn nap_input(&mut self, input: Input, on_cat: bool) {
         let s = &self.scene.motion.settings;
         let down = input.buttons & 1 != 0;
         if !self.parked
@@ -67,19 +51,11 @@ impl Pet {
             return;
         }
         let nap = &mut self.nap;
-        if down && !nap.down && s.parked_pat && nap.flick.is_none() {
+        if down && !nap.down && on_cat && s.parked_pat && nap.flick.is_none() {
             let point = vec2(input.x, input.y);
             if let Some(ground) = self.last_ground {
                 let offset = (point - ground) / input.points.max(1.);
-                if hit(&self.pixels, offset, s.pet_opacity)
-                    && !self
-                        .toys
-                        .balls
-                        .iter()
-                        .any(|b| (point - b.pos).length() <= b.radius + 3.)
-                {
-                    nap.tap = Some(offset * 190.);
-                }
+                nap.tap = Some(offset * 190.);
             }
         }
         nap.down = down;
@@ -100,19 +76,11 @@ impl Pet {
             if let Some(target) = tap {
                 nap.flick = Some((target, 0.));
             } else {
-                nap.flick = nap.flick.and_then(|(mut at, t)| {
-                    // Follow a retreating hand during wind-up. Commit the
-                    // stroke at contact so the return is never steered.
-                    if t < 0.39
-                        && let Some(ground) = self.last_ground
-                    {
-                        let live =
-                            (vec2(input.x, input.y) - ground) * (190. / input.points.max(1.));
-                        let d = live - at;
-                        at += d * (1. - (-21. * dt).exp()).min(255. * dt / d.length().max(0.1));
-                    }
-                    (t + dt < 0.84).then_some((at, t + dt))
-                });
+                // Commit the arc to the tap. Subsequent mouse movement
+                // belongs to the desktop, even during the wind-up.
+                nap.flick = nap
+                    .flick
+                    .and_then(|(at, t)| (t + dt < 0.84).then_some((at, t + dt)));
             }
         } else {
             nap.flick = None;

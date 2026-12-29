@@ -3,6 +3,7 @@
 //! in desktop points. No play action generates an OS mouse or keyboard event.
 use super::Input;
 mod behavior;
+mod depth;
 mod mood;
 mod rally;
 mod solo;
@@ -98,6 +99,15 @@ pub(crate) struct Toy {
     pub(super) radius: f32,
 }
 impl Toy {
+    pub(crate) fn contains(&self, p: Vec2) -> bool {
+        let (center, radius) = self.circle();
+        (p - center).length_squared() <= radius * radius
+    }
+
+    pub(crate) fn circle(&self) -> (Vec2, f32) {
+        (self.pos - vec2(0., self.lift), self.radius)
+    }
+
     pub fn origin(&self, point: Vec2) -> Vec2 {
         self.pos - point - Vec2::splat(self.size * 0.5) - vec2(0., self.lift)
     }
@@ -326,6 +336,7 @@ impl Action {
 pub(crate) struct World {
     pub balls: Vec<Toy>,
     pub(super) action: Option<Action>,
+    pub(super) epoch: u32,
     behavior: Behavior,
     mood: mood::Mood,
     lure: behavior::Lure,
@@ -356,6 +367,14 @@ pub(crate) struct World {
     moving: bool,
 }
 impl World {
+    pub(super) fn committed(&self) -> bool {
+        self.lure.committed() || matches!(self.phase, Phase::Flight | Phase::Spring)
+    }
+
+    pub(super) fn settling(&self) -> bool {
+        self.lure.sitting()
+            || matches!(self.phase, Phase::Finish | Phase::Rest) && self.grab.is_none()
+    }
     pub fn rescale(&mut self, k: f32) {
         if let Some(area) = &mut self.board {
             area.min *= k;
@@ -378,6 +397,9 @@ impl World {
         self.rest(2.2);
     }
     fn rest(&mut self, wait: f32) {
+        if self.action.is_some() {
+            self.epoch = self.epoch.wrapping_add(1);
+        }
         self.mood.reset_round();
         self.lure = Default::default();
         self.solo = Solo::default();
@@ -499,24 +521,32 @@ impl World {
         {
             self.grab = None;
         }
-        // A click in another app is not a command to stop fetching.
-        // Hand control back only on a fresh grab or an actual drag
-        // across a ball, not when a rolling toy passes a held pointer.
+        // In parked mode a press belongs to what was under it at mouse
+        // down. Dragging text across a toy cannot take over a round.
+        // Following retains the swept push through a moving ball.
         if down
             && self.grab.is_none()
-            && (!self.fetching || !self.down || (point - start).length_squared() > 0.01)
+            && !self.committed()
+            && (!self.down
+                || cfg.follow_enabled
+                    && (!self.fetching || (point - start).length_squared() > 0.01))
             && board.inside(point)
-            && let Some(index) = nearest(&self.balls, start, point)
+            && let Some(index) = (if cfg.follow_enabled {
+                nearest(&self.balls, start, point)
+            } else {
+                self.balls.iter().position(|b| b.contains(start))
+            })
             && !(self.fetching
-                && self.phase == Phase::Track
-                && self.age < 0.12
+                && self
+                    .protected
+                    .is_some_and(|(id, time)| id == index && time > 0.30)
                 && index == self.which
                 && self.balls[index].velocity.length() > 145.)
         {
             let b = &self.balls[index];
             // Preserve the initial grab location. A swept acquisition takes
             // the point of impact instead of a stale frame's displacement.
-            let delta = b.pos - start;
+            let delta = b.pos - vec2(0., b.lift) - start;
             let offset = delta * (b.radius / delta.length().max(b.radius));
             self.rest(1.8);
             self.grab = Some(Grab {
@@ -557,6 +587,7 @@ impl World {
             {
                 self.which = index;
                 self.fetching = true;
+                self.behavior.player = Some(release);
                 self.behavior.deliver = true;
                 self.yaw = yaw;
                 self.enter(Phase::Track);
@@ -660,6 +691,21 @@ impl World {
                     b.kick(old_cat.lerp(ground, u), velocity, i.points * 0.12);
                 }
                 b.step(dt / steps as f32, board, 2.65 / cfg.toy_inertia);
+                if !cfg.follow_enabled
+                    && !self.behavior.carried
+                    && (self.action.is_none() || self.which != index)
+                    && self.portal.is_none()
+                    && self.behavior.flight.is_none()
+                    && (ground - old_cat).length() < i.points * 0.35
+                {
+                    b.body_contact(
+                        old_cat.lerp(ground, u),
+                        velocity,
+                        i.points,
+                        dt / steps as f32,
+                        board,
+                    );
+                }
             }
             for k in 1..self.balls.len() {
                 let (left, right) = self.balls.split_at_mut(k);
@@ -688,7 +734,9 @@ impl World {
             && cfg.actions_enabled
             && !self.behavior.blocked
             && board.inside(ground);
-        if teasing && (held.is_some() || self.lure.committed()) {
+        if (teasing && held.is_some())
+            || (self.lure.committed() && cfg.actions_enabled && !cfg.follow_enabled)
+        {
             let index = held.unwrap_or(self.which);
             if index < self.balls.len() {
                 self.tease(index, dt, ground, yaw, i.points, board, cfg);
@@ -861,7 +909,7 @@ mod tests {
     }
 
     #[test]
-    fn simple_drag_or_uninterested_cat_does_not_start_pursuit() {
+    fn a_straight_drag_only_invites_a_pounce_once_the_hand_stops() {
         for mode in 0..3 {
             let mut p = teaser();
             if mode == 1 {
@@ -878,9 +926,140 @@ mod tests {
                     vec2(782., 278. + 55. * (t as f32 * 0.31).sin())
                 };
                 p.sample(at(target, 1));
+                if mode == 0 && t >= 127 {
+                    continue;
+                }
                 assert!((p.last_ground.unwrap() - start).length() < 0.02);
                 assert!(p.toys.action.is_none() && p.toys.held().is_some());
             }
+            if mode == 0 {
+                assert!((p.last_ground.unwrap() - start).length() > 100.);
+                assert!(p.toys.held().is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn a_distant_fast_lure_gets_a_real_attempt_before_timeout_or_quitting() {
+        use super::behavior::Chase::*;
+        for (gait, pattern) in [
+            (Walk, 0),
+            (Run, 0),
+            (Jump, 0),
+            (Portal, 0),
+            (Run, 1),
+            (Walk, 2),
+        ] {
+            let mut p = teaser();
+            let s = &mut p.scene.motion.settings;
+            s.toy_random = true;
+            s.toy_quit_chance = 100.;
+            s.toy_tease_seconds = 2.;
+            s.walk = gait == Walk;
+            s.run = gait == Run;
+            s.dash = gait == Jump;
+            s.portal = gait == Portal;
+            let center = vec2(1740., 450.);
+            let start = vec2(180., 418.);
+            let mut input = at(start, 0);
+            input.right = 2100. - start.x;
+            input.bottom = 900. - start.y;
+            p.toys = World::default();
+            p.last_ground = Some(start);
+            p.sample(input);
+            p.toys.balls[0].pos = center;
+            let mut closest = f32::MAX;
+            let mut paw = false;
+            let mut prev = start;
+            for k in 0..1100 {
+                let a = k as f32 * 0.43;
+                let ball = if k == 0 {
+                    center
+                } else {
+                    center
+                        + match pattern {
+                            1 => vec2(a.cos(), a.sin()) * 215.,
+                            2 => vec2(0., if k % 2 == 0 { 265. } else { -265. }),
+                            _ => vec2(0., a.sin() * 103.),
+                        }
+                };
+                p.sample(Input {
+                    right: 2100. - ball.x,
+                    bottom: 900. - ball.y,
+                    ..at(ball, 1)
+                });
+                let ground = p.last_ground.unwrap();
+                if matches!(gait, Walk | Run) {
+                    assert!((ground - prev).length() < 12., "{gait:?} teleported");
+                }
+                prev = ground;
+                closest = closest.min((ground - ball).length());
+                assert!(p.toys.held().is_some());
+                if p.toys.lure.attempts > 0 {
+                    let action = p.toys.action.unwrap();
+                    paw = action.pose > 0.85
+                        && (action.contact - ground).length() < 0.62 * input.points;
+                    break;
+                }
+                assert!(!p.toys.lure.sitting());
+            }
+            assert!(
+                closest < 1.01 * input.points && paw,
+                "{gait:?} path {pattern} closest {closest}, paw {paw}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pause_or_near_pass_renews_interest_without_releasing_or_repeating() {
+        for near in [false, true] {
+            let mut p = teaser();
+            p.scene.motion.settings.toy_tease_tries = 1;
+            shake(&mut p);
+            let far = vec2(782., 278.);
+            for _ in 0..550 {
+                p.sample(at(far, 1));
+                if p.toys.lure.sitting() {
+                    break;
+                }
+            }
+            assert!(p.toys.lure.sitting());
+            let ground = p.last_ground.unwrap();
+            for _ in 0..85 {
+                p.sample(at(far, 1));
+                assert!(p.toys.lure.sitting());
+            }
+            for i in 0..60 {
+                p.sample(at(vec2(140., 290. + 80. * (i as f32 * 0.34).sin()), 1));
+                assert!(p.toys.lure.sitting());
+            }
+            let next = if near {
+                ground - vec2(40., 20.)
+            } else {
+                vec2(140., 290.)
+            };
+            let mut reached = false;
+            let mut air = false;
+            for t in 0..540 {
+                let target = if near && t < 15 {
+                    next + vec2(0., (t as f32 * 0.6).sin() * 14.)
+                } else {
+                    next
+                };
+                p.sample(at(target, 1));
+                if t == 14 && near {
+                    assert!(!p.toys.lure.sitting());
+                }
+                air |= p.scene.render.lift > 3.;
+                reached |= p
+                    .toys
+                    .action
+                    .is_some_and(|a| a.pose > 0.85 && (a.contact - next).length() < 20.);
+                if reached && p.toys.lure.sitting() {
+                    break;
+                }
+            }
+            assert!(reached && air && p.toys.held().is_some());
         }
     }
 
@@ -933,21 +1112,26 @@ mod tests {
         shake(&mut pet);
         let mut target = vec2(782., 278.);
         let mut attempts = 0;
+        let mut airborne = false;
         for _ in 0..800 {
             pet.sample(at(target, 1));
-            if pet.toys.lure.attempts != attempts {
-                attempts = pet.toys.lure.attempts;
+            // Dodge on takeoff. The approach itself no longer consumes
+            // an attempt, so waiting for touchdown would be a catch.
+            if pet.toys.lure.committed() && !airborne {
+                attempts += 1;
                 target = if attempts == 1 {
                     vec2(147., 334.)
                 } else {
                     vec2(777., 320.)
                 };
             }
+            airborne = pet.toys.lure.committed();
             if pet.toys.lure.sitting() {
                 break;
             }
         }
         assert_eq!(attempts, 2);
+        assert_eq!(pet.toys.lure.attempts, 2);
         assert!(pet.toys.lure.sitting());
         let stopped = pet.last_ground.unwrap();
         for t in 0..245 {
@@ -1509,6 +1693,86 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_pointer_travel_and_clicks_leave_the_whole_round_unchanged() {
+        let mut quiet = player();
+        let mut busy = player();
+        let mut offered = 0;
+        let mut carried = false;
+        for t in 0..1000 {
+            quiet.sample(scene());
+            let input = if t < 3 {
+                scene()
+            } else {
+                // A text drag begins outside the toy and crosses its path.
+                let (pos, buttons) = match t % 8 {
+                    0 => (vec2(18., 24.), 1),
+                    1 => (busy.toys.balls[0].pos, 1),
+                    2 => (vec2(884., 615.), 1),
+                    3 => (vec2(90., 580.), 0),
+                    4 => (vec2(30., 25.), 2),
+                    5 => (vec2(888., 37.), 0),
+                    6 => (vec2(45., 38.), 4),
+                    _ => (vec2(877., 608.), 0),
+                };
+                Input {
+                    wheel: 1,
+                    role: 1,
+                    ..at(pos, buttons)
+                }
+            };
+            busy.sample(input);
+            assert!(busy.toys.held().is_none());
+            assert_eq!(busy.toys.phase, quiet.toys.phase, "{t}");
+            assert!(
+                (busy.parked_ground().unwrap() - quiet.parked_ground().unwrap()).length() < 0.05,
+                "{t}"
+            );
+            assert!(
+                (busy.scene.render.gaze.forward - quiet.scene.render.gaze.forward).length() < 0.01,
+                "{t}"
+            );
+            assert!((busy.toys.balls[0].pos - quiet.toys.balls[0].pos).length() < 0.05);
+            carried |= busy.toys.phase == Phase::Carry;
+            if busy.toys.phase == Phase::Offer {
+                offered += 1;
+            }
+            if offered >= 48 {
+                break;
+            }
+        }
+        assert!(carried && offered >= 48);
+    }
+
+    #[test]
+    fn taking_the_toy_blends_out_the_paws_and_brakes_in_place() {
+        let mut p = player();
+        for _ in 0..750 {
+            p.sample(scene());
+            if p.toys.phase == Phase::Carry && p.scene.render.paw_support > 0.95 {
+                break;
+            }
+        }
+        assert_eq!(p.toys.phase, Phase::Carry);
+        let origin = p.parked_ground().unwrap();
+        let b = &p.toys.balls[0];
+        let grab = b.pos - vec2(0., b.lift);
+        p.sample(at(grab, 1));
+        assert!(p.toys.held().is_some() && p.handoff.active());
+        assert!(p.scene.render.paw_support > 0.9);
+        let mut last = origin;
+        p.scene.motion.settings.toy_tease = false;
+        for t in 0..25 {
+            p.sample(at(vec2(40., 580.), 1));
+            let current = p.parked_ground().unwrap();
+            assert!((current - last).length() < 3.5, "{t}");
+            assert!((current - origin).length() < 8.);
+            last = current;
+        }
+        assert!(!p.handoff.active());
+        assert_eq!(p.scene.render.paw_support, 0.);
+    }
+
+    #[test]
     fn unrelated_mouse_edges_during_a_throw_never_cancel_retrieval() {
         for following in [false, true] {
             let mut p = player();
@@ -1704,6 +1968,98 @@ mod tests {
     }
 
     #[test]
+    fn a_throw_starts_the_chase_at_release_even_with_a_long_watch_setting() {
+        for follow in [false, true] {
+            let mut p = player();
+            let s = &mut p.scene.motion.settings;
+            s.follow_enabled = follow;
+            s.toy_autoplay = false;
+            s.toy_tease = false;
+            s.toy_watch = true;
+            s.toy_watch_s = 2.;
+            s.walk = false;
+            s.dash = false;
+            s.portal = false;
+            s.run = true;
+            s.toy_inertia = 2.;
+            p.sample(scene());
+            let start = vec2(460., 320.);
+            p.toys.balls[0].pos = start;
+            for k in 0..9 {
+                p.sample(at(start + vec2(0., k as f32 * 8.), 1));
+            }
+            let end = start + vec2(0., 64.);
+            let old = p.last_ground.unwrap();
+            p.sample(at(end, 0));
+            let frame = p
+                .toys
+                .action
+                .expect("a throw must not wait for a new interest roll");
+            assert!(p.toys.fetching && p.toys.balls[0].velocity.length() > 200.);
+            assert!((frame.ground - old).length() > 0.01, "no step on release");
+            assert!((frame.look - p.toys.balls[0].pos).length() < 0.01);
+            for _ in 0..10 {
+                p.sample(at(end, 0));
+            }
+            assert_eq!(p.toys.phase, Phase::Approach);
+            assert!((p.last_ground.unwrap() - old).length() > 5.);
+            assert!(p.toys.balls[0].velocity.length() > 100.);
+        }
+    }
+
+    #[test]
+    fn the_doze_preference_is_independent_of_sleep_and_admits_real_throws() {
+        for allow in [true, false] {
+            let mut p = player();
+            let s = &mut p.scene.motion.settings;
+            s.toy_autoplay = false;
+            s.custom_rest_schedule = true;
+            s.sit = false;
+            s.stretch = false;
+            s.lie = true;
+            s.lie_after = 0.5;
+            s.doze = true;
+            s.doze_delay = 0.9;
+            s.sleep_after = 12.;
+            s.toy_no_wake = true;
+            s.toy_play_dozing = allow;
+            for _ in 0..185 {
+                p.sample(scene());
+            }
+            assert_eq!(p.scene.motion.parked_attention(), 0.);
+            assert_eq!(p.scene.motion.ready_for_play(), allow);
+            let ball = p.toys.balls[0].pos;
+            for k in 0..12 {
+                p.sample(at(ball - vec2(k as f32 * 6., 0.), 1));
+            }
+            p.sample(at(ball - vec2(66., 0.), 0));
+            assert_eq!(p.toys.fetching, allow);
+            assert_eq!(p.toys.action.is_some(), allow);
+        }
+    }
+
+    #[test]
+    fn free_balls_bounce_at_the_body_and_pass_behind_the_head() {
+        for behind in [false, true] {
+            let mut p = teaser();
+            let feet = p.last_ground.unwrap();
+            let ball = &mut p.toys.balls[0];
+            ball.pos = feet - vec2(111., ball.radius + if behind { 47. } else { 0. });
+            ball.velocity = vec2(1280., 0.);
+            for _ in 0..10 {
+                p.sample(scene());
+            }
+            let ball = &p.toys.balls[0];
+            if behind {
+                assert!(ball.velocity.x > 0. && ball.pos.x > feet.x);
+            } else {
+                assert!(ball.velocity.x < 0. && ball.pos.x < feet.x);
+            }
+            assert!((feet - p.last_ground.unwrap()).length() < 0.01);
+        }
+    }
+
+    #[test]
     fn a_sleeping_cat_ignores_both_autoplay_and_an_actual_throw() {
         let mut p = player();
         let cfg = &mut p.scene.motion.settings;
@@ -1867,7 +2223,12 @@ mod tests {
             for _ in 0..145 {
                 pet.sample(at(pos, 1));
                 assert!(pet.toys.held().is_some());
-                assert!(pet.toys.action.is_none() && pet.toys.take_invitation().is_none());
+                // A player may hold the ball close enough to invite a
+                // new pounce, but the old delivery must not call again.
+                assert!(
+                    pet.toys.action.is_none_or(|a| a.bubble == 0.)
+                        && pet.toys.take_invitation().is_none()
+                );
             }
         }
     }

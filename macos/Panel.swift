@@ -59,6 +59,18 @@ private final class MiaoRpcHandler: NSObject, WKScriptMessageHandlerWithReply {
             replyHandler(#"{"ok":false,"error":"请求格式错误"}"#, nil)
             return
         }
+        if let data = payload.data(using: .utf8),
+           let request = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           request["cmd"] as? String == "screen_access"
+        {
+            // Only a deliberate press in Settings can request permission.
+            let granted = CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()
+            if !granted, let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                NSWorkspace.shared.open(url)
+            }
+            replyHandler(granted ? #"{"ok":true,"data":true}"# : #"{"ok":true,"data":false}"#, nil)
+            return
+        }
         let outPtr = payload.withCString { miaostep_panel_rpc($0) }
         guard let ptr = outPtr else {
             replyHandler(#"{"ok":false,"error":"内部调用失败"}"#, nil)

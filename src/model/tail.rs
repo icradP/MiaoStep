@@ -8,21 +8,40 @@ use std::f32::consts::TAU;
 pub(super) const SEGMENTS: usize = 16;
 type Curve = [V; SEGMENTS + 1];
 
-// Preserve the actual tap in the image plane. A distant tap is limited
-// to the available length. The z component gives a short stroke room
-// to curl toward the viewer without shortening its projected reach.
-pub(super) fn contact(root: V, target: V, length: f32) -> V {
-    if length <= 0.0001 {
+// The tap is a point along the outgoing stroke, not the endpoint.
+// Blend radial and tangential motion to continue even near full reach.
+pub(super) fn sweep(root: V, body: V, tap: V, length: f32, phase: f32) -> V {
+    if length < 0.001 {
         return V::ZERO;
     }
-    let d = target - root;
-    let along = bound(v(d.x, d.y, 0.), 0.94 * length);
-    let depth = ((0.96 * length).powi(2) - along.length_squared())
+    let d = tap - root;
+    let base = bound(v(d.x, d.y, 0.), length * 0.85);
+    let mut out = v(tap.x - body.x, tap.y - body.y, 0.);
+    if out.length_squared() < 4. {
+        out = base;
+    }
+    let out = out.normalize_or_zero();
+    let side = if out.x.abs() > 0.08 {
+        out.x.signum()
+    } else {
+        d.x.signum()
+    };
+    let across = v(base.y, -base.x, 0.).normalize_or_zero();
+    let across = if across.dot(out) < -0.25 {
+        -across
+    } else {
+        across
+    };
+    let direction = (out * 0.9 + across * 0.78 + v(side * 0.36, 0.24, 0.)).normalize_or_zero();
+    let stroke = smooth((phase - 0.14) / 0.53) - 0.43;
+    let mut path = base + direction * (length * 1.45 * stroke);
+    path.y = (path.y + length * stroke * stroke * 0.45).max(-root.y + 1.);
+    let along = bound(path, 0.95 * length);
+    let depth = ((0.98 * length).powi(2) - along.length_squared())
         .max(0.)
         .sqrt();
-    along + V::Z * depth.min(0.60 * length)
+    along + V::Z * depth.min(0.62 * length)
 }
-
 // Bend the chain into an arc ending at the contact. The half-angle of
 // the arc follows from chord/length = sin(angle)/angle. A closer tap
 // folds the tip back, a farther one uncoils the tail towards the hand.
@@ -64,8 +83,8 @@ pub(super) fn flick(curve: &mut Curve, target: V, phase: f32, axes: [V; 3], behi
         let u = (arc + 0.5 * span) / length;
         arc += span;
         let t = (phase - 0.065 * u).max(0.);
-        let rise = smooth(t / 0.20) * smooth((0.90 - t) / 0.32);
-        let drive = smooth((t - 0.095) / 0.27);
+        let rise = smooth(t / 0.19) * smooth((0.915 - t) / 0.29);
+        let drive = smooth((t - 0.05) / 0.215);
         let angle = lo * (1. - 2. * u);
         let aimed = axis * angle.cos() + pole * angle.sin();
         let wind = v(
@@ -87,10 +106,9 @@ pub(super) fn flick(curve: &mut Curve, target: V, phase: f32, axes: [V; 3], behi
     }
 }
 
-// Briefly tighten the whole arc at contact. Constraining the end
-// point alone would put a kink in the last joint on a near tap.
-pub(super) fn block(curve: &mut Curve, guide: &Curve, phase: f32) {
-    let k = smooth((phase - 0.18) / 0.29) * smooth((0.85 - phase) / 0.28);
+// Follow the swing through contact without pinning the tip in place.
+pub(super) fn follow_through(curve: &mut Curve, guide: &Curve, phase: f32) {
+    let k = 0.74 * smooth((phase - 0.14) / 0.23) * smooth((0.80 - phase) / 0.29);
     let old = *curve;
     for j in 1..=SEGMENTS {
         let link = old[j] - old[j - 1];
@@ -549,15 +567,19 @@ mod tests {
         ] {
             let mut curve = line(-V::Z);
             let base = curve[0];
-            let d = contact(base, base + target, 48.);
+            let before = sweep(base, base, base + target, 48., 0.28);
+            let d = sweep(base, base, base + target, 48., 0.3802);
+            let after = sweep(base, base, base + target, 48., 0.55);
+            assert!((after - before).length() > 9.);
+            assert!((after - before).dot(v(target.x, target.y, 0.)) > 0.);
             flick(&mut curve, d, 0.52, [V::X, V::Y, V::Z], false);
             let tip = curve[SEGMENTS] - base;
             assert!((tip - d).length() < 0.3, "{target:?} {tip:?} {d:?}");
             let aim = Vec2::new(target.x, target.y);
             let reached = Vec2::new(tip.x, tip.y);
             assert!(reached.normalize_or_zero().dot(aim.normalize_or_zero()) > 0.999);
-            if aim.length() < 44. {
-                assert!((aim - reached).length() < 0.1);
+            if aim.length() < 40. {
+                assert!((aim - reached).length() < 0.3);
             }
             assert!(tip.length() <= 48.);
             for pair in curve.windows(2) {

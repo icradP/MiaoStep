@@ -4,7 +4,10 @@
 //! simulation produces a premultiplied bitmap and a pointer-relative origin.
 mod actions;
 pub(crate) mod appearance;
+pub(crate) mod focus;
 mod grab;
+mod handoff;
+mod hit;
 pub(crate) mod layout;
 pub(crate) mod options;
 mod pickup;
@@ -368,6 +371,7 @@ pub(crate) struct Pet {
     pivot: pivot::Pivot,
     ball_approach: grab::Approach,
     pub(crate) toys: toys::World,
+    pub(crate) focus: focus::Focus,
     attached: bool,
     pub(crate) scene: Scene,
     pub(crate) originals: Vec<cat::Cat>,
@@ -381,6 +385,9 @@ pub(crate) struct Pet {
     parked: bool,
     nap: sleep::Nap,
     pickup: pickup::Pickup,
+    handoff: handoff::Handoff,
+    pub(crate) silhouette: hit::Silhouette,
+    parked_press: Option<u32>,
     pub(crate) pixels: Vec<u32>,
     pursuit: Pursuit,
     pounce: pounce::Pounce,
@@ -418,6 +425,7 @@ impl Pet {
             pivot: Default::default(),
             ball_approach: Default::default(),
             toys: Default::default(),
+            focus: Default::default(),
             attached: false,
             originals: scene.cats.clone(),
             tracking: Tracking::default(),
@@ -430,6 +438,9 @@ impl Pet {
             parked: false,
             nap: Default::default(),
             pickup: Default::default(),
+            handoff: Default::default(),
+            silhouette: Default::default(),
+            parked_press: None,
             scene,
             pixels: vec![],
             pursuit: Pursuit::default(),
@@ -458,6 +469,12 @@ impl Pet {
         self.applied_skin = Some(self.scene.current());
         self.originals.clone_from(&self.scene.cats);
         true
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn parked_ground(&self) -> Option<Vec2> {
+        self.last_ground
+            .filter(|_| !self.scene.motion.settings.follow_enabled)
     }
 
     // A new Windows DPI changes the coordinate system, even far from the
@@ -493,8 +510,12 @@ impl Pet {
     pub(crate) fn reset_tracking(&mut self) {
         self.pointer.reset();
         self.toys.reset_tracking();
+        self.focus = Default::default();
         self.pivot = Default::default();
         self.pickup = Default::default();
+        self.handoff = Default::default();
+        self.silhouette = Default::default();
+        self.parked_press = None;
         self.ball_approach = Default::default();
         self.pursuit = Pursuit::default();
         self.pounce = pounce::Pounce::default();
@@ -568,6 +589,8 @@ impl Pet {
             true,
             false,
         );
+        self.silhouette
+            .update(&self.pixels, input.points, &scene.motion.settings);
         scene.render.shade(&mut self.pixels, (0, 0), |_, _| true);
         let foot = vec2(95., 126.) * scale;
         let origin = if self.attached {
@@ -637,29 +660,37 @@ impl Pet {
         }
         let pointer = vec2(input.x, input.y);
         let foot = vec2(95., 126.) * (input.points / 190.);
-        self.pickup_input(input);
-        self.nap_input(input);
+        // The original hit owns the drag. Crossing another sprite during
+        // a press cannot transfer it between the desktop, cat and balls.
+        if !pinned || input.buttons == 0 {
+            self.parked_press = None;
+        } else if self.parked_press.is_none() {
+            self.parked_press = Some(self.parked_hit(pointer));
+        }
+        let on_cat = self.parked_press == Some(1);
+        self.pickup_input(input, on_cat);
+        self.nap_input(input, on_cat);
         self.toys.perceive(&self.scene, self.pickup.active());
         if input.paint != 0
             && let Some(request) = crate::panel::take_toy_request()
         {
             self.toys.request(request);
         }
-        if !self.pickup.armed() {
-            self.toys.update(
-                &self.scene.motion.settings,
-                if self.pickup.active() {
-                    Input {
-                        buttons: 0,
-                        ..input
-                    }
-                } else {
-                    input
-                },
-                self.last_ground.unwrap_or(pointer),
-                self.scene.motion.heading(),
-            );
-        }
+        // A tentative pickup is not a pause. Keep the play clock and
+        // current footing until a deliberate long press takes ownership.
+        self.toys.update(
+            &self.scene.motion.settings,
+            if self.pickup.active() || matches!(self.parked_press, Some(0 | 1)) {
+                Input {
+                    buttons: 0,
+                    ..input
+                }
+            } else {
+                input
+            },
+            self.last_ground.unwrap_or(pointer),
+            self.scene.motion.heading(),
+        );
         let play = self.toys.action;
         if input.paint != 0 && self.scene.motion.settings.yarn() {
             let cfg = &self.scene.motion.settings;
@@ -697,25 +728,42 @@ impl Pet {
             }
             // Resolve the actual pinned canvas first. Gaze uses this
             // origin, including screen clipping, never the idle hotspot.
-            let at = self
+            let goal = self
                 .pickup
                 .ground()
                 .or_else(|| play.map(|a| a.ground))
                 .or(self.last_ground)
-                .unwrap_or(pointer)
-                - pointer
-                - foot;
+                .unwrap_or(pointer);
+            let ground = if pinned {
+                self.handoff.place(
+                    self.last_ground,
+                    goal,
+                    play.is_some() && !self.toys.settling(),
+                    self.pickup.active() || self.toys.committed(),
+                    self.toys.epoch,
+                    input.points,
+                    input.dt,
+                )
+            } else {
+                goal
+            };
+            let at = ground - pointer - foot;
             let mut stable = Placement::default();
-            if let Some(action) = play {
+            let room = play.map_or(Vec2::ZERO, |a| a.clearance());
+            let room = if pinned {
+                self.handoff.room(room)
+            } else {
+                room
+            };
+            if room != Vec2::ZERO {
                 let (start, end) = stable.reserve();
-                let room = action.clearance();
                 stable.margins = Some((start + room, end + vec2(room.x, 0.)));
             }
             let area = self.displays.body(input, at, &stable);
             let pos = stable.predict(area, at);
             let delta = pos + foot;
             let fixed = pointer + delta;
-            let top = self.displays.pointer(input).top;
+            let gaze = self.parked_target(input, fixed, pos);
             self.scene.motion.primary_offsets(None, None);
             self.scene.motion.primary_peaks(0., 0.);
             let mut frame = self.render_sample(
@@ -733,7 +781,7 @@ impl Pet {
                     peak: 0.,
                     ..input
                 },
-                Some((play.map_or(pointer, |a| a.look) - pointer - pos, top)),
+                Some(gaze),
             );
             frame.x = pos.x;
             frame.y = pos.y;
@@ -746,6 +794,7 @@ impl Pet {
         };
         if frame.pixels != 0 {
             if self.toys.moving()
+                || self.handoff.active()
                 || self.pickup.armed()
                 || self.pickup.active()
                 || self.scene.render.sleep_flick.is_some()
@@ -771,6 +820,13 @@ impl Pet {
             }
             // Fading cannot affect the measured silhouette or grip.
             appearance::fade(&mut self.pixels, self.scene.motion.settings.pet_opacity);
+            self.toys.depth(
+                &mut self.pixels,
+                frame.pixels as usize,
+                pointer + vec2(frame.x, frame.y) + foot,
+                input.points,
+                &self.scene.render,
+            );
             // Keep the pointer visible even on a translucent pet.
             let cfg = &self.scene.motion.settings;
             let grasp = cfg.yarn_collision
@@ -790,7 +846,7 @@ impl Pet {
         frame
     }
 
-    fn render_sample(&mut self, mut input: Input, parked_gaze: Option<(Vec2, f32)>) -> Frame {
+    fn render_sample(&mut self, mut input: Input, parked_gaze: Option<focus::Aim>) -> Frame {
         let clean = |v: f32, default: f32| if v.is_finite() { v } else { default };
         input.dt = clean(input.dt, 1. / 60.);
         input.x = clean(input.x, 0.);
@@ -917,6 +973,11 @@ impl Pet {
                 ..Default::default()
             };
             self.scene.motion.attend_to_toy(yaw);
+            (Vec2::ZERO, Vec2::ZERO)
+        } else if self.parked {
+            // Settling and clipping are already in world space. Feeding
+            // those deltas back to the gait would start another turn.
+            self.pursuit.previous = Some(point);
             (Vec2::ZERO, Vec2::ZERO)
         } else if holding_fall {
             self.pursuit.destination = None;
@@ -1277,18 +1338,21 @@ impl Pet {
             target.max(scene.render.squint - dt * 8.).min(lid_limit)
         };
         if scene.motion.settings.gaze_enabled {
-            if let Some((aim, edge)) = parked_gaze {
-                let weight = if self.pickup.active() {
-                    0.18
+            if let Some(aim) = parked_gaze {
+                let weight = if !aim.active {
+                    0.
                 } else if self.toys.action.is_some() {
                     1. - fx.sleep
                 } else {
                     attention * scene.motion.parked_attention()
                 };
-                scene
-                    .render
-                    .gaze
-                    .track(aim * density, edge.max(0.) * density, dt, weight, true);
+                scene.render.gaze.track(
+                    aim.point * density,
+                    aim.edge.max(0.) * density,
+                    dt,
+                    weight,
+                    true,
+                );
             } else {
                 scene.render.gaze.track(
                     cursor + (focus + self.pointer.center) * density,
@@ -1357,9 +1421,17 @@ impl Pet {
                 step.reach(hit);
             }
         }
+        if self.parked {
+            self.handoff
+                .render(&mut state.0, &mut state.1, &mut scene.render, n as f32);
+        }
         self.pickup
             .draw(&mut state.0, &mut state.1, &mut scene.render);
-        scene.paint_frame_into(&mut self.pixels, state, n as usize);
+        scene.paint_body_into(&mut self.pixels, state, n as usize);
+        // Capture the body before letters, captions, shadows and the cursor.
+        self.silhouette
+            .update(&self.pixels, input.points, &scene.motion.settings);
+        scene.paint_overlays(&mut self.pixels, n as usize);
         self.toys
             .paint_impact(&mut self.pixels, n as usize, &scene.render);
         if let Some(portal) = self.portal.as_ref().or(self.toys.portal.as_ref()) {

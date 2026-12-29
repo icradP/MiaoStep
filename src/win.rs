@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! The desktop pet uses click-through layers. Attached mode instead puts
-//! the entire composition in a system cursor with its true mouse hotspot.
+//! The desktop art stays click-through. In parked mode, alpha masks own
+//! clicks on the cat and balls. Attached mode uses a native cursor.
 //! --smoke never installs any cursor.
 // The old cursor-bitmap placement fixtures remain available to the
 // historical Win32 validation suite only. Live animation uses desktop::Pet.
@@ -11,7 +11,9 @@ mod caption;
 #[cfg(test)]
 mod composite;
 pub(crate) mod desktop;
+mod focus;
 mod glyph;
+mod hit;
 mod hotkeys;
 mod output;
 pub(crate) mod panel_host;
@@ -1163,8 +1165,28 @@ impl Drop for Canvas {
 
 unsafe extern "system" fn pet_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
-        WM_NCHITTEST => HTTRANSPARENT as isize,
+        WM_NCHITTEST => {
+            if unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32 & WS_EX_TRANSPARENT == 0 {
+                HTCLIENT as isize
+            } else {
+                HTTRANSPARENT as isize
+            }
+        }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            unsafe {
+                SetCapture(h);
+            }
+            0
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+            if w & 0x13 == 0 && unsafe { GetCapture() } == h {
+                unsafe {
+                    ReleaseCapture();
+                }
+            }
+            0
+        }
         WM_ERASEBKGND => 1,
         _ => unsafe { DefWindowProcW(h, m, w, l) },
     }
@@ -1173,6 +1195,7 @@ unsafe extern "system" fn pet_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRE
 // desktop-wide bitmap spanning the gap between distant displays.
 #[derive(Default)]
 struct Overlays {
+    targets: hit::Targets,
     main: Option<Pet>,
     entry: Option<Pet>,
     marker: Option<Pet>,
@@ -1181,6 +1204,7 @@ struct Overlays {
 
 impl Overlays {
     fn hide(&mut self) {
+        self.targets.clear();
         for (toy, _) in &mut self.toys {
             toy.hide();
         }
@@ -1273,6 +1297,9 @@ struct Pet {
 }
 impl Pet {
     fn new(n: usize) -> Result<Self, String> {
+        Self::window(n, false)
+    }
+    fn window(n: usize, interactive: bool) -> Result<Self, String> {
         let canvas = Canvas::new(n)?;
         unsafe {
             let inst = GetModuleHandleW(null());
@@ -1286,7 +1313,10 @@ impl Pet {
                 return Err(error());
             }
             let h = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                WS_EX_LAYERED
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TOOLWINDOW
+                    | if interactive { 0 } else { WS_EX_TRANSPARENT },
                 PET_CLASS,
                 w!("MiaoStep Pet"),
                 WS_POPUP,
@@ -2102,6 +2132,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
         }
         let result = (|| -> Result<(), String> {
             let mut engine = desktop::live();
+            let mut next_glance = Instant::now();
             crate::updates::start(|_| UPDATE_NOTICE.store(true, std::sync::atomic::Ordering::Release));
             let mut frames = CursorFrames::default();
             let mut coordinate_dpi = 0;
@@ -2393,7 +2424,16 @@ pub fn run(smoke: bool) -> Result<(), String> {
                 };
                 let pt = info.ptScreenPos;
                 let active_role = role(info.hCursor);
-                let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+                // A pointer crossing a DPI boundary must not rescale or
+                // reset a stationary pet's toys, gaze or current chase.
+                let anchor = engine
+                    .parked_ground()
+                    .filter(|_| coordinate_dpi != 0)
+                    .map_or(pt, |p| POINT {
+                        x: (p.x * coordinate_dpi as f32 / 96.).round() as i32,
+                        y: (p.y * coordinate_dpi as f32 / 96.).round() as i32,
+                    });
+                let mon = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
                 let Ok((display, refreshed)) = displays.desktop(mon, now) else {
                     pet.hide();
                     displays.0.clear();
@@ -2461,11 +2501,11 @@ pub fn run(smoke: bool) -> Result<(), String> {
                 };
                 prev = Some(pt);
                 last = now;
-                if repressed != 0 {
+                if repressed != 0 && engine.scene.motion.settings.follow_enabled {
                     engine.scene.motion.repress(repressed);
                 }
                 let points = engine.canvas_points(display.short_edge(), dt);
-                let mut screen = displays.connected(display, pt, points as usize);
+                let mut screen = displays.connected(display, anchor, points as usize);
                 if attached {
                     screen.n = screen.n.min(256);
                 }
@@ -2482,6 +2522,13 @@ pub fn run(smoke: bool) -> Result<(), String> {
                 input.buttons = buttons;
                 input.wheel = wheel;
                 let frame = engine.sample(input);
+                if engine.check_screen_access() {
+                    engine.focus.access(true);
+                }
+                if frame.pixels != 0 && now >= next_glance && engine.focus.wanted().is_some() {
+                    next_glance = now + Duration::from_millis(200);
+                    focus::observe(&mut engine.focus, input.scale);
+                }
                 if frame.pixels != 0
                     && let Some(wav) = engine.toys.take_invitation()
                 {
@@ -2498,6 +2545,9 @@ pub fn run(smoke: bool) -> Result<(), String> {
                     PlaySoundW(wav.as_ptr(), std::ptr::null_mut(), 0x04 | 0x02 | 0x01);
                 }
                 pet.show_toys(&engine, input.scale)?;
+                if engine.scene.motion.settings.follow_enabled {
+                    pet.targets.clear();
+                }
                 if attached && let Some(id) = active_role {
                     match frames.present_attached(&mut arrow, id, &mut engine, &input, &frame, now)
                     {
@@ -2523,6 +2573,10 @@ pub fn run(smoke: bool) -> Result<(), String> {
                 );
                 let position = place.present(&engine, &screen, pt, &input, &frame);
                 let trail = desktop::portal_layer(&engine, pt, &input);
+                if !engine.scene.motion.settings.follow_enabled {
+                    pet.targets
+                        .present(&engine, position, screen.n, input.scale)?;
+                }
                 if pet.draw(position, &engine.pixels, screen.n, trail).is_err() {
                     pet.hide();
                     prev = None;

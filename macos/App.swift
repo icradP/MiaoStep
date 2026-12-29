@@ -145,6 +145,7 @@ final class PetSurface {
         panel.backgroundColor = .clear
         panel.hasShadow = false
         panel.ignoresMouseEvents = true
+        panel.acceptsMouseMovedEvents = true
         panel.hidesOnDeactivate = false
         panel.isMovable = false
         panel.level = .statusBar
@@ -190,6 +191,10 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
     private static let sizes = [("随屏幕自动缩放", 0), ("迷你 (64)", 64), ("精巧 (88)", 88),
                                 ("紧凑 (112)", 112), ("小 (152)", 152), ("中 (190)", 190), ("大 (224)", 224)]
     private let input = Input()
+    private let focus = ScreenFocus()
+    private weak var interactivePanel: PetPanel?
+    private var interiors: [PetPanel] = []
+    private var boxes = [MiaoDisplay](repeating: MiaoDisplay(), count: 26)
     private var panelWindow: PanelWindow?
     private let shortcuts = NSMenu()
     private let sizesMenu = NSMenu()
@@ -266,6 +271,7 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
             name: NSWorkspace.screensDidWakeNotification, object: nil)
 
         applyLaunchArguments()
+        input.hover = { [weak self] point in self?.routeClick(at: point) }
         hotkeys.onCommand = { [weak self] action in self?.runCommand(action) }
         syncControls()
         if CommandLine.arguments.contains("--settings") || CommandLine.arguments.contains("--panel") {
@@ -295,9 +301,73 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillResignActive(_ notification: Notification) { releaseCursor() }
-    func applicationWillTerminate(_ notification: Notification) { releaseCursor() }
+    func applicationWillTerminate(_ notification: Notification) {
+        focus.stop()
+        releaseCursor()
+    }
+
+    // Keep nonactivating interiors under the art. A rapid down event can
+    // arrive before the window server applies the first hover hit test.
+    private func updateInteriors() {
+        let count = boxes.withUnsafeMutableBufferPointer { miaostep_hit_boxes($0.baseAddress, $0.count) }
+        while interiors.count > count { interiors.removeLast().orderOut(nil) }
+        for index in 0..<count {
+            let box = boxes[index]
+            let x = CGFloat(box.left).rounded(.up), y = CGFloat(-box.bottom).rounded(.up)
+            let frame = NSRect(x: x, y: y, width: CGFloat(box.right).rounded(.down) - x,
+                               height: CGFloat(-box.top).rounded(.down) - y)
+            if index == interiors.count {
+                let panel = PetPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                                     backing: .buffered, defer: false)
+                panel.isOpaque = false
+                // A fully clear panel is skipped by the window server.
+                panel.backgroundColor = NSColor.black.withAlphaComponent(1.0 / 255.0)
+                panel.hasShadow = false
+                panel.hidesOnDeactivate = false
+                panel.isMovable = false
+                panel.acceptsMouseMovedEvents = true
+                panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+                panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue - 2)
+                panel.animationBehavior = .none
+                interiors.append(panel)
+            }
+            let panel = interiors[index]
+            if frame.isEmpty { panel.orderOut(nil); continue }
+            if panel.frame != frame { panel.setFrame(frame, display: false) }
+            if !panel.isVisible { panel.orderFrontRegardless() }
+        }
+    }
+
+    private func routeClick(at point: NSPoint) {
+        guard !followEnabled, petVisible else { setInteractive(nil); return }
+        // A press owns its window until release, even outside its bounds.
+        guard input.captured == 0 else { return }
+        let hit = Int(miaostep_parked_hit(Float(point.x), -Float(point.y)))
+        let group: [PetSurface]
+        if hit == 1 {
+            group = surfaces
+        } else if hit >= 2 && hit - 2 < toySurfaces.count {
+            group = toySurfaces[hit - 2]
+        } else {
+            setInteractive(nil)
+            return
+        }
+        let surface = group.first { $0.panel.isVisible && $0.panel.frame.contains(point) }
+        setInteractive(surface?.panel)
+    }
+
+    private func setInteractive(_ next: PetPanel?) {
+        guard interactivePanel !== next else { return }
+        interactivePanel?.ignoresMouseEvents = true
+        next?.ignoresMouseEvents = false
+        interactivePanel = next
+    }
 
     private func hideSurfaces() {
+        setInteractive(nil)
+        interiors.forEach { $0.orderOut(nil) }
+        interiors.removeAll()
+        focus.stop()
         releaseCursor()
         for group in toySurfaces { group.forEach { $0.hide() } }
         toyRevisions = Array(repeating: 0, count: toySurfaces.count)
@@ -348,6 +418,12 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
 
     private func syncControls() {
         followEnabled = miaostep_follow_enabled() != 0
+        input.parked = !followEnabled
+        if followEnabled {
+            setInteractive(nil)
+            interiors.forEach { $0.orderOut(nil) }
+            interiors.removeAll()
+        }
         petVisible = miaostep_pet_visible() != 0
         hotkeys.refresh()
         rebuildShortcuts()
@@ -513,7 +589,11 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
         {
             return
         }
-        guard let screen = screenContaining(point, in: screens) ?? screens.first else {
+        // Keep the animation clock and backing scale on the pet's display
+        // when an unrelated pointer crosses onto another desktop.
+        let anchor = !followEnabled && !lastBounds.isEmpty
+            ? NSPoint(x: lastBounds.midX, y: lastBounds.midY) : point
+        guard let screen = screenContaining(anchor, in: screens) ?? screens.first else {
             return
         }
         if screen !== display || link == nil {
@@ -530,8 +610,10 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
         for other in screens where other.frame.intersects(lastBounds) || other.frame.intersects(entryBounds) {
             scale = max(scale, other.backingScaleFactor)
         }
-        let frame = input.sample(at: point, time: now, buttons: buttons,
+        let accepted = followEnabled ? buttons : buttons & input.captured
+        let frame = input.sample(at: point, time: now, buttons: accepted,
                                  screen: screen, volume: volume, renderScale: scale)
+        focus.update(screens, now: now)
         lastPoint = point
         lastButtons = buttons
         lastDraw = now
@@ -636,7 +718,9 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
             markerSurfaces.forEach { $0.hide() }
         }
         lastBounds = present(pixels, frame.x, frame.y, on: surfaces, count: n, extent: width, primary: true)
+        if !followEnabled { updateInteriors() }
         CATransaction.commit()
+        if !followEnabled { routeClick(at: point) }
     }
 }
 

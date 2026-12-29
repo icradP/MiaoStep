@@ -135,7 +135,7 @@ impl Carry {
 }
 
 impl Pet {
-    pub(super) fn pickup_input(&mut self, i: Input) {
+    pub(super) fn pickup_input(&mut self, i: Input, on_cat: bool) {
         let cfg = &self.scene.motion.settings;
         let down = i.buttons & 1 != 0;
         if !self.parked || !cfg.pickup || !cfg.actions_enabled || !cfg.pet_visible {
@@ -147,30 +147,23 @@ impl Pet {
         }
         let point = vec2(i.x, i.y);
         let n = i.points.max(1.);
-        let can_start = self.portal_layer().is_none();
+        let can_start = self.portal_layer().is_none() && !self.toys.committed();
         let lift = &mut self.pickup;
         let fresh = down && !lift.down;
         lift.down = down;
         if fresh
+            && on_cat
             && lift.carry.is_none()
             && self.toys.held().is_none()
             && can_start
             && let Some(ground) = self.last_ground
         {
             let at = (point - ground) / n;
-            let over_ball = self
-                .toys
-                .balls
-                .iter()
-                .any(|b| (point - b.pos + vec2(0., b.lift)).length() < b.radius + 3.);
             let head = self.scene.render.head_pos;
             let head = vec2(head.0, head.1) / (self.pixels.len().isqrt().max(1) as f32)
                 - vec2(0.5, 126. / 190.);
             let body = at.x.abs() < 0.18 && (-0.26..=0.035).contains(&at.y);
-            if !over_ball
-                && (body || (at - head).length() < 0.16)
-                && super::sleep::hit(&self.pixels, at, cfg.pet_opacity)
-            {
+            if body || (at - head).length() < 0.16 {
                 lift.armed = Some((ground, 0.));
             }
         }
@@ -184,15 +177,16 @@ impl Pet {
             if !fresh {
                 *held += dt;
             }
-            if *held >= cfg.pickup_delay {
+            if *held >= cfg.pickup_delay && can_start {
                 let (source, yaw, signature) =
                     lift.last_pose
                         .unwrap_or((pose::stand(), self.scene.motion.heading(), 0.));
+                let start = self.last_ground.unwrap_or(*ground);
                 lift.carry = Some(Carry {
-                    start: *ground,
+                    start,
                     point,
                     previous: point,
-                    ground: *ground,
+                    ground: start,
                     source,
                     signature,
                     initial_yaw: yaw,
@@ -317,7 +311,11 @@ mod tests {
                     p.scene.motion.settings.toys_enabled = true;
                     p.scene.motion.settings.toy_count = 1;
                     p.sample(sample(head, false, 0));
-                    p.toys.balls[0].pos = head;
+                    // A raised ball can cover the face while its floor
+                    // contact is in front of the cat.
+                    let feet = p.last_ground.unwrap();
+                    p.toys.balls[0].pos = vec2(head.x, feet.y);
+                    p.toys.balls[0].lift = feet.y - head.y;
                 }
                 _ => {}
             }

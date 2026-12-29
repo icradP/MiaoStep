@@ -102,6 +102,7 @@ fn appkit() {
             "-import-objc-header",
             "macos/bridge.h",
             "macos/App.swift",
+            "macos/Focus.swift",
             "macos/Input.swift",
             "macos/Hotkeys.swift",
             "macos/Panel.swift",
@@ -122,5 +123,7 @@ fn appkit() {
     println!("cargo:rustc-link-arg-bin=MiaoStep={}", object.display());
     println!("cargo:rustc-link-arg-bin=MiaoStep=-framework");
     println!("cargo:rustc-link-arg-bin=MiaoStep=WebKit");
+    println!("cargo:rustc-link-arg-bin=MiaoStep=-framework");
+    println!("cargo:rustc-link-arg-bin=MiaoStep=ScreenCaptureKit");
     println!("cargo:rustc-link-arg-bin=MiaoStep=-Wl,-rpath,/usr/lib/swift");
 }

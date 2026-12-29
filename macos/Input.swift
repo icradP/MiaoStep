@@ -96,6 +96,12 @@ final class Input {
     private var press: NSPoint?
     private var peak: CGFloat = 0
     private var token: Any?
+    private var local: Any?
+    var parked = false {
+        didSet { if parked != oldValue { captured = 0 } }
+    }
+    private(set) var captured: UInt8 = 0
+    var hover: ((NSPoint) -> Void)?
     private var lastTime = 0.0
     private var buttons: UInt8 = 0
     var loading = false
@@ -104,21 +110,46 @@ final class Input {
 
     func start() {
         stop()
-        buttons = UInt8(NSEvent.pressedMouseButtons & 7)
+        buttons = parked ? 0 : UInt8(NSEvent.pressedMouseButtons & 7)
         lastTime = ProcessInfo.processInfo.systemUptime - 1.0 / 60
         activity = true
         let mask: NSEvent.EventTypeMask = [
             .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
             .otherMouseDown, .otherMouseUp, .leftMouseDragged, .rightMouseDragged,
-            .otherMouseDragged, .scrollWheel,
+            .otherMouseDragged, .scrollWheel, .mouseMoved,
         ]
         token = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
-            self?.receive(event)
+            guard let self else { return }
+            if event.type == .mouseMoved {
+                if self.parked { self.hover?(event.locationInWindow) }
+            } else if !self.parked || self.captured != 0 {
+                self.receive(event)
+            }
+        }
+        // Global monitoring excludes events delivered to our own windows.
+        // Consume only a press on a pet surface and its matching drag/up.
+        local = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            guard let self, self.parked else { return event }
+            if event.type == .mouseMoved {
+                self.hover?(NSEvent.mouseLocation)
+                return event
+            }
+            guard event.type != .scrollWheel, event.buttonNumber <= 2 else { return event }
+            let bit = UInt8(1 << event.buttonNumber)
+            guard event.window is PetPanel || self.captured & bit != 0 else { return event }
+            if [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(event.type) {
+                self.captured |= bit
+            }
+            self.receive(event)
+            return nil
         }
     }
 
     func stop() {
         if let token { NSEvent.removeMonitor(token) }
+        if let local { NSEvent.removeMonitor(local) }
+        local = nil
+        captured = 0
         token = nil
         press = nil
         lastOutput = nil
@@ -157,6 +188,8 @@ final class Input {
             || event.buttonNumber > 2 { return }
         let bit = UInt8(1 << event.buttonNumber)
         let down = [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(event.type)
+        if parked && captured & bit == 0 { return }
+        if !down { captured &= ~bit }
         let updated = down ? buttons | bit : buttons & ~bit
         guard updated != buttons else { return }
         _ = sample(at: point, time: max(lastTime, event.timestamp), buttons: updated, screen: nil)
@@ -226,6 +259,7 @@ final class Input {
         if next == 0 { press = nil }
         peak = 0
         buttons = next
+        if screen != nil { captured &= next }
         if let screen {
             input.paint = 1
             input.scale = Float(renderScale ?? screen.backingScaleFactor)
