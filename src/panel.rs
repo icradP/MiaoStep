@@ -1929,6 +1929,10 @@ mod tests {
         let (_, right) = handle_binary_get("/api/stage/frame?index=0&x=100").unwrap();
         assert_eq!(left.len(), 448 * 448 * 4);
         assert!(left != right);
+        let (_, next_cycle) = handle_binary_get("/api/stage/frame?index=0&x=100&tick=210").unwrap();
+        assert!(right == next_cycle);
+        let (_, blink) = handle_binary_get("/api/stage/frame?index=0&x=100&tick=180").unwrap();
+        assert!(right != blink);
         assert!(handle_binary_get("/api/stage/frame?index=0&action=unknown").is_none());
         assert!(handle_binary_get("/api/stage/frame?index=99999").is_none());
     }

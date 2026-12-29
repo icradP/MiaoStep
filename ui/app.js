@@ -3527,7 +3527,12 @@
   const stage = {
     skin: -1, key: '', action: null, start: 0, deadline: 0, last: 0,
     x: 0, y: 0, targetX: 0, targetY: 0, busy: false, request: 0,
+    idle: null,
   };
+  // One 3.5 s cycle, sampled at 8 fps. Retain only the current gaze and
+  // skin. Pointer tracking and one-shot actions always use live poses.
+  const IDLE_FRAMES = 28;
+  const IDLE_TICKS = 210;
 
   function stageURL(index, action, tick, x, y, small) {
     return '/api/stage/frame?' + new URLSearchParams({
@@ -3580,6 +3585,7 @@
     const key=index+':'+state.settings.skin+':'+state.skinRev;
     if (key===stage.key) return;
     stage.key=key;
+    stage.idle=null;
     stage.skin=index;
     stage.action=null;
     stage.request++;
@@ -3606,7 +3612,7 @@
         || (!force && document.hidden)) return;
     const elapsed=now-stage.last;
     const following=Math.abs(stage.targetX-stage.x)+Math.abs(stage.targetY-stage.y)>0.8;
-    if (!force && elapsed < (stage.action||following ? 40 : 120)) return;
+    if (!force && elapsed < (stage.action||following ? 40 : 100)) return;
     if (!force && !stage.action && !following && matchMedia('(prefers-reduced-motion: reduce)').matches) return;
     if (stage.action && now >= stage.deadline) {
       stage.action=null;
@@ -3616,12 +3622,24 @@
     const k=1-Math.exp(-Math.min(elapsed,80)/95);
     stage.x+=(stage.targetX-stage.x)*k;stage.y+=(stage.targetY-stage.y)*k;
     const action=stage.action?.[0]||'sit';
-    const tick=Math.floor((stage.action ? now-stage.start : now)*0.06);
+    const x = Math.round(following ? stage.x : stage.targetX);
+    const y = Math.round(following ? stage.y : stage.targetY);
+    let tick = Math.floor((stage.action ? now-stage.start : now)*0.06);
+    let idle = null;
+    if (!stage.action && !following) {
+      if (stage.idle?.x !== x || stage.idle.y !== y) {
+        stage.idle = {x, y, frames:new Map()};
+      }
+      idle = stage.idle;
+      const frame = Math.floor(now * 0.008) % IDLE_FRAMES;
+      tick = Math.round(frame * IDLE_TICKS / IDLE_FRAMES);
+    }
     const request=stage.request;
     stage.busy=true;
     try {
-      const data=await fetchRgba(stageURL(stage.skin,action,tick,stage.x,stage.y,false));
+      const data=idle?.frames.get(tick) ?? await fetchRgba(stageURL(stage.skin,action,tick,x,y,false));
       if (request===stage.request) {
+        if (idle && data.byteLength===448*448*4) idle.frames.set(tick,data);
         paintRgbaCanvas($('heroCat'),data,448);
         $('stage').dataset.pose=action;
       }
@@ -3644,7 +3662,8 @@
     if (Math.abs(e.deltaY)>0.25 && stage.action?.[0]!=='roll') runStage(STAGE_ACTIONS[2]);
   },{passive:true});
   document.addEventListener('visibilitychange',()=>{
-    if (!document.hidden) drawStage(performance.now(),true);
+    if (document.hidden) stage.idle=null;
+    else drawStage(performance.now(),true);
   });
 
   const tabGroup = {pointer:'pointer',follow:'pointer',click:'pointer',yarn:'pointer',
@@ -3781,6 +3800,7 @@
 
   function renderChrome(){
     const wide=widePages.includes(state.page) && !state.search;
+    if (wide) stage.idle=null;
     const group=tabGroup[state.page];
     $('app').classList.toggle('wide',wide);
     $('app').dataset.view=state.page;

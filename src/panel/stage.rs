@@ -23,7 +23,10 @@ pub(super) fn frame(
     small: bool,
 ) -> Option<Vec<u8>> {
     let n = if small { ICON } else { SIZE };
-    let t = tick.rem_euclid(36000) as f32 / 60.;
+    // Match the 3.5-second resting loop in the settings window. Its last
+    // frame must flow back into the first without a jump in head or tail.
+    let period = if action == "sit" { 210 } else { 36000 };
+    let t = tick.rem_euclid(period) as f32 / 60.;
     let aim = vec2(
         x.clamp(-100, 100) as f32 / 100.,
         y.clamp(-100, 100) as f32 / 100.,
@@ -42,19 +45,20 @@ pub(super) fn frame(
                 pose::sit(1.)
             };
             if action == "sit" {
+                let phase = TAU * t / 3.5;
                 yaw = -0.35;
                 p.head_yaw += 0.64 + 0.54 * aim.x;
                 p.head_pitch += -0.17 + 0.20 * aim.y;
-                p.head_roll += 0.072 + 0.035 * (1.65 * t).sin();
-                p.head.y += 0.8 * (2.2 * t).sin();
+                p.head_roll += 0.072 + 0.035 * phase.sin();
+                p.head.y += 0.8 * phase.sin();
                 p.look = vec2(0.38 + 0.55 * aim.x, -0.31 + 0.56 * aim.y);
-                p.eye_open *= smooth(((t % 4.2) - 3.55).abs() / 0.105);
-                p.ear_pitch[0] += 0.25 * smooth(1. - ((t % 6.) - 2.4).abs() / 0.17);
+                p.eye_open *= smooth((t - 3.).abs() / 0.105);
+                p.ear_pitch[0] += 0.25 * smooth(1. - (t - 2.37).abs() / 0.17);
                 if cat.style != Style::Columbia {
                     p.tail_side = 1.04;
-                    p.tail_curl_side = 1.24 + 0.21 * (t * 2.).sin();
+                    p.tail_curl_side = 1.24 + 0.21 * phase.sin();
                     p.tail_lift = -0.37;
-                    p.tail_curl_up = 0.57 + 0.12 * (t * 1.95).cos();
+                    p.tail_curl_up = 0.57 + 0.12 * phase.cos();
                 }
             }
             p
