@@ -1118,6 +1118,9 @@
         '鼠标跟随与追赶',
         [
           desktopToggles()[0],
+          sliderRow('pickup_delay','长按提起小猫',0.12,1.2,0.05,'秒',{
+            toggleKey:'pickup',hint:'暂停跟随后，按住猫身再拖动，松手落地。点击会穿透，建议在桌面空白处操作。'
+          }),
           sliderRow('follow_speed', '跟随移动速度', 0.4, 2.0, 0.05, '倍'),
           selectRow(
             'follow_position',
@@ -3052,6 +3055,7 @@
       sliderRow('toy_push_weight','推着球走',0,100,1,'权重',{integer:true,toggleKey:'toy_push'}),
       toggleRow('toy_push_loop','连续推球','双爪贴着球往返。关闭后只推一段。',renderCurrentPage),
       ...(s.toy_push_loop ? [
+        selectRow('toy_push_route','推球路线',[['随机换路线',0],['自由弧线',1],['绕圈',2],['S 形',3]],'转弯时也会贴着球推，到屏幕边缘会向内绕。'),
         toggleRow('toy_push_forever','一直推球','抓住球、安排其他玩法或恢复跟随即可结束。',renderCurrentPage),
         ...(!s.toy_push_forever ? [sliderRow('toy_push_seconds','每轮连续推多久',3,180,1,'秒',{integer:true})] : []),
         sliderRow('toy_reverse_chance','原路折返概率',0,100,1,'%',{
@@ -3141,6 +3145,8 @@
         invitation.push(row);
       }
       invitation.push(
+        selectRow('toy_wait_pose','等你接球时',[['随机换姿势',0],['站着待机',1],['坐下',2],['趴下',3]],
+          '沿用坐下和趴下的动作开关。等待时会继续观察鼠标。'),
         sliderRow('toy_wait_s','每次等你多久',1,30,0.5,'秒'),
         sliderRow('toy_tries','最多邀请几次',1,5,1,'次',{integer:true}),
         toggleRow('toy_fallback','没人接球就自己玩','暂停跟随并开启「小猫自己玩」时，先独自玩一轮，再恢复随机选择。')

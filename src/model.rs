@@ -1212,33 +1212,46 @@ impl Renderer {
             start = next;
         }
         let rest = resting.max(shape.loaf).max(smooth((20. - hip.y) / 7.));
+        let mut blocking = None;
         if let Some((offset, phase)) = self.sleep_flick {
             self.tail.swishing();
-            // Rotate the screen-space pat back into the actual hip frame.
-            let delta = v(
-                offset.x / zoom,
-                -offset.y / zoom + 6.,
-                head.o.z + cat.head[2],
-            ) - world(origin);
-            tail::flick(
-                &mut curve,
-                delta,
-                phase,
-                [rotation(V::X), rotation(V::Y), rotation(V::Z)],
-                columbia,
-            );
+            let target = v(offset.x / zoom, -offset.y / zoom, head.o.z);
+            let reach = curve
+                .windows(2)
+                .map(|pair| (pair[1] - pair[0]).length())
+                .sum();
+            let delta = tail::contact(world(origin), target, reach);
+            let axes = [rotation(V::X), rotation(V::Y), rotation(V::Z)];
+            tail::flick(&mut curve, delta, phase, axes, columbia);
+            blocking = Some((curve, phase));
         }
         self.tail
             .follow(&mut curve, yaw, tuck, rest, [root, tip], self.lift);
+        if let Some((guide, phase)) = blocking {
+            tail::block(&mut curve, &guide, phase);
+        }
         if let Some(pass) = passage
             && pass.thread > 0.
         {
             tail::thread(&mut curve, pass.pitch, pass.thread, pass.release);
         }
         let knots = curve.map(world);
+        let mut visible = knots;
+        if let Some((_, phase)) = self.sleep_flick {
+            // Drape the visible stroke over the fur in the depth buffer.
+            // Keep the solved centreline and its ground shadow unchanged.
+            let touch = smooth((phase - 0.10) / 0.26) * smooth((0.82 - phase) / 0.21);
+            for (index, knot) in visible.iter_mut().enumerate().skip(1) {
+                let u = index as f32 * step;
+                if let Some(z) = b.surface_depth(knot.x, knot.y) {
+                    knot.z +=
+                        (z + 0.35 * tail_radius(u) - knot.z).max(0.) * touch * smooth(u / 0.40);
+                }
+            }
+        }
         b.current_tag = PaintSurface::Tail.index() as u8;
         if length > 0.1 {
-            for (j, pair) in knots.windows(2).enumerate() {
+            for (j, pair) in visible.windows(2).enumerate() {
                 let t = j as f32 * step;
                 b.sweep(pair[0], tail_radius(t), pair[1], tail_radius(t + step), 0.2);
             }
@@ -1251,11 +1264,11 @@ impl Renderer {
                 radii[j] = tail_radius(u);
                 marks[j] = u;
             }
-            TubeChain::build(knots, radii, pelvis.x, Some(marks))
+            TubeChain::build(visible, radii, pelvis.x, Some(marks))
         });
-        let end = knots[tail::SEGMENTS];
-        let join = knots[12];
-        let mut axis = (end - knots[tail::SEGMENTS - 1]).normalize_or_zero();
+        let end = visible[tail::SEGMENTS];
+        let join = visible[12];
+        let mut axis = (end - visible[tail::SEGMENTS - 1]).normalize_or_zero();
         if axis.length() < 0.5 {
             axis = V::Y
         }
@@ -1278,7 +1291,7 @@ impl Renderer {
         let mut strips = [(V::ZERO, V::ZERO, 0., 0., 0.); 16];
         if cat.style == Style::Sesame {
             let mut walk = 0.;
-            for (segment, ends) in strips.iter_mut().zip(knots.windows(2).rev()) {
+            for (segment, ends) in strips.iter_mut().zip(visible.windows(2).rev()) {
                 let step = ends[0] - ends[1];
                 let length = step.length();
                 *segment = (
@@ -1291,14 +1304,17 @@ impl Renderer {
                 walk += length;
             }
         }
-        b.layer(
+        let swipe_edge = self.sleep_flick.map_or(0., |(_, t)| {
+            smooth((t - 0.12) / 0.20) * smooth((0.84 - t) / 0.25)
+        });
+        b.layer_with_distance(
             4.,
             if cat.style == Style::Classic {
                 0.36
             } else {
                 0.85
             },
-            |q| {
+            |q, distance| {
                 let base = if let Some(end) = cat.tip {
                     mix(ink, end.0, 0.5 + (q - join).dot(axis) * scale)
                 } else {
@@ -1319,12 +1335,23 @@ impl Renderer {
                 }
                 let base = mix(base, 0xe7bca7, shape.loaf * 0.12);
                 let ringed = skins::tail(cat, local, pattern(&patches, q, base, scale), scale);
-                if let (Some(p_map), Some(chain)) = (painted, &tail_chain) {
+                let color = if let (Some(p_map), Some(chain)) = (painted, &tail_chain) {
                     let (u, vc) = chain.map(q);
                     p_map.sample(PaintSurface::Tail, u, vc, ringed)
                 } else {
                     ringed
-                }
+                };
+                // Keep the moving edge legible over an identically dyed flank.
+                let rim = if cat.style == Style::Black {
+                    0.63
+                } else {
+                    0.27
+                };
+                mix(
+                    color,
+                    cat.edge.0,
+                    swipe_edge * rim * smooth((distance + 1.4) * scale),
+                )
             },
         );
         b.current_tag = 255;

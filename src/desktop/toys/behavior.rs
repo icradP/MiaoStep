@@ -160,8 +160,8 @@ impl Behavior {
 }
 
 impl World {
-    pub(in crate::desktop) fn perceive(&mut self, scene: &Scene) {
-        self.behavior.blocked = !scene.motion.ready_for_play();
+    pub(in crate::desktop) fn perceive(&mut self, scene: &Scene, carried: bool) {
+        self.behavior.blocked = carried || !scene.motion.ready_for_play();
         let face = scene.render.gaze.forward;
         self.behavior.gaze_yaw =
             (scene.motion.settings.gaze_enabled && face.length_squared() > 0.5).then(|| {
@@ -177,6 +177,7 @@ impl World {
     pub(in crate::desktop) fn animate(&mut self, scene: &mut Scene, p: &mut Pose) {
         let b = &mut self.behavior;
         let Some(action) = self.action else {
+            self.waiting.apply(scene, p);
             if !self.balls.is_empty() {
                 b.last_pose = Some(*p);
             }
@@ -212,6 +213,7 @@ impl World {
             *p = p.lerp(&step, b.stepping);
         }
         self.solo.pose(p);
+        self.waiting.apply(scene, p);
         if let Some(jump) = &b.flight {
             jump.apply(scene, p);
         }
@@ -328,8 +330,11 @@ impl World {
         }
         self.behavior.deliver &= cfg.toy_fetch;
         let rally = self.solo.game == Some(Game::Push) && cfg.toy_push_loop;
-        if phase == Phase::Carry && rally && self.solo.rally.needs_leg(self.balls[self.which].pos) {
-            let rolls = [self.next(), self.next(), self.next()];
+        if rally {
+            self.solo.rally.switch_route(cfg.toy_push_route);
+        }
+        if phase == Phase::Carry && rally && self.solo.rally.needs_leg() {
+            let rolls = [self.next(), self.next(), self.next(), self.next()];
             self.solo
                 .rally
                 .plan(&self.balls[self.which], board, points, self.dir, rolls, cfg);
@@ -342,12 +347,18 @@ impl World {
         let deliver = self.behavior.deliver;
         let mut bubble = 0.;
         let mut running = false;
+        if phase == Phase::Stalk && self.age >= self.solo.duration {
+            self.solo.deflection = self.next();
+            self.solo.power = self.next();
+        }
+        let mut deflect = false;
         let brain = &mut self.behavior;
         let age = self.age;
         let b = &mut self.balls[self.which];
         let r = b.radius;
         let mut at = ground;
         let mut paw = 0.;
+        let mut hug = 0.;
         let mut weight = 1.;
         let mut paw_mask = 3;
         let mut next = None;
@@ -648,10 +659,19 @@ impl World {
                         hunt.impact = 1.;
                     }
                     if in_reach {
-                        b.velocity = if hunt.escaped {
-                            hunt.bat(self.dir, points, cfg) * 2.5
+                        deflect = hunt.escaped;
+                        b.velocity = Vec2::ZERO;
+                    }
+                }
+                if hunt.landed {
+                    let since = (age - 0.13 - hunt.duration).max(0.);
+                    if hunt.escaped {
+                        paw *= 1. - smooth((since - 0.065) / (cfg.dash_brake - 0.065).max(0.04));
+                    } else {
+                        hug = if hunt.airborne {
+                            smooth(since / 0.17)
                         } else {
-                            Vec2::ZERO
+                            0.
                         };
                     }
                 }
@@ -661,7 +681,7 @@ impl World {
                         b.velocity = Vec2::ZERO;
                         next = Some(Phase::Catch);
                     } else {
-                        next = Some(Phase::Release);
+                        next = Some(Phase::Watch);
                     }
                 }
             }
@@ -674,9 +694,11 @@ impl World {
                     paw = smooth((t - 0.43) / 0.57);
                 } else {
                     paw = 1.;
-                    solo.wiggle = 0.34 * (age * TAU * 3.).sin();
+                    let load = if solo.airborne { cfg.dash_brake } else { 0. };
+                    let until = 0.78 + 0.40 * solo.tension;
+                    hug = smooth((load + age) / 0.17) * smooth((until - age) / 0.28);
                 }
-                if (phase == Phase::Catch && age > 0.28 + 0.34 * solo.tension)
+                if (phase == Phase::Catch && age > 0.78 + 0.40 * solo.tension)
                     || phase == Phase::Swat && paw >= 1.
                 {
                     // Let the last catch succeed. Only release moving
@@ -795,7 +817,13 @@ impl World {
                 // Look from the delivered toy up to the player before
                 // calling. Each invitation emits at most one audio edge.
                 weight = 1. - smooth(age / 0.3);
-                aim = mouse - ground;
+                // After settling, let the head track the player without
+                // spinning a seated or lying torso around the ball.
+                aim = if self.waiting.weight > 0.12 {
+                    Vec2::ZERO
+                } else {
+                    mouse - ground
+                };
                 let call = age - 0.27;
                 if !cfg.toy_invite
                     || !deliver
@@ -844,6 +872,13 @@ impl World {
         } * cfg.turn_rate.sqrt();
         let before = self.yaw;
         self.yaw = brain.turn(before, aim, rate, dt);
+        if deflect {
+            b.velocity = self.solo.miss_velocity(self.yaw, points, cfg);
+            // Show separation on the very first contact frame. Keep the
+            // impulse independent of the subsequent landing and recovery.
+            let instant = dt.min(b.radius * 0.8 / b.velocity.length().max(1.));
+            b.step(instant, board, 2.65 / cfg.toy_inertia);
+        }
         let travel = if phase == Phase::Flight || phase == Phase::Spring && self.solo.airborne {
             0.
         } else {
@@ -887,9 +922,13 @@ impl World {
             bubble,
             radius: r,
             pose: paw,
+            hug,
             paw_mask,
         });
         if let Some(next) = next {
+            if next == Phase::Offer {
+                self.waiting.begin(cfg, self.random, self.behavior.invites);
+            }
             if next == Phase::Rest {
                 let pause = cfg.toy_idle_s * (1. + self.next() * 0.65);
                 self.rest(pause);

@@ -89,9 +89,15 @@ pub struct Settings {
     pub toy_message: String,
     pub toy_wait_s: f32,
     #[serde(deserialize_with = "whole_number")]
+    pub toy_wait_pose: u8,
+    #[serde(deserialize_with = "whole_number")]
     pub toy_tries: u8,
     pub toy_fallback: bool,
     pub toy_push_loop: bool,
+    #[serde(deserialize_with = "whole_number")]
+    pub toy_push_route: u8,
+    pub pickup: bool,
+    pub pickup_delay: f32,
     pub toy_push_forever: bool,
     pub toy_push_seconds: f32,
     pub toy_reverse_chance: f32,
@@ -351,9 +357,13 @@ impl Default for Settings {
             toy_bubble: true,
             toy_message: "mewo".into(),
             toy_wait_s: 4.5,
+            toy_wait_pose: 0,
             toy_tries: 2,
             toy_fallback: true,
             toy_push_loop: true,
+            toy_push_route: 0,
+            pickup: true,
+            pickup_delay: 0.30,
             toy_push_forever: false,
             toy_push_seconds: 20.,
             toy_reverse_chance: 42.,
@@ -788,6 +798,9 @@ impl Settings {
         self.toy_tidy_weight = self.toy_tidy_weight.clamp(0., 100.);
         self.toy_corner = self.toy_corner.clamp(0, 4);
         self.toy_wait_s = self.toy_wait_s.clamp(1., 30.);
+        self.toy_wait_pose = self.toy_wait_pose.min(3);
+        self.toy_push_route = self.toy_push_route.min(3);
+        self.pickup_delay = self.pickup_delay.clamp(0.12, 1.2);
         self.toy_tries = self.toy_tries.clamp(1, 5);
         self.toy_walk_weight = self.toy_walk_weight.clamp(0., 100.);
         self.toy_run_weight = self.toy_run_weight.clamp(0., 100.);

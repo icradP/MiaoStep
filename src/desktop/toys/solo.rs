@@ -148,6 +148,8 @@ impl Rack {
 pub(super) struct Solo {
     pub rally: super::rally::Rally,
     pub slip: f32,
+    pub deflection: f32,
+    pub power: f32,
     pub landed: bool,
     pub escaped: bool,
     pub mark: Vec2,
@@ -262,6 +264,17 @@ impl Solo {
 
     // Release in a shallow arc away from the active paw. Inertia and
     // wall rebounds are handled by the same solver as a player's throw.
+    pub fn miss_velocity(&self, yaw: f32, points: f32, cfg: &Settings) -> Vec2 {
+        // Spread is measured on the screen, after projecting yaw onto
+        // the desk. Power is independent of the side that missed.
+        let forward = vec2(yaw.sin(), yaw.cos() * super::GROUND_Y);
+        let angle =
+            forward.y.atan2(forward.x) + (2. * self.deflection - 1.) * std::f32::consts::FRAC_PI_6;
+        let distance = points * (0.18 + 6.8 * self.power.powi(2));
+        let speed = (distance * 2.65 / cfg.toy_inertia.sqrt()).clamp(28., 2600.);
+        vec2(angle.cos(), angle.sin()) * speed
+    }
+
     pub fn bat(&self, dir: Vec2, points: f32, cfg: &Settings) -> Vec2 {
         let angle = dir.y.atan2(dir.x)
             + (if self.paw == 1 { 1. } else { -1. }) * (0.28 + self.flick * 0.65);

@@ -178,6 +178,17 @@ impl Raster {
             self.pick_tags.clear();
         }
     }
+    // Depth of the visible fur at a projected point, before the tail
+    // itself is drawn. No workshop picking buffer is needed.
+    pub(crate) fn surface_depth(&self, x: f32, y: f32) -> Option<f32> {
+        let col = (self.ox + x * self.scale).round() as isize;
+        let row = (self.oy - y * self.scale).round() as isize;
+        if col < 0 || row < 0 || col >= self.n as isize || row >= self.n as isize {
+            return None;
+        }
+        let sample = &self.pixels[row as usize * self.n + col as usize];
+        (sample.d <= 0.7).then_some(sample.z)
+    }
     pub fn sample_pick(&self, out: usize, ox_px: usize, oy_px: usize) -> Option<(u8, V)> {
         if out == 0 || self.pick_tags.len() != self.n * self.n {
             return None;

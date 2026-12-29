@@ -5,6 +5,7 @@ use super::Input;
 mod behavior;
 mod rally;
 mod solo;
+mod wait;
 use crate::{
     model::{Renderer, Strike},
     motion::{GROUND_Y, wrap},
@@ -255,6 +256,7 @@ pub(super) struct Action {
     pub gaze: Option<f32>,
     pub bubble: f32,
     pub paw_mask: u8,
+    hug: f32,
 }
 impl Action {
     pub fn clearance(self) -> Vec2 {
@@ -273,13 +275,34 @@ impl Action {
         pose.tail_lift += (1.04 - pose.tail_lift) * k;
         let radius = self.radius * density;
         let spot = (foot + self.contact - self.ground) * density;
-        let (mid, offset) = crate::yarn::pads(
+        let (mut mid, mut offset) = crate::yarn::pads(
             foot * density - spot,
             foot.x * 2. * density,
             radius,
             1.,
             back,
         );
+        if self.hug > 0. {
+            // Keep the wrists over opposite sides of the ball as the
+            // belly settles onto the desk and the chin comes down.
+            let h = self.hug;
+            let mut low = crate::pose::loaf(1.);
+            let height = (radius * 95. / (foot.x * density)).clamp(10., 29.);
+            low.chest = vec3(0., 14. + height * 0.28, 13.);
+            low.head = vec3(0., 25. + height * 0.70, 21. - back * 10.);
+            low.head_pitch = 0.22;
+            low.eye_open = pose.eye_open;
+            low.eye_happy = 0.25;
+            low.pelvis.y = 13.;
+            low.tail_lift = 0.12;
+            low.tail_curl_up = 0.32;
+            low.paws[2].z -= 4.;
+            low.paws[3].z -= 4.;
+            *pose = pose.lerp(&low, h);
+            let (sn, cs) = self.yaw.sin_cos();
+            mid = mid.lerp(vec2(-sn * 0.12, -0.14 + 0.44 * back) * radius, h);
+            offset = offset.lerp(vec2(cs * 0.81, -sn * 0.25) * radius, h);
+        }
         render.drag_view = GROUND_Y + (0.10 + 0.47 * back) * k;
         render.paw_support = k;
         render.strike = Some(Strike {
@@ -302,6 +325,7 @@ pub(crate) struct World {
     pub balls: Vec<Toy>,
     pub(super) action: Option<Action>,
     behavior: Behavior,
+    waiting: wait::Waiting,
     solo: Solo,
     pending: Option<Game>,
     last_game: Option<Game>,
@@ -586,13 +610,20 @@ impl World {
         let held = self.grab.as_ref().map(|g| g.index);
         let protected = self.protected.map(|p| p.0);
         let controlled = held.or_else(|| {
-            matches!(
+            (matches!(
                 self.phase,
                 Phase::Hook | Phase::Carry | Phase::Reach | Phase::Catch | Phase::Swat
-            )
-            .then_some(self.which)
+            ) || (self.phase == Phase::Spring && self.solo.landed && !self.solo.escaped))
+                .then_some(self.which)
         });
-        let steps = (dt * 120.).ceil() as usize;
+        // A forceful miss can cross a small ball between rendered
+        // frames. Keep individual collision steps within one radius.
+        let steps = self
+            .balls
+            .iter()
+            .map(|b| (b.velocity.length() * dt / b.radius.max(1.)).ceil() as usize)
+            .fold((dt * 120.).ceil() as usize, usize::max)
+            .clamp(1, 64);
         for tick in 1..=steps {
             let u = tick as f32 / steps as f32;
             for (index, b) in self.balls.iter_mut().enumerate() {
@@ -648,7 +679,8 @@ impl World {
         } else if self.phase != Phase::Rest || self.action.is_some() {
             self.rest(2.2);
         }
-        self.moving = self.action.is_some() || held.is_some();
+        self.waiting.advance(cfg, self.phase == Phase::Offer, dt);
+        self.moving = self.action.is_some() || held.is_some() || self.waiting.weight > 0.;
         let mut colliders = [(Vec2::ZERO, 0.); 25];
         for (j, b) in self.balls.iter_mut().enumerate() {
             b.pos = board.limit(b.pos, b.radius + 2.);
@@ -1215,6 +1247,62 @@ mod tests {
     }
 
     #[test]
+    fn a_miss_uses_screen_bearing_and_power_independently() {
+        let cfg = config();
+        for d in 1..=8 {
+            let dir = crate::settings::direction(d).unwrap();
+            let yaw = dir.x.atan2(dir.y / GROUND_Y);
+            for t in 0..=20 {
+                let mut shot = Solo::default();
+                shot.deflection = t as f32 / 20.;
+                let light = shot.miss_velocity(yaw, 112., &cfg);
+                shot.power = 1.;
+                let heavy = shot.miss_velocity(yaw, 112., &cfg);
+                assert!(heavy.length() > light.length() * 20.);
+                let aim = dir.y.atan2(dir.x);
+                for v in [light, heavy] {
+                    let angle = wrap(v.y.atan2(v.x) - aim).to_degrees();
+                    assert!((angle - (-30. + 3. * t as f32)).abs() < 0.01);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn waiting_has_idle_sit_and_loaf_options_without_ground_motion() {
+        for choice in 1..=3 {
+            let mut pet = player();
+            pet.scene.motion.settings.toy_wait_pose = choice;
+            pet.scene.motion.settings.toy_wait_s = 3.;
+            let mut last = None;
+            let mut held = false;
+            for _ in 0..990 {
+                pet.sample(scene());
+                if pet.toys.phase == Phase::Offer {
+                    let ground = pet.last_ground.unwrap();
+                    let first = *last.get_or_insert(ground);
+                    assert!((ground - first).length() < 0.1);
+                    if pet.toys.age > 0.87 {
+                        let w = &pet.toys.waiting;
+                        assert_eq!(w.choice, choice);
+                        assert!(w.weight > 0.98);
+                        let mut p = crate::pose::stand();
+                        w.apply(&mut pet.scene, &mut p);
+                        match choice {
+                            2 => assert!(p.pelvis.y < 16. && p.head.y > 56.),
+                            3 => assert!(p.head.y < 35. && p.chest.y < 19.),
+                            _ => assert!(p.pelvis.y > 23.),
+                        }
+                        held = true;
+                        break;
+                    }
+                }
+            }
+            assert!(held);
+        }
+    }
+
+    #[test]
     fn a_missed_pounce_hits_the_fixed_mark_once_and_deflects_the_toy() {
         for (miss, fx) in [(true, true), (true, false), (false, true)] {
             let mut p = player();
@@ -1248,12 +1336,15 @@ mod tests {
                         landings += 1;
                         assert_eq!(w.solo.escaped, miss);
                         if w.balls[0].velocity.length() > 20. {
+                            assert!((w.balls[0].pos - w.solo.mark).length() > 0.1);
                             escaped += 1;
                         }
                     }
                     assert_eq!(w.action.unwrap().contact, w.solo.mark);
                 }
                 if phase == Phase::Spring && w.phase == Phase::Catch {
+                    assert!(w.action.unwrap().hug > 0.95);
+                    assert_eq!(w.balls[0].velocity, Vec2::ZERO);
                     catches += 1;
                 }
                 if w.phase == Phase::Rest {

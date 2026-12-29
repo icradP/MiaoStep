@@ -31,7 +31,7 @@ impl Nap {
     }
 }
 
-fn hit(pixels: &[u32], relative: Vec2, opacity: u8) -> bool {
+pub(super) fn hit(pixels: &[u32], relative: Vec2, opacity: u8) -> bool {
     let n = pixels.len().isqrt();
     if n == 0 || opacity == 0 {
         return false;
@@ -52,6 +52,7 @@ impl Pet {
         let s = &self.scene.motion.settings;
         let down = input.buttons & 1 != 0;
         if !self.parked
+            || self.pickup.active()
             || !s.pet_visible
             || !s.actions_enabled
             || !s.sleep
@@ -82,7 +83,7 @@ impl Pet {
             }
         }
         nap.down = down;
-        if input.paint == 0 {
+        if input.paint == 0 || self.pickup.armed() {
             return;
         }
         let dt = input.dt.clamp(0.0001, 0.1);
@@ -99,9 +100,19 @@ impl Pet {
             if let Some(target) = tap {
                 nap.flick = Some((target, 0.));
             } else {
-                nap.flick = nap
-                    .flick
-                    .and_then(|(at, t)| (t + dt < 0.84).then_some((at, t + dt)));
+                nap.flick = nap.flick.and_then(|(mut at, t)| {
+                    // Follow a retreating hand during wind-up. Commit the
+                    // stroke at contact so the return is never steered.
+                    if t < 0.39
+                        && let Some(ground) = self.last_ground
+                    {
+                        let live =
+                            (vec2(input.x, input.y) - ground) * (190. / input.points.max(1.));
+                        let d = live - at;
+                        at += d * (1. - (-21. * dt).exp()).min(255. * dt / d.length().max(0.1));
+                    }
+                    (t + dt < 0.84).then_some((at, t + dt))
+                });
             }
         } else {
             nap.flick = None;
@@ -214,6 +225,8 @@ mod tests {
             let at = face(&pet);
             let ground = pet.last_ground.unwrap();
             pet.scene.motion.settings.parked_wake_chance = 0.;
+            // With pickup disabled even a sustained press is one pat.
+            pet.scene.motion.settings.pickup = false;
             let mut sweeps = 0;
             for t in 0..120 {
                 let f = pet.sample(Input {

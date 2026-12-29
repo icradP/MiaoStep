@@ -7,6 +7,7 @@ pub(crate) mod appearance;
 mod grab;
 pub(crate) mod layout;
 pub(crate) mod options;
+mod pickup;
 mod pivot;
 mod portal;
 mod pounce;
@@ -379,6 +380,7 @@ pub(crate) struct Pet {
     last_ground: Option<Vec2>,
     parked: bool,
     nap: sleep::Nap,
+    pickup: pickup::Pickup,
     pub(crate) pixels: Vec<u32>,
     pursuit: Pursuit,
     pounce: pounce::Pounce,
@@ -427,6 +429,7 @@ impl Pet {
             last_ground: None,
             parked: false,
             nap: Default::default(),
+            pickup: Default::default(),
             scene,
             pixels: vec![],
             pursuit: Pursuit::default(),
@@ -491,6 +494,7 @@ impl Pet {
         self.pointer.reset();
         self.toys.reset_tracking();
         self.pivot = Default::default();
+        self.pickup = Default::default();
         self.ball_approach = Default::default();
         self.pursuit = Pursuit::default();
         self.pounce = pounce::Pounce::default();
@@ -633,19 +637,29 @@ impl Pet {
         }
         let pointer = vec2(input.x, input.y);
         let foot = vec2(95., 126.) * (input.points / 190.);
+        self.pickup_input(input);
         self.nap_input(input);
-        self.toys.perceive(&self.scene);
+        self.toys.perceive(&self.scene, self.pickup.active());
         if input.paint != 0
             && let Some(request) = crate::panel::take_toy_request()
         {
             self.toys.request(request);
         }
-        self.toys.update(
-            &self.scene.motion.settings,
-            input,
-            self.last_ground.unwrap_or(pointer),
-            self.scene.motion.heading(),
-        );
+        if !self.pickup.armed() {
+            self.toys.update(
+                &self.scene.motion.settings,
+                if self.pickup.active() {
+                    Input {
+                        buttons: 0,
+                        ..input
+                    }
+                } else {
+                    input
+                },
+                self.last_ground.unwrap_or(pointer),
+                self.scene.motion.heading(),
+            );
+        }
         let play = self.toys.action;
         if input.paint != 0 && self.scene.motion.settings.yarn() {
             let cfg = &self.scene.motion.settings;
@@ -683,8 +697,10 @@ impl Pet {
             }
             // Resolve the actual pinned canvas first. Gaze uses this
             // origin, including screen clipping, never the idle hotspot.
-            let at = play
-                .map(|a| a.ground)
+            let at = self
+                .pickup
+                .ground()
+                .or_else(|| play.map(|a| a.ground))
                 .or(self.last_ground)
                 .unwrap_or(pointer)
                 - pointer
@@ -730,6 +746,8 @@ impl Pet {
         };
         if frame.pixels != 0 {
             if self.toys.moving()
+                || self.pickup.armed()
+                || self.pickup.active()
                 || self.scene.render.sleep_flick.is_some()
                 || self.scene.render.tail.settling()
             {
@@ -887,14 +905,18 @@ impl Pet {
         }
         // Pointer packets during a fall do not drive walking, a second
         // shake, or a pounce. Only the current destination matters on wake.
-        let (raw, mut step) = if let Some(play) = self.toys.action {
+        let (raw, mut step) = if let Some(yaw) = self
+            .pickup
+            .yaw()
+            .or_else(|| self.toys.action.map(|a| a.yaw))
+        {
             // Play has its own planted ground path. Do not interpret a
             // moving ball or a portal exit as a mouse flick or a shake.
             self.pursuit = Pursuit {
                 previous: Some(point),
                 ..Default::default()
             };
-            self.scene.motion.attend_to_toy(play.yaw);
+            self.scene.motion.attend_to_toy(yaw);
             (Vec2::ZERO, Vec2::ZERO)
         } else if holding_fall {
             self.pursuit.destination = None;
@@ -914,6 +936,7 @@ impl Pet {
         let scene = &mut self.scene;
         let motion = &mut scene.motion;
         let interrupted = self.attached
+            || self.pickup.active()
             || self.toys.action.is_some()
             || self.pointer.held.is_some()
             || holding_fall
@@ -1255,7 +1278,9 @@ impl Pet {
         };
         if scene.motion.settings.gaze_enabled {
             if let Some((aim, edge)) = parked_gaze {
-                let weight = if self.toys.action.is_some() {
+                let weight = if self.pickup.active() {
+                    0.18
+                } else if self.toys.action.is_some() {
                     1. - fx.sleep
                 } else {
                     attention * scene.motion.parked_attention()
@@ -1332,6 +1357,8 @@ impl Pet {
                 step.reach(hit);
             }
         }
+        self.pickup
+            .draw(&mut state.0, &mut state.1, &mut scene.render);
         scene.paint_frame_into(&mut self.pixels, state, n as usize);
         self.toys
             .paint_impact(&mut self.pixels, n as usize, &scene.render);

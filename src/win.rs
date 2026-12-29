@@ -2296,6 +2296,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
                             if !paused
                                 && (engine.scene.motion.settings.follow_enabled
                                     || engine.scene.motion.settings.parked_pat
+                                    || engine.scene.motion.settings.pickup
                                     || engine.scene.motion.settings.toys_enabled)
                                 && !fullscreen
                                 && GetWindowLongPtrW(h, GWLP_USERDATA) == 0

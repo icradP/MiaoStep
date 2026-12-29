@@ -8,39 +8,100 @@ use std::f32::consts::TAU;
 pub(super) const SEGMENTS: usize = 16;
 type Curve = [V; SEGMENTS + 1];
 
-// This is a muscle target. Give the rod a short lift and a sweep, then
-// let the end finish moving after the root is back at rest.
+// Preserve the actual tap in the image plane. A distant tap is limited
+// to the available length. The z component gives a short stroke room
+// to curl toward the viewer without shortening its projected reach.
+pub(super) fn contact(root: V, target: V, length: f32) -> V {
+    if length <= 0.0001 {
+        return V::ZERO;
+    }
+    let d = target - root;
+    let along = bound(v(d.x, d.y, 0.), 0.94 * length);
+    let depth = ((0.96 * length).powi(2) - along.length_squared())
+        .max(0.)
+        .sqrt();
+    along + V::Z * depth.min(0.60 * length)
+}
+
+// Bend the chain into an arc ending at the contact. The half-angle of
+// the arc follows from chord/length = sin(angle)/angle. A closer tap
+// folds the tip back, a farther one uncoils the tail towards the hand.
 pub(super) fn flick(curve: &mut Curve, target: V, phase: f32, axes: [V; 3], behind_hair: bool) {
     let original = *curve;
-    let side = target.x.signum();
-    let angle = target.x.abs().atan2(target.y).clamp(0.85, 2.2);
-    for j in 1..=SEGMENTS {
-        let u = j as f32 / SEGMENTS as f32;
-        let t = (phase - u * 0.075).max(0.);
-        let lift = smooth(t / 0.24) * smooth((0.915 - t) / 0.415);
-        let reach = smooth((t - 0.125) / 0.395);
-        let old = original[j] - original[j - 1];
-        let local = old.normalize_or_zero();
-        // Lead upward past the outline of the sleeping back. The end
-        // of the raised arc then curves over the flank towards the tap.
-        let swing = -1.37 + 1.32 * reach + (1.43 + (angle - 0.34) * reach) * u.powf(1.22);
-        let (sin, cos) = swing.sin_cos();
-        // The long rear locks occupy the near flank. Swing past their
-        // outer edge on the far side rather than cutting across the hair.
-        let depth = if behind_hair {
-            -0.12 - 0.08 * u
+    let length = original
+        .windows(2)
+        .map(|w| (w[1] - w[0]).length())
+        .sum::<f32>();
+    if length < 0.01 {
+        return;
+    }
+    let reach = (target.length() / length).clamp(0.18, 0.988);
+    let mut lo = 0f32;
+    let mut hi = std::f32::consts::PI;
+    for _ in 0..11 {
+        let a = (lo + hi) * 0.5;
+        if a.sin() > reach * a {
+            lo = a;
         } else {
-            0.34 + 0.46 * u
-        };
-        let goal = v(side * sin, cos, depth);
-        let raised = v(goal.dot(axes[0]), goal.dot(axes[1]), goal.dot(axes[2])).normalize_or_zero();
-        let mix = local.lerp(raised, lift) + V::Y * (0.52 * lift * (1. - lift));
+            hi = a;
+        }
+    }
+    let axis = if target.length_squared() > 1e-4 {
+        target.normalize_or_zero()
+    } else {
+        V::Z
+    };
+    let side = target.x.signum();
+    let lift = v(-0.68 * side, 1., 0.92);
+    let mut pole = (lift - axis * axis.dot(lift)).normalize_or_zero();
+    if pole.length_squared() < 0.5 {
+        pole = axis.cross(V::X).normalize_or_zero();
+    }
+    let mut arc = 0.;
+    for j in 1..=SEGMENTS {
+        let old = original[j] - original[j - 1];
+        let span = old.length();
+        let u = (arc + 0.5 * span) / length;
+        arc += span;
+        let t = (phase - 0.065 * u).max(0.);
+        let rise = smooth(t / 0.20) * smooth((0.90 - t) / 0.32);
+        let drive = smooth((t - 0.095) / 0.27);
+        let angle = lo * (1. - 2. * u);
+        let aimed = axis * angle.cos() + pole * angle.sin();
+        let wind = v(
+            -side * (0.8 - u),
+            0.9 - 0.6 * u,
+            if behind_hair { 0.3 } else { 0.5 },
+        )
+        .normalize_or_zero();
+        let goal = wind.lerp(aimed, drive) + V::Y * (0.35 * drive * (1. - drive));
+        let muscle = v(goal.dot(axes[0]), goal.dot(axes[1]), goal.dot(axes[2])).normalize_or_zero();
+        let local = old.normalize_or_zero();
+        let mix = local.lerp(muscle, rise) + V::Y * (0.53 * rise * (1. - rise));
         let dir = if mix.length_squared() > 0.001 {
             mix.normalize_or_zero()
         } else {
             local
         };
-        curve[j] = curve[j - 1] + dir * old.length();
+        curve[j] = curve[j - 1] + dir * span;
+    }
+}
+
+// Briefly tighten the whole arc at contact. Constraining the end
+// point alone would put a kink in the last joint on a near tap.
+pub(super) fn block(curve: &mut Curve, guide: &Curve, phase: f32) {
+    let k = smooth((phase - 0.18) / 0.29) * smooth((0.85 - phase) / 0.28);
+    let old = *curve;
+    for j in 1..=SEGMENTS {
+        let link = old[j] - old[j - 1];
+        let desired = guide[j] - guide[j - 1];
+        let d = link.lerp(desired, k);
+        curve[j] = curve[j - 1]
+            + if d.length_squared() > 1e-7 {
+                d.normalize_or_zero() * link.length()
+            } else {
+                link
+            };
     }
 }
 
@@ -474,6 +535,34 @@ mod tests {
                 (prev - base[SEGMENTS]).length() < 0.1 && !tail.settling(),
                 "{prev:?}"
             );
+        }
+    }
+
+    #[test]
+    fn sleeping_swats_aim_at_each_projected_tap_and_respect_reach() {
+        for target in [
+            v(-29., -8., 35.),
+            v(-12., 16., 65.),
+            v(14., -4., 90.),
+            v(16., 20., 40.),
+            v(-130., 30., 40.),
+        ] {
+            let mut curve = line(-V::Z);
+            let base = curve[0];
+            let d = contact(base, base + target, 48.);
+            flick(&mut curve, d, 0.52, [V::X, V::Y, V::Z], false);
+            let tip = curve[SEGMENTS] - base;
+            assert!((tip - d).length() < 0.3, "{target:?} {tip:?} {d:?}");
+            let aim = Vec2::new(target.x, target.y);
+            let reached = Vec2::new(tip.x, tip.y);
+            assert!(reached.normalize_or_zero().dot(aim.normalize_or_zero()) > 0.999);
+            if aim.length() < 44. {
+                assert!((aim - reached).length() < 0.1);
+            }
+            assert!(tip.length() <= 48.);
+            for pair in curve.windows(2) {
+                assert!(((pair[1] - pair[0]).length() - 3.).abs() < 0.001);
+            }
         }
     }
 
