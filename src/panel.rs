@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Unified cross-platform control panel, 3D multi-layer brush workshop, and
 //! live 24-action preview service shared by macOS WKWebView and Windows WebView2.
+mod stage;
 
 use crate::{
     atlas,
@@ -292,6 +293,11 @@ pub fn self_check() -> Result<(), String> {
     if preview.len() != 384 * 384 * 4 || !preview.chunks_exact(4).any(|pixel| pixel[3] != 0) {
         return Err("外观预览为空或尺寸不匹配".into());
     }
+    let (_, cat) = handle_binary_get("/api/stage/frame?index=0&action=sit")
+        .ok_or("设置首页角色渲染失败")?;
+    if cat.len() != stage::SIZE * stage::SIZE * 4 || !cat.chunks_exact(4).any(|p| p[3] != 0) {
+        return Err("设置首页角色为空或尺寸不匹配".into());
+    }
     let (_, gal) =
         handle_binary_get("/api/gallery/frame?skin=0&clip=1&frame=0").ok_or("样片帧渲染失败")?;
     if gal.len() != 288 * 288 * 4 {
@@ -399,6 +405,30 @@ pub fn handle_binary_get(raw_path: &str) -> Option<(&'static str, Vec<u8>)> {
             } else {
                 guard.skin_thumb_rgba(idx)?
             };
+            Some(("application/octet-stream", rgba))
+        }
+        "/api/stage/frame" => {
+            let index = query_param(query, "index")?.parse::<usize>().ok()?;
+            let action = query_param(query, "action").unwrap_or("sit");
+            let number = |key| {
+                query_param(query, key)
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .unwrap_or(0)
+            };
+            let service = SERVICE.get_or_init(|| Mutex::new(PanelService::new()));
+            let mut panel = service.lock().ok()?;
+            let PanelService {
+                cats, stage_renderer, ..
+            } = &mut *panel;
+            let rgba = stage::frame(
+                stage_renderer,
+                cats.get(index)?,
+                action,
+                number("tick"),
+                number("x"),
+                number("y"),
+                query_param(query, "small") == Some("1"),
+            )?;
             Some(("application/octet-stream", rgba))
         }
         "/api/gallery/frame" => {
@@ -779,6 +809,7 @@ struct PanelService {
     cats: Vec<Cat>,
     errors: Vec<String>,
     thumb_renderer: Renderer,
+    stage_renderer: Renderer,
     thumb_cache: Vec<Option<Vec<u8>>>,
     workshop: WorkshopSession,
     gallery: Option<GalleryCache>,
@@ -800,6 +831,7 @@ impl PanelService {
             cats,
             errors,
             thumb_renderer: Renderer::new(),
+            stage_renderer: Renderer::new(),
             thumb_cache: vec![None; count],
             workshop: WorkshopSession::new(initial_cat, Some(active_idx)),
             gallery: None,
@@ -1880,6 +1912,25 @@ mod tests {
         assert_eq!(thumb.len(), THUMB_RES * THUMB_RES * 4);
         let (_, gal) = handle_binary_get("/api/gallery/frame?skin=0&clip=1&frame=0").unwrap();
         assert_eq!(gal.len(), 288 * 288 * 4);
+    }
+
+    #[test]
+    fn stage_frames_support_the_skin_picker_and_all_six_actions() {
+        for index in 0..3 {
+            for action in ["portrait", "move", "tap", "roll", "shake", "sleep", "meow"] {
+                let path = format!("/api/stage/frame?index={index}&action={action}&small=1&tick=12");
+                let (_, pixels) = handle_binary_get(&path).unwrap();
+                assert_eq!(pixels.len(), 160 * 160 * 4);
+                assert!(pixels.chunks_exact(4).any(|p| p[3] == 0));
+                assert!(pixels.chunks_exact(4).any(|p| p[3] > 0));
+            }
+        }
+        let (_, left) = handle_binary_get("/api/stage/frame?index=0&x=-100").unwrap();
+        let (_, right) = handle_binary_get("/api/stage/frame?index=0&x=100").unwrap();
+        assert_eq!(left.len(), 448 * 448 * 4);
+        assert!(left != right);
+        assert!(handle_binary_get("/api/stage/frame?index=0&action=unknown").is_none());
+        assert!(handle_binary_get("/api/stage/frame?index=99999").is_none());
     }
 
     #[test]

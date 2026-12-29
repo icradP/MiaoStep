@@ -47,7 +47,7 @@ fn open_panel_window(url: &str) -> Result<(), String> {
         let status = Command::new(edge)
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg(format!("--app={url}"))
-            .arg("--window-size=980,680")
+            .arg("--window-size=1140,790")
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .spawn();

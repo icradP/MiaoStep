@@ -101,7 +101,9 @@ final class PanelWindow: NSWindow, WKUIDelegate, WKNavigationDelegate, WKDownloa
     private var pendingDownloadDestination: URL?
 
     init() {
-        let rect = NSRect(x: 0, y: 0, width: 1000, height: 690)
+        let visible = NSScreen.main?.visibleFrame.size ?? NSSize(width: 1200, height: 820)
+        let rect = NSRect(x: 0, y: 0, width: min(1140, max(820, visible.width - 48)),
+                          height: min(760, max(540, visible.height - 36)))
         let config = WKWebViewConfiguration()
         config.setURLSchemeHandler(MiaoSchemeHandler(), forURLScheme: "miaostep")
         config.userContentController.addScriptMessageHandler(
@@ -121,10 +123,7 @@ final class PanelWindow: NSWindow, WKUIDelegate, WKNavigationDelegate, WKDownloa
         title = "MiaoStep"
         titleVisibility = .hidden
         titlebarAppearsTransparent = true
-        let tb = NSToolbar(identifier: "MiaoStepPanelToolbar")
-        tb.showsBaselineSeparator = false
-        toolbar = tb
-        toolbarStyle = .unified
+        titlebarSeparatorStyle = .none
         isOpaque = false
         backgroundColor = .clear
         minSize = NSSize(width: 820, height: 540)
@@ -134,23 +133,20 @@ final class PanelWindow: NSWindow, WKUIDelegate, WKNavigationDelegate, WKDownloa
         let container = NSView(frame: rect)
         container.autoresizingMask = [.width, .height]
 
-        let sidebarWidth: CGFloat = 216
-        let vibrancy = NSVisualEffectView(
-            frame: NSRect(x: 0, y: 0, width: sidebarWidth, height: rect.height)
-        )
-        vibrancy.material = .sidebar
-        vibrancy.blendingMode = .behindWindow
-        vibrancy.state = .active
-        vibrancy.autoresizingMask = [.height, .maxXMargin]
-
+        // Reserve just the native title strip and the clear middle of
+        // the header for dragging. Both ends contain WebKit controls.
         let dragStrip = TitlebarDragView(
-            frame: NSRect(x: 92, y: rect.height - 46, width: rect.width - 92, height: 46)
+            frame: NSRect(x: 88, y: rect.height - 25, width: rect.width - 88, height: 25)
         )
         dragStrip.autoresizingMask = [.width, .minYMargin]
+        let headerDrag = TitlebarDragView(
+            frame: NSRect(x: 288, y: rect.height - 76, width: rect.width - 708, height: 51)
+        )
+        headerDrag.autoresizingMask = [.width, .minYMargin]
 
-        container.addSubview(vibrancy)
         container.addSubview(wv)
         container.addSubview(dragStrip)
+        container.addSubview(headerDrag)
         contentView = container
 
         wv.uiDelegate = self
