@@ -53,6 +53,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="folder created by --replay")
     parser.add_argument("video", type=Path, help="output .mp4 file")
+    parser.add_argument("--fonts", type=Path, help="directory containing Chinese fonts")
     args = parser.parse_args()
     folder = args.directory.resolve()
     video = args.video.resolve()
@@ -64,9 +65,9 @@ def main():
     if video.suffix.lower() != ".mp4":
         parser.error("Output must be an .mp4 file.")
     system_root = os.environ.get("WINDIR") or os.environ.get("SystemRoot")
-    if not system_root:
-        parser.error("Windows font directory not found.")
-    fonts = Path(system_root) / "Fonts"
+    if not args.fonts and not system_root:
+        parser.error("Set --fonts to the directory containing your Chinese fonts.")
+    fonts = args.fonts.resolve() if args.fonts else Path(system_root) / "Fonts"
     regular = next((f for f in ("msyh.ttc", "simhei.ttf", "Deng.ttf")
                     if (fonts / f).exists()), None)
     if not regular:

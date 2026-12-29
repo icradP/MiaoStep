@@ -296,7 +296,7 @@ $panel.ExitCode
 
 ### 重建连续动作回放
 
-在 Windows 上运行下列命令，需装有 Python 3 和支持 drawtext、libx264 的 FFmpeg。脚本使用系统中文字体。暂存帧约占 8.20 GB，生成 MP4 后可删除暂存目录。
+在 Windows 上运行下列命令，需装有 Python 3 和支持 drawtext、libx264 的 FFmpeg。脚本从系统环境变量定位中文字体，也可用 `--fonts` 指定字体目录。暂存帧约占 8.20 GB，生成 MP4 后可删除暂存目录。
 
 ```powershell
 $demo = Start-Process -FilePath .\dist\MiaoStep\MiaoStep.exe -ArgumentList '--replay dist\replay-tmp' -Wait -PassThru -WindowStyle Hidden
@@ -358,6 +358,6 @@ Remove-Item -LiteralPath .\dist\replay-tmp -Recurse -Force
 
 项目代码按 **GNU AGPL-3.0-only** 提供，完整条款见 [LICENSE](../LICENSE)，依赖许可见 [notices](../notices/)。2026 年 12 月 27 日的改动涉及 Windows 指针合成与透明叠加、鼠标动作调度、角色渲染、试玩窗口、控制面板、配置和离线图鉴。
 
-- [Mars-Sea/cat-cursor](https://github.com/Mars-Sea/cat-cursor/tree/0ab3c7dc27e9372a9ccd04d651ee9c006cde1974) 提供姿态和运动基础。`src/pose.rs`、`src/motion.rs` 和 `src/motion/ground.rs` 在该版本上改写，包含本地向量计算、插值、动作控制与测试。`src/model.rs` 沿用其骨骼约定和静止比例，`src/fx.rs` 的睡眠、星星、气泡等效果参考上游 0.2.1 的 `figure.rs` 和 `cat.rs`。
-- 交互参考 [Cat Cursor](https://cat-cursor-xi.vercel.app/) 和 [PawCursorEnglish](https://github.com/yevhenbalytskyi/PawCursorEnglish)，并对照用户提供的 `my-cat.exe` 调整桌面行为。三套造型依据用户提供的图片制作。
+- 感谢 [@bitan_builds](https://x.com/bitan_builds) 的 [Cat Cursor](https://cat-cursor-xi.vercel.app/) 带来的创意。桌面交互也参考了 [PawCursorEnglish](https://github.com/yevhenbalytskyi/PawCursorEnglish)。
+- [Mars-Sea/PawCursor](https://github.com/Mars-Sea/PawCursor/tree/0ab3c7dc27e9372a9ccd04d651ee9c006cde1974)（原名 cat-cursor）提供姿态和运动基础。`src/pose.rs`、`src/motion.rs` 和 `src/motion/ground.rs` 在该版本上改写，包含本地向量计算、插值、动作控制与测试。`src/model.rs` 沿用其骨骼约定和静止比例，`src/fx.rs` 的睡眠、星星、气泡等效果参考上游 0.2.1 的 `figure.rs` 和 `cat.rs`。
 - 喵步使用自己的角色与实时渲染，动作时序和指针表现可能与参考程序有差异。分发包不含 `my-cat.exe`、网页精灵图或参考原图。

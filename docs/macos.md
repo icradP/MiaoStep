@@ -1,10 +1,10 @@
 # macOS 运行与验证
 
-桌面版 0.5.0，使用 AppKit 透明窗口和项目的 Rust 动作与渲染引擎。通用发布包支持 macOS 14 及以上系统的 Apple Silicon 和 Intel Mac。
+桌面版 0.5.0 使用 AppKit 透明窗口和喵步的 Rust 动作与渲染引擎。通用发布包支持 macOS 14 及以上系统的 Apple Silicon 和 Intel Mac。
 
 ## 首次运行
 
-准备 Xcode 和支持 Rust 2024 的 stable 工具链。打包脚本在临时目录中执行 Release 编译与签名（可通过 `MIAOSTEP_BUILD_ROOT` 指定），构建结束后自动删除 `target`、模块缓存等全部中间文件，仅保留最终产物 `dist/MiaoStep.app`。构建新版本前先从菜单栏退出运行中的旧版。
+准备 Xcode 和支持 Rust 2024 的 stable 工具链。构建新版本前先从菜单栏退出运行中的旧版。
 
 ```sh
 git clone https://github.com/icradP/MiaoStep.git
@@ -12,6 +12,8 @@ cd MiaoStep
 ./macos/build.sh
 open dist/MiaoStep.app
 ```
+
+打包脚本在临时目录里编译、签名，完成后自动清理中间文件。可通过 `MIAOSTEP_BUILD_ROOT` 指定可写的构建目录。未指定时优先采用 `TMPDIR`，再使用系统提供的用户临时目录。最终应用保存在 `dist/MiaoStep.app`。
 
 ## 菜单栏与统一面板
 
@@ -26,7 +28,7 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
 在 **角色与常规 → 外观与显示** 拖动滑杆或输入数字，预览会跟着变化。大小可选 48–256 点，步长 1 点。新配置默认开启自动缩放，基准为 112 点。屏幕短边每 1080 个逻辑点对应一倍基准大小，跨屏时平滑过渡。关闭自动缩放可固定大小。旧配置保留原档位的实际尺寸。整体不透明度可调至 0–100%，包括阴影、气泡和动作特效。0% 会隐藏猫咪，系统鼠标和菜单栏图标仍然可用。
 
-配置与用户角色统一保存在 当前用户的应用支持目录（`settings.json` 与 `cats/*.json`），与 Windows 端格式完全一致。各项修改立即生效并自动保存：
+默认情况下，喵步把配置和自定义角色保存在当前用户的应用支持目录中。可以在「角色与常规」导入或导出角色。配置文件 `settings.json` 和角色文件 `cats/*.json` 与 Windows 端格式相同。
 
 - **角色与常规**：管理最多 64 个角色（支持一键切换、复制、导入/导出 JSON、还原内置角色或进入 3D 工坊编辑），在“外观与显示”调节角色大小、自动缩放和整体不透明度。可单独调节落地阴影与活动、过渡、待机、熟睡四档帧率。
 - **动作开关**可单独控制飞扑、拍击、滚轮翻滚、睡觉、移动、待机细节和系统反应。总开关关闭时，小猫只保持站姿跟随，原来的分项选择保留。拍击总开关不影响拖动和划词。
@@ -53,7 +55,7 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 open dist/black.bmp
 ```
 
-如需运行完整 Rust 单元测试套件，可指定临时目录并在完成后清理，避免在仓库内留下中间产物：
+运行完整 Rust 测试套件时，可用 `CARGO_TARGET_DIR` 指定构建目录。
 
 ```sh
 cargo test --release --locked --features macos-app

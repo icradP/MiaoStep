@@ -17,6 +17,7 @@
 *.preview.bmp
 /*.bmp
 *.mp4
+!/docs/media/miaostep.mp4
 *.rgb
 *.bgra
 *.rgba

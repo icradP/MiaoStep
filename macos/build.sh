@@ -24,6 +24,17 @@ export CLANG_MODULE_CACHE_PATH="$scratch/modules"
 export SWIFTPM_MODULECACHE_OVERRIDE="$scratch/swift-cache"
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
 
+# Keep source, registry and temporary paths out of diagnostics embedded
+# in the shipped executable. Encoded flags also handle spaces in paths.
+flags="${CARGO_ENCODED_RUSTFLAGS:-}"
+if [[ -z "$flags" && -n "${RUSTFLAGS:-}" ]]; then
+    flags="${RUSTFLAGS// /$'\x1f'}"
+fi
+for prefix in "$HOME" "${CARGO_HOME:-$HOME/.cargo}" "$scratch" "$PWD"; do
+    flags="${flags:+$flags$'\x1f'}--remap-path-prefix=$prefix=."
+done
+export CARGO_ENCODED_RUSTFLAGS="$flags"
+
 app="$scratch/MiaoStep.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/cats"
 exe="$app/Contents/MacOS/MiaoStep"

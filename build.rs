@@ -85,8 +85,13 @@ fn appkit() {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "14.0".into());
     let target = format!("{arch}-apple-macosx{deploy}");
+    let project = env::var("CARGO_MANIFEST_DIR").expect("Cargo project directory");
     let status = Command::new("xcrun")
         .args(["--sdk", "macosx", "swiftc"])
+        .arg("-file-prefix-map")
+        .arg(format!("{project}=."))
+        .arg("-file-prefix-map")
+        .arg(format!("{}=.", out.display()))
         .args([
             "-O",
             "-parse-as-library",

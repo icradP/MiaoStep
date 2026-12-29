@@ -4,5 +4,7 @@
 *.rc text eol=crlf
 *.ico binary
 *.png binary
+*.gif binary
+*.mp4 binary
 *.jpg binary
 *.bmp binary
