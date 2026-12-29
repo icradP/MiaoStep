@@ -327,6 +327,18 @@ impl World {
             return;
         }
         self.behavior.deliver &= cfg.toy_fetch;
+        let rally = self.solo.game == Some(Game::Push) && cfg.toy_push_loop;
+        if phase == Phase::Carry && rally && self.solo.rally.needs_leg(self.balls[self.which].pos) {
+            let rolls = [self.next(), self.next(), self.next()];
+            self.solo
+                .rally
+                .plan(&self.balls[self.which], board, points, self.dir, rolls, cfg);
+        }
+        self.solo.impact = if cfg.strike_enabled && cfg.impact_fx {
+            (self.solo.impact - dt * 1000. / cfg.impact_ms).max(0.)
+        } else {
+            0.
+        };
         let deliver = self.behavior.deliver;
         let mut bubble = 0.;
         let mut running = false;
@@ -582,6 +594,7 @@ impl World {
                 hunt.wiggle = (TAU * (1.7 + hunt.tension) * t).sin() * (PI * t).sin();
                 if t >= 1. {
                     hunt.start = ground;
+                    hunt.mark = b.pos;
                     hunt.landing = stand(board, b.pos, self.dir);
                     let span = (ground - hunt.landing).length() / points;
                     hunt.airborne = Chase::Jump.allowed(cfg) && span > 0.32;
@@ -620,21 +633,35 @@ impl World {
                     running = cfg.run;
                     done = t >= 1.;
                 }
-                let miss = (hunt.landing - stand(board, b.pos, self.dir)).length();
-                if miss < r * 0.86 {
-                    paw = smooth((t - 0.72) / 0.28);
-                    if t >= 1. {
-                        b.velocity = Vec2::ZERO;
+                // Cross the landing edge once. The paws stay at the
+                // committed mark even if the toy escapes between them.
+                paw = smooth((t - 0.72) / 0.28);
+                if t >= 1. && !hunt.landed {
+                    hunt.landed = true;
+                    let in_reach = (hunt.mark - b.pos).length() < r * 0.86;
+                    hunt.escaped = !in_reach
+                        || (hunt.airborne
+                            && cfg.toy_miss
+                            && hunt.slip * 100. < cfg.toy_miss_chance);
+                    self.release_point = hunt.mark;
+                    if cfg.strike_enabled && cfg.impact_fx {
+                        hunt.impact = 1.;
+                    }
+                    if in_reach {
+                        b.velocity = if hunt.escaped {
+                            hunt.bat(self.dir, points, cfg) * 2.5
+                        } else {
+                            Vec2::ZERO
+                        };
                     }
                 }
                 if done {
                     brain.flight = None;
-                    if paw >= 0.99 {
+                    if !hunt.escaped {
                         b.velocity = Vec2::ZERO;
                         next = Some(Phase::Catch);
                     } else {
-                        brain.fixated = 0.;
-                        next = Some(Phase::Turn);
+                        next = Some(Phase::Release);
                     }
                 }
             }
@@ -669,6 +696,21 @@ impl World {
                 if age >= 0.3 {
                     self.fly_time = 0.;
                     next = Some(Phase::Carry);
+                }
+            }
+            Phase::Carry if rally || self.solo.rally.legs > 0 => {
+                let remaining = cfg.toy_push_seconds - age;
+                let endless = cfg.toy_push_forever && self.pending.is_none();
+                let fade = if endless { 1. } else { smooth(remaining / 0.4) };
+                paw = 1.;
+                self.dir = self.solo.rally.step(b, self.yaw, dt, points, fade);
+                aim = self.dir;
+                let facing = vec2(self.yaw.sin(), self.yaw.cos() * GROUND_Y).normalize_or_zero();
+                at = approach(ground, stand(board, b.pos, facing), dt * points * 2.1);
+                if !rally || (!endless && remaining <= 0.) || self.pending.is_some() {
+                    b.velocity = Vec2::ZERO;
+                    self.release_point = b.pos;
+                    next = Some(Phase::Release);
                 }
             }
             Phase::Carry => {
@@ -812,10 +854,14 @@ impl World {
             wrap(self.yaw - before),
             dt,
             running,
-            phase == Phase::Retreat || phase == Phase::Hook,
+            phase == Phase::Retreat
+                || phase == Phase::Hook
+                || (phase == Phase::Carry && rally && self.solo.rally.backwards),
         );
         let visible = b.pos - vec2(0., b.lift);
-        let contact = if phase == Phase::Release {
+        let contact = if phase == Phase::Spring {
+            self.solo.mark
+        } else if phase == Phase::Release {
             self.release_point
         } else {
             visible

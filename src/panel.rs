@@ -35,6 +35,7 @@ static CLOSE_SIGNAL_MS: AtomicU64 = AtomicU64::new(0);
 pub(crate) enum ToyRequest {
     Hunt,
     Tidy,
+    Push,
 }
 static TOY_REQUEST: Mutex<Option<ToyRequest>> = Mutex::new(None);
 
@@ -1009,6 +1010,7 @@ impl PanelService {
                 let round = match a["game"].as_str() {
                     Some("hunt") if cfg.toy_hunt => ToyRequest::Hunt,
                     Some("tidy") if cfg.toy_tidy => ToyRequest::Tidy,
+                    Some("push") if cfg.toy_push => ToyRequest::Push,
                     _ => return Err("请先打开对应的玩球方式。".into()),
                 };
                 #[cfg(windows)]

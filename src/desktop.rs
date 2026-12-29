@@ -4,11 +4,13 @@
 //! simulation produces a premultiplied bitmap and a pointer-relative origin.
 mod actions;
 pub(crate) mod appearance;
+mod grab;
 pub(crate) mod layout;
 pub(crate) mod options;
 mod pivot;
 mod portal;
 mod pounce;
+mod sleep;
 mod toys;
 use crate::{
     Scene, cat,
@@ -363,6 +365,7 @@ impl Placement {
 pub(crate) struct Pet {
     pub(crate) pointer: crate::yarn::Pointer,
     pivot: pivot::Pivot,
+    ball_approach: grab::Approach,
     pub(crate) toys: toys::World,
     attached: bool,
     pub(crate) scene: Scene,
@@ -375,6 +378,7 @@ pub(crate) struct Pet {
     last_short_edge: f32,
     last_ground: Option<Vec2>,
     parked: bool,
+    nap: sleep::Nap,
     pub(crate) pixels: Vec<u32>,
     pursuit: Pursuit,
     pounce: pounce::Pounce,
@@ -410,6 +414,7 @@ impl Pet {
         let mut pet = Self {
             pointer: Default::default(),
             pivot: Default::default(),
+            ball_approach: Default::default(),
             toys: Default::default(),
             attached: false,
             originals: scene.cats.clone(),
@@ -421,6 +426,7 @@ impl Pet {
             last_short_edge: 0.,
             last_ground: None,
             parked: false,
+            nap: Default::default(),
             scene,
             pixels: vec![],
             pursuit: Pursuit::default(),
@@ -485,6 +491,7 @@ impl Pet {
         self.pointer.reset();
         self.toys.reset_tracking();
         self.pivot = Default::default();
+        self.ball_approach = Default::default();
         self.pursuit = Pursuit::default();
         self.pounce = pounce::Pounce::default();
         self.air_pat = actions::AirPat::default();
@@ -626,6 +633,7 @@ impl Pet {
         }
         let pointer = vec2(input.x, input.y);
         let foot = vec2(95., 126.) * (input.points / 190.);
+        self.nap_input(input);
         self.toys.perceive(&self.scene);
         if input.paint != 0
             && let Some(request) = crate::panel::take_toy_request()
@@ -721,7 +729,7 @@ impl Pet {
             self.render_sample(input, None)
         };
         if frame.pixels != 0 {
-            if self.toys.moving() {
+            if self.toys.moving() || self.scene.render.sleep_flick.is_some() {
                 frame.fps = frame.fps.max(self.scene.motion.settings.fps.min(60));
             }
             self.last_ground = Some(pointer + vec2(frame.x, frame.y) + foot);
@@ -1026,7 +1034,34 @@ impl Pet {
         if input.paint == 0 {
             return Frame::default();
         }
-        let grip = scene.motion.push_grip();
+        let ball = self.pointer.held.is_some()
+            || (scene.motion.settings.yarn() && scene.motion.settings.yarn_collision);
+        let original_grip = scene.motion.push_grip();
+        let load = scene
+            .motion
+            .press_extension()
+            .max(original_grip.map_or(0., |(_, w)| w));
+        if parked_gaze.is_some()
+            || tunneling
+            || self.pounce.airborne()
+            || holding_fall
+            || scene.motion.rolling()
+        {
+            self.ball_approach = Default::default();
+        }
+        let touch = self.ball_approach.advance(
+            ball && parked_gaze.is_none()
+                && !tunneling
+                && !self.pounce.airborne()
+                && !holding_fall
+                && !scene.motion.rolling(),
+            down,
+            self.last_ground.map(|p| p - point - self.pointer.center),
+            input.points,
+            load,
+            dt,
+        );
+        let grip = original_grip.map(|(reach, w)| (reach, w * touch));
         let scale = input.points / 190. * scene.cats[scene.index].cursor_scale;
         let may_turn = parked_gaze.is_none()
             && !tunneling
@@ -1090,10 +1125,7 @@ impl Pet {
         let origin = if tunneling || self.pounce.airborne() || fallen {
             origin
         } else {
-            let support = scene
-                .motion
-                .press_extension()
-                .max(grip.map_or(0., |(_, w)| w));
+            let support = load * touch;
             self.pointer.resolve(
                 &scene.motion.settings,
                 origin,
@@ -1110,6 +1142,17 @@ impl Pet {
         let origin = transfer.map_or(origin, |turn| {
             turn.place(origin, point, foot, pitch, grip.is_some())
         });
+        let origin = self.ball_approach.place(
+            origin,
+            self.last_ground.map(|g| g - point - foot),
+            input.points,
+            self.tracking.speed,
+            dt,
+            self.attached,
+        );
+        if load > 0.001 && ball {
+            self.ball_approach.gait(&mut state.0, touch);
+        }
         // A delayed pet can still be on another display. Resolve its
         // footprint separately from cursor roles and contact effects.
         let inset = if scene.motion.holding_aside() {
@@ -1244,6 +1287,7 @@ impl Pet {
         // Apply the paw on top of the airborne pose, after drawing the
         // trailing half of a portal so it never receives a second impact.
         let striking = self.toys.action.is_none()
+            && !(ball && load > 0.001 && touch <= 0.)
             && actions::strike(
                 scene,
                 &mut state.0,
@@ -1253,6 +1297,12 @@ impl Pet {
                 n as usize,
                 swing,
             );
+        if ball
+            && load > 0.001
+            && let Some(hit) = scene.render.strike.as_mut()
+        {
+            hit.reach *= touch;
+        }
         self.pointer
             .contact(scene, &mut state.0, cursor, input, n as usize);
         scene.render.gaze.pivot = transfer.map_or(0., |step| step.weight());
@@ -1268,6 +1318,8 @@ impl Pet {
             }
         }
         scene.paint_frame_into(&mut self.pixels, state, n as usize);
+        self.toys
+            .paint_impact(&mut self.pixels, n as usize, &scene.render);
         if let Some(portal) = self.portal.as_ref().or(self.toys.portal.as_ref()) {
             portal.paint(&mut self.pixels, n as usize, &scene.render, subpixel);
         }

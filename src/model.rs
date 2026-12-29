@@ -259,11 +259,13 @@ pub struct Renderer {
     pub gaze: gaze::Gaze,
     pub flow: crate::columbia::Flow,
     pub tail: tail::Tail,
+    pub(crate) sleep_flick: Option<(crate::pose::Vec2, f32)>,
 }
 impl Renderer {
     pub fn new() -> Self {
         Self {
             passage: None,
+            sleep_flick: None,
             shadow: shadow::Shadow::default(),
             strike: None,
             paw_support: 0.,
@@ -1211,6 +1213,21 @@ impl Renderer {
         }
         let rest = resting.max(shape.loaf).max(smooth((20. - hip.y) / 7.));
         self.tail.follow(&mut curve, yaw, tuck, rest, [root, tip]);
+        if let Some((offset, phase)) = self.sleep_flick {
+            // Rotate the screen-space pat back into the actual hip frame.
+            // The lifted tip passes over the flank facing the viewer.
+            let delta = v(
+                offset.x / zoom,
+                -offset.y / zoom + 6.,
+                head.o.z + cat.head[2],
+            ) - world(origin);
+            tail::flick(
+                &mut curve,
+                delta,
+                phase,
+                [rotation(V::X), rotation(V::Y), rotation(V::Z)],
+            );
+        }
         if let Some(pass) = passage
             && pass.thread > 0.
         {

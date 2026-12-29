@@ -146,6 +146,12 @@ impl Rack {
 
 #[derive(Default)]
 pub(super) struct Solo {
+    pub rally: super::rally::Rally,
+    pub slip: f32,
+    pub landed: bool,
+    pub escaped: bool,
+    pub mark: Vec2,
+    pub impact: f32,
     pub game: Option<Game>,
     rack: Option<Rack>,
     pub remaining: u8,
@@ -213,6 +219,8 @@ impl Solo {
     }
     pub fn prepare(&mut self, ground: Vec2, dir: Vec2, area: Board, n: f32, cfg: &Settings) {
         self.start = ground;
+        self.landed = false;
+        self.escaped = false;
         self.retreat = area.stance(ground - dir * (n * (0.63 + 0.32 * self.tension)), n);
         if !cfg.backstep {
             self.retreat = ground;
@@ -269,6 +277,7 @@ impl Solo {
 impl World {
     pub(crate) fn request(&mut self, request: ToyRequest) {
         self.pending = Some(match request {
+            ToyRequest::Push => Game::Push,
             ToyRequest::Hunt => Game::Hunt,
             ToyRequest::Tidy => Game::Tidy,
         });
@@ -293,6 +302,9 @@ impl World {
             flick: self.next(),
             ..Solo::default()
         };
+        if kind == Game::Hunt {
+            solo.slip = self.next();
+        }
         solo.remaining = match kind {
             Game::Hunt => cfg.toy_hunt_rounds,
             Game::Bat => 1 + (self.next() * 3.) as u8,
@@ -330,6 +342,9 @@ impl World {
             self.solo.paw = 3 - self.solo.paw;
             self.solo.tension = self.next();
             self.solo.flick = self.next();
+            if self.solo.game == Some(Game::Hunt) {
+                self.solo.slip = self.next();
+            }
         } else {
             return false;
         }

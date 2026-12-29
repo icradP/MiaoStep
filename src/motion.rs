@@ -1178,6 +1178,18 @@ impl Motion {
     pub(crate) fn sleep_age(&self) -> f32 {
         self.rest - self.asleep_at()
     }
+
+    // A stationary pet can wake without being dragged, clicking, or
+    // manufacturing a travel sample. Start a fresh rest cycle afterwards.
+    pub(crate) fn wake_parked(&mut self) {
+        self.wake_sleep = self.effects.sleep;
+        self.wake = if self.settings.wake { WAKE_S } else { 0. };
+        self.wake_delta = Vec2::ZERO;
+        self.rest_delta = Vec2::ZERO;
+        self.rest = 0.;
+        self.drowsy = false;
+        self.aim = self.yaw;
+    }
     pub fn reaching_paw(&self) -> usize {
         usize::from(self.top_side > 0.)
     }

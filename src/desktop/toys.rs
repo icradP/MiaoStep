@@ -3,6 +3,7 @@
 //! in desktop points. No play action generates an OS mouse or keyboard event.
 use super::Input;
 mod behavior;
+mod rally;
 mod solo;
 use crate::{
     model::{Renderer, Strike},
@@ -455,7 +456,8 @@ impl World {
         yaw: f32,
     ) {
         let down = i.buttons != 0;
-        let release = self.up_edge.take().unwrap_or(point);
+        let queued_release = self.up_edge.take();
+        let release = queued_release.unwrap_or(point);
         let start = self
             .down_edge
             .take()
@@ -467,13 +469,19 @@ impl World {
         {
             self.grab = None;
         }
-        if down && !self.down && self.fetching && self.phase != Phase::Offer {
-            self.rest(1.);
-        }
+        // A click in another app is not a command to stop fetching.
+        // Hand control back only on a fresh grab or an actual drag
+        // across a ball, not when a rolling toy passes a held pointer.
         if down
             && self.grab.is_none()
+            && (!self.fetching || !self.down || (point - start).length_squared() > 0.01)
             && board.inside(point)
             && let Some(index) = nearest(&self.balls, start, point)
+            && !(self.fetching
+                && self.phase == Phase::Track
+                && self.age < 0.12
+                && index == self.which
+                && self.balls[index].velocity.length() > 145.)
         {
             let b = &self.balls[index];
             // Preserve the initial grab location. A swept acquisition takes
@@ -493,7 +501,9 @@ impl World {
         if let Some(grab) = &mut self.grab {
             let index = grab.index;
             let b = &mut self.balls[index];
-            if down {
+            // Mouse-up and the next down can both precede the next
+            // display frame. Release at the original throw position.
+            if down && queued_release.is_none() {
                 grab.move_to(b, point, board, dt);
                 return;
             }
@@ -670,6 +680,21 @@ impl World {
     pub fn moving(&self) -> bool {
         self.moving
     }
+
+    pub(super) fn paint_impact(&self, pixels: &mut [u32], n: usize, render: &Renderer) {
+        if self.solo.impact > 0.
+            && let Some(action) = self.action
+            && let Some(hit) = render.strike
+        {
+            crate::fx::paw_contact(
+                pixels,
+                n,
+                hit,
+                render.forepaws,
+                (self.solo.impact, action.yaw),
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -796,6 +821,7 @@ mod tests {
             let mut p = player();
             let s = &mut p.scene.motion.settings;
             s.toy_hunt_rounds = 3;
+            s.toy_miss = false;
             s.toy_hunt_weight = 0.;
             s.toy_interest = 0.;
             s.backstep = backstep;
@@ -1019,6 +1045,234 @@ mod tests {
     }
 
     #[test]
+    fn a_long_rally_keeps_both_paws_and_backs_up_without_releasing() {
+        let mut p = player();
+        let s = &mut p.scene.motion.settings;
+        s.toy_interest = 0.;
+        s.toy_push_loop = true;
+        s.toy_push_forever = true;
+        s.toy_push_seconds = 3.;
+        s.toy_reverse_chance = 100.;
+        s.backstep = true;
+        p.toys.balls[0].pos = vec2(318., 320.);
+        p.toys.request(crate::panel::ToyRequest::Push);
+        let mut carrying = 0;
+        let mut forward = 0;
+        let mut reverse = 0;
+        for _ in 0..1550 {
+            let phase = p.toys.phase;
+            let here = p.toys.balls[0].pos;
+            p.sample(scene());
+            if phase == Phase::Carry {
+                let act = p.toys.action.unwrap();
+                let d = p.toys.balls[0].pos - here;
+                let against =
+                    d.dot(vec2(act.yaw.sin(), act.yaw.cos() * GROUND_Y).normalize_or_zero());
+                carrying += 1;
+                forward += usize::from(against > 0.45);
+                reverse += usize::from(against < -0.45);
+                let hit = p.scene.render.strike.unwrap();
+                assert_eq!(hit.mask, 3);
+                assert!(hit.reach >= 0.98);
+                assert!(d.length() < 3.1);
+            } else if carrying > 0 {
+                panic!("rally stopped at {carrying}");
+            }
+        }
+        assert!(
+            carrying > 980 && forward > 100 && reverse > 100 && p.toys.solo.rally.legs > 6,
+            "{carrying} {forward} {reverse}"
+        );
+        let ball = p.toys.balls[0].pos;
+        p.sample(at(ball, 1));
+        assert!(p.toys.action.is_none() && p.toys.held().is_some());
+    }
+
+    #[test]
+    fn a_timed_rally_changes_bearing_and_releases_on_time() {
+        let mut p = player();
+        let s = &mut p.scene.motion.settings;
+        s.toy_push_seconds = 9.;
+        s.toy_push_loop = true;
+        s.toy_reverse_chance = 0.;
+        s.toy_push_forever = false;
+        p.toys.request(crate::panel::ToyRequest::Push);
+        let mut carry = 0;
+        let mut legs = 0;
+        let mut bearings = Vec::new();
+        for _ in 0..1400 {
+            let old = p.toys.phase;
+            p.sample(scene());
+            if old == Phase::Carry {
+                carry += 1;
+                if p.toys.solo.rally.legs != legs {
+                    legs = p.toys.solo.rally.legs;
+                    bearings.push(p.toys.dir);
+                }
+            }
+            if p.toys.phase == Phase::Release {
+                break;
+            }
+        }
+        assert!((539..=542).contains(&carry), "{carry} {legs}");
+        assert!(legs >= 3 && bearings.iter().any(|d| d.dot(bearings[0]).abs() < 0.85));
+        assert_eq!(p.toys.balls[0].velocity, Vec2::ZERO);
+    }
+
+    #[test]
+    fn a_second_press_before_the_next_paint_cannot_drag_the_throw_to_a_new_app() {
+        let mut cfg = config();
+        cfg.toy_count = 1;
+        cfg.toy_autoplay = false;
+        let mut w = world(&cfg);
+        let p = vec2(460., 320.);
+        w.balls[0].pos = p;
+        for i in 0..10 {
+            w.update(&cfg, at(p + vec2(i as f32 * 8., 0.), 1), p, 0.);
+        }
+        let release = p + vec2(80., 0.);
+        let other = vec2(122., 75.);
+        w.update(
+            &cfg,
+            Input {
+                paint: 0,
+                ..at(release, 0)
+            },
+            p,
+            0.,
+        );
+        w.update(
+            &cfg,
+            Input {
+                paint: 0,
+                ..at(other, 1)
+            },
+            p,
+            0.,
+        );
+        w.update(&cfg, at(other, 1), p, 0.);
+        assert!(w.fetching && w.held().is_none());
+        assert!(w.balls[0].pos.x >= release.x && w.balls[0].velocity.x > 180.);
+        w.update(&cfg, at(other, 0), p, 0.);
+        assert!(w.fetching);
+    }
+
+    #[test]
+    fn unrelated_mouse_edges_during_a_throw_never_cancel_retrieval() {
+        for following in [false, true] {
+            let mut p = player();
+            p.scene.motion.settings.follow_enabled = following;
+            p.scene.motion.settings.toy_autoplay = false;
+            p.sample(scene());
+            let start = vec2(460., 320.);
+            p.toys.balls[0].pos = start;
+            for t in 0..16 {
+                p.sample(at(start + vec2(7. * t as f32, 0.), 1));
+            }
+            let dest = vec2(565., 320.);
+            p.sample(at(dest, 0));
+            assert!(p.toys.fetching);
+            let mut saw = [false; 3];
+            for t in 0..950 {
+                if p.toys.phase == Phase::Offer {
+                    break;
+                }
+                if matches!(p.toys.phase, Phase::Track | Phase::Approach | Phase::Carry) {
+                    let slot = if p.toys.phase == Phase::Track {
+                        0
+                    } else if p.toys.phase == Phase::Approach {
+                        1
+                    } else {
+                        2
+                    };
+                    if !saw[slot] {
+                        let button = 1 << slot;
+                        p.sample(Input {
+                            paint: 0,
+                            ..at(dest, button)
+                        });
+                        p.sample(at(dest, button));
+                        p.sample(Input {
+                            paint: 0,
+                            ..at(dest, 0)
+                        });
+                        saw[slot] = true;
+                    }
+                }
+                p.sample(at(dest, 0));
+                assert!(
+                    p.toys.fetching && p.toys.held().is_none(),
+                    "{following} {t} {:?}",
+                    p.toys.phase
+                );
+            }
+            assert_eq!(saw, [true; 3]);
+            assert_eq!(p.toys.phase, Phase::Offer);
+            let b = p.toys.balls[0].pos;
+            p.sample(at(b, 1));
+            assert!(p.toys.held().is_some() && !p.toys.fetching);
+        }
+    }
+
+    #[test]
+    fn a_missed_pounce_hits_the_fixed_mark_once_and_deflects_the_toy() {
+        for (miss, fx) in [(true, true), (true, false), (false, true)] {
+            let mut p = player();
+            let s = &mut p.scene.motion.settings;
+            s.toy_hunt_rounds = 2;
+            s.dash = true;
+            s.toy_miss = true;
+            s.toy_miss_chance = if miss { 100. } else { 0. };
+            s.impact_fx = fx;
+            s.toy_interest = 0.;
+            p.toys.balls[0].pos = vec2(355., 320.);
+            p.toys.request(crate::panel::ToyRequest::Hunt);
+            let mut flashes = 0;
+            let mut landings = 0;
+            let mut escaped = 0;
+            let mut catches = 0;
+            for _ in 0..1950 {
+                let phase = p.toys.phase;
+                let last = p.toys.solo.landed;
+                let previous = p.toys.solo.impact;
+                p.sample(scene());
+                let w = &p.toys;
+                if w.solo.impact > previous {
+                    flashes += 1;
+                    let mut ink = vec![0; 112 * 112];
+                    w.paint_impact(&mut ink, 112, &p.scene.render);
+                    assert!(ink.iter().any(|px| *px != 0));
+                }
+                if phase == Phase::Spring && w.solo.landed {
+                    if !last {
+                        landings += 1;
+                        assert_eq!(w.solo.escaped, miss);
+                        if w.balls[0].velocity.length() > 20. {
+                            escaped += 1;
+                        }
+                    }
+                    assert_eq!(w.action.unwrap().contact, w.solo.mark);
+                }
+                if phase == Phase::Spring && w.phase == Phase::Catch {
+                    catches += 1;
+                }
+                if w.phase == Phase::Rest {
+                    break;
+                }
+            }
+            assert_eq!(
+                (landings, escaped, catches, flashes),
+                (
+                    2,
+                    if miss { 2 } else { 0 },
+                    if miss { 0 } else { 2 },
+                    if fx { 2 } else { 0 }
+                )
+            );
+        }
+    }
+
+    #[test]
     fn observation_timer_starts_when_the_head_has_acquired_the_ball() {
         let launch = |watch, duration| {
             let mut p = player();
@@ -1139,6 +1393,7 @@ mod tests {
     #[test]
     fn unattended_offers_call_once_each_then_solo_play_and_reroll() {
         let mut pet = player();
+        pet.scene.motion.settings.toy_push_loop = false;
         let mut calls = 0;
         let mut bubbles = 0;
         let mut saw_solo = false;

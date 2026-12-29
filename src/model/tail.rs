@@ -8,6 +8,36 @@ use std::f32::consts::TAU;
 pub(super) const SEGMENTS: usize = 16;
 type Curve = [V; SEGMENTS + 1];
 
+// The wave travels from the hips to the tuft. Bend each link of the
+// existing resting curve, keeping its length and the root position.
+pub(super) fn flick(curve: &mut Curve, target: V, phase: f32, axes: [V; 3]) {
+    let original = *curve;
+    let side = target.x.signum();
+    let angle = target.x.abs().atan2(target.y).clamp(0.85, 2.2);
+    for j in 1..=SEGMENTS {
+        let u = j as f32 / SEGMENTS as f32;
+        let t = (phase - u * 0.14).max(0.);
+        let lift = smooth(t / 0.23) * smooth((0.86 - t) / 0.34);
+        let reach = smooth((t - 0.12) / 0.32);
+        let old = original[j] - original[j - 1];
+        let local = old.normalize_or_zero();
+        // Lead upward past the outline of the sleeping back. The end
+        // of the raised arc then curves over the flank towards the tap.
+        let swing = -0.69 * (1. - u * 0.84) * (1. - reach)
+            + reach * (-0.24 + (angle + 1.18) * u.powf(1.25));
+        let (sin, cos) = swing.sin_cos();
+        let goal = v(side * sin, cos, 0.44 + 0.33 * u);
+        let raised = v(goal.dot(axes[0]), goal.dot(axes[1]), goal.dot(axes[2])).normalize_or_zero();
+        let mix = local.lerp(raised, lift) + V::Y * (0.67 * lift * (1. - lift));
+        let dir = if mix.length_squared() > 0.001 {
+            mix.normalize_or_zero()
+        } else {
+            local
+        };
+        curve[j] = curve[j - 1] + dir * old.length();
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 struct Joint {
     direction: V,

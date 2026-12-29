@@ -321,6 +321,7 @@ pub(crate) fn request_tray_game(request: crate::panel::ToyRequest) -> Result<(),
     let game = match request {
         ToyRequest::Hunt => 1,
         ToyRequest::Tidy => 2,
+        ToyRequest::Push => 3,
     };
     unsafe {
         let h = FindWindowW(CLASS, null());
@@ -2158,6 +2159,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
                             let game = match msg.wParam {
                                 1 => crate::panel::ToyRequest::Hunt,
                                 2 => crate::panel::ToyRequest::Tidy,
+                                3 => crate::panel::ToyRequest::Push,
                                 _ => continue,
                             };
                             PANEL_DIRTY.store(true, std::sync::atomic::Ordering::Release);
@@ -2292,7 +2294,9 @@ pub fn run(smoke: bool) -> Result<(), String> {
                         }
                         WM_INPUT => {
                             if !paused
-                                && engine.scene.motion.settings.follow_enabled
+                                && (engine.scene.motion.settings.follow_enabled
+                                    || engine.scene.motion.settings.parked_pat
+                                    || engine.scene.motion.settings.toys_enabled)
                                 && !fullscreen
                                 && GetWindowLongPtrW(h, GWLP_USERDATA) == 0
                             {
@@ -2301,7 +2305,10 @@ pub fn run(smoke: bool) -> Result<(), String> {
                                 // An idle tick or a hidden-pointer probe can both
                                 // be slower than the active cadence. A single
                                 // movement packet must wake either of them.
-                                if edge || next > last + active_period {
+                                if edge
+                                    || engine.scene.motion.settings.follow_enabled
+                                        && next > last + active_period
+                                {
                                     next =
                                         input_deadline(next, last, Instant::now(), active_period);
                                 }
@@ -2410,7 +2417,10 @@ pub fn run(smoke: bool) -> Result<(), String> {
                 if !engine.scene.motion.settings.follow_enabled {
                     arrow.restore()?;
                     frames = CursorFrames::default();
-                    pending = Raw::default();
+                    // Preserve short button edges between low-rate sleep
+                    // frames. Only a real pat or toy grab consumes them.
+                    pending.wheel = 0;
+                    pending.press_after_wheel = false;
                 } else if !attached
                     && frames
                         .present_at(

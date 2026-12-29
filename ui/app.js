@@ -1362,6 +1362,16 @@
       )
     );
 
+    out.push(makeSection('暂停跟随时的睡眠', [
+      sliderRow('parked_sleep_s','熟睡多久后醒来',3,1800,1,'秒',{
+        integer:true,toggleKey:'parked_sleep_timer',hint:'完全睡着后开始计时。关闭后可以一直睡。'
+      }),
+      sliderRow('parked_wake_chance','轻拍唤醒概率',0,100,1,'%',{
+        integer:true,toggleKey:'parked_pat',hint:'左键点在小猫身上才算轻拍。100% 总会醒，0% 让它继续睡。'
+      }),
+      toggleRow('parked_tail_reply','不想醒时扫一下尾巴','朝轻拍的位置甩尾巴，之后接着睡。')
+    ],'轻拍仍会点击下面的窗口。睡眠计时和轻拍都不会让小猫移动到鼠标旁。'));
+
     out.push(
       makeSection(
         '唤醒、呼吸与待机小动作细节',
@@ -3040,6 +3050,14 @@
   function buildSoloPlay(s) {
     const rows = [
       sliderRow('toy_push_weight','推着球走',0,100,1,'权重',{integer:true,toggleKey:'toy_push'}),
+      toggleRow('toy_push_loop','连续推球','双爪贴着球往返。关闭后只推一段。',renderCurrentPage),
+      ...(s.toy_push_loop ? [
+        toggleRow('toy_push_forever','一直推球','抓住球、安排其他玩法或恢复跟随即可结束。',renderCurrentPage),
+        ...(!s.toy_push_forever ? [sliderRow('toy_push_seconds','每轮连续推多久',3,180,1,'秒',{integer:true})] : []),
+        sliderRow('toy_reverse_chance','原路折返概率',0,100,1,'%',{
+          integer:true,hint:'其余时候随机换方向。开启后退时可以倒着把球带回来。'
+        })
+      ] : []),
       sliderRow('toy_bat_weight','左右爪拨球',0,100,1,'权重',{
         integer:true,toggleKey:'toy_bat',hint:'轻拍一到三次，停下来观察。需要开启动作里的拍击。'
       }),
@@ -3047,6 +3065,9 @@
         integer:true,toggleKey:'toy_hunt',hint:'后退蓄力，扑住后再放开。关闭飞扑时贴地靠近。'
       }),
       sliderRow('toy_hunt_rounds','每轮扑抓次数',1,6,1,'次',{integer:true}),
+      sliderRow('toy_miss_chance','飞扑失误概率',0,100,1,'%',{
+        integer:true,toggleKey:'toy_miss',hint:'没按稳时球会弹开。落点线条由「拍击特效」控制。'
+      }),
       sliderRow('toy_tidy_weight','把球收好',0,100,1,'权重',{
         integer:true,toggleKey:'toy_tidy',hint:'放两个以上的球时，偶尔会把它们逐个推到角落。'
       }),
@@ -3063,8 +3084,8 @@
     const actions=h('div',{class:'setting-row'},
       h('div',{class:'row-label'},h('span',{class:'row-title'},'指定下一轮'),
         h('span',{class:'row-hint'},'暂停跟随后使用。单个球也可以手动整理。')),
-      h('div',{class:'row-ctrl'},once('练习捕猎','hunt'),once('整理到角落','tidy')));
-    actions.dataset.search='指定下一轮 练习捕猎 整理到角落';
+      h('div',{class:'row-ctrl'},once('推球','push'),once('练习捕猎','hunt'),once('整理到角落','tidy')));
+    actions.dataset.search='指定下一轮 推球 练习捕猎 整理到角落';
     rows.push(actions);
     return makeSection('自己玩什么',rows,'权重影响自己挑选玩法的频率。小猫会优先换着玩。设为 0 仍可手动安排，关闭开关后停用。');
   }

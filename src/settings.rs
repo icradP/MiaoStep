@@ -91,6 +91,17 @@ pub struct Settings {
     #[serde(deserialize_with = "whole_number")]
     pub toy_tries: u8,
     pub toy_fallback: bool,
+    pub toy_push_loop: bool,
+    pub toy_push_forever: bool,
+    pub toy_push_seconds: f32,
+    pub toy_reverse_chance: f32,
+    pub toy_miss: bool,
+    pub toy_miss_chance: f32,
+    pub parked_sleep_timer: bool,
+    pub parked_sleep_s: f32,
+    pub parked_pat: bool,
+    pub parked_wake_chance: f32,
+    pub parked_tail_reply: bool,
     pub toy_push: bool,
     pub toy_push_weight: f32,
     pub toy_bat: bool,
@@ -342,6 +353,17 @@ impl Default for Settings {
             toy_wait_s: 4.5,
             toy_tries: 2,
             toy_fallback: true,
+            toy_push_loop: true,
+            toy_push_forever: false,
+            toy_push_seconds: 20.,
+            toy_reverse_chance: 42.,
+            toy_miss: true,
+            toy_miss_chance: 28.,
+            parked_sleep_timer: true,
+            parked_sleep_s: 90.,
+            parked_pat: true,
+            parked_wake_chance: 75.,
+            parked_tail_reply: true,
             toy_push: true,
             toy_push_weight: 22.,
             toy_bat: true,
@@ -754,6 +776,11 @@ impl Settings {
         self.toy_idle_s = self.toy_idle_s.clamp(1., 90.);
         self.toy_interest = self.toy_interest.clamp(0., 100.);
         self.toy_delivery = self.toy_delivery.clamp(0., 100.);
+        self.toy_push_seconds = self.toy_push_seconds.clamp(3., 180.);
+        self.toy_reverse_chance = self.toy_reverse_chance.clamp(0., 100.);
+        self.toy_miss_chance = self.toy_miss_chance.clamp(0., 100.);
+        self.parked_sleep_s = self.parked_sleep_s.clamp(3., 1800.);
+        self.parked_wake_chance = self.parked_wake_chance.clamp(0., 100.);
         self.toy_push_weight = self.toy_push_weight.clamp(0., 100.);
         self.toy_bat_weight = self.toy_bat_weight.clamp(0., 100.);
         self.toy_hunt_weight = self.toy_hunt_weight.clamp(0., 100.);
@@ -1201,6 +1228,30 @@ mod tests {
             assert_eq!(profile.validated().reverse_px, expected);
         }
     }
+    #[test]
+    fn new_play_and_parked_sleep_controls_are_bounded_and_persist() {
+        let cfg = Settings::from_profile(
+            r#"{"toy_push_seconds":1,"toy_push_forever":true,
+            "toy_reverse_chance":130,"toy_miss_chance":-5,"parked_sleep_s":5000,
+            "parked_pat":false,"parked_wake_chance":104,"parked_tail_reply":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                cfg.toy_push_seconds,
+                cfg.toy_reverse_chance,
+                cfg.toy_miss_chance
+            ),
+            (3., 100., 0.)
+        );
+        assert_eq!((cfg.parked_sleep_s, cfg.parked_wake_chance), (1800., 100.));
+        assert!(cfg.toy_push_forever && !cfg.parked_pat && !cfg.parked_tail_reply);
+        assert_eq!(
+            Settings::from_profile(&serde_json::to_string(&cfg).unwrap()).unwrap(),
+            cfg
+        );
+    }
+
     #[test]
     fn only_legacy_default_invites_change_and_solo_controls_round_trip() {
         for (json, expected) in [
