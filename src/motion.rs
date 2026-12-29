@@ -725,6 +725,7 @@ pub struct Motion {
     time: f32,
     breath: f32,
     rest: f32,
+    parked_tempo: f32,
     since_travel: f32,
     travelled: bool,
     resume_from_stance: Option<Vec2>,
@@ -829,6 +830,7 @@ impl Motion {
             time: 0.,
             breath: 0.,
             rest: 0.,
+            parked_tempo: 0.,
             since_travel: 4.,
             directional_sit: false,
             destination: None,
@@ -1704,19 +1706,31 @@ impl Motion {
         };
         let waiting = self.settings.reposition
             && self.since_travel <= self.settings.return_delay + self.sparse_extension() + dt;
+        // Draw once after a real quiet interval. Active play keeps
+        // resetting the clock and must not sample once per display tick.
+        let vary =
+            self.desktop_overlay && !self.settings.follow_enabled && self.settings.toy_random;
+        if vary && self.rest < 0.15 && self.rest + dt >= 0.15 {
+            self.parked_tempo = self.twitch.random() as f32 * 2. - 1.;
+        }
+        let rest_step = if vary && self.rest >= 0.15 {
+            dt * (1. + self.parked_tempo * self.settings.parked_idle_variation / 100.)
+        } else {
+            dt
+        };
         let replant = self.desktop_overlay
             && (self.recovery.collecting()
                 || self.recovery.pivoting
                 || waiting
                 || self.idle_travelling())
             && self.rest <= onset
-            && self.rest + dt >= onset;
+            && self.rest + rest_step >= onset;
         self.rest = if travel || activity || animating {
             0.
         } else if replant {
             self.rest
         } else {
-            (self.rest + dt).min(3600.)
+            (self.rest + rest_step).min(3600.)
         };
     }
 

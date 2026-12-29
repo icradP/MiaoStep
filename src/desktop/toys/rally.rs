@@ -143,7 +143,7 @@ impl Rally {
         board: Board,
         n: f32,
         facing: Vec2,
-        rolls: [f32; 4],
+        rolls: [f32; 5],
         cfg: &Settings,
     ) {
         let span = board.max - board.min;
@@ -153,13 +153,21 @@ impl Rally {
             max: board.max - Vec2::splat(margin),
         };
         let old = self.from;
-        let next_orbit = self
-            .orbit
-            .take()
-            .filter(|_| matches!(cfg.toy_push_route, 0 | 2));
+        let next_orbit = self.orbit.take();
+        let varied = cfg.toy_random && cfg.toy_varied_routes;
+        let route = if varied && (cfg.toy_push_route == 0 || rolls[4] < 0.54) {
+            let draw = if cfg.toy_push_route == 0 {
+                rolls[4]
+            } else {
+                rolls[4] / 0.54
+            };
+            1 + (draw * 3.) as u8
+        } else {
+            cfg.toy_push_route
+        };
         let reverse = next_orbit.is_none()
             && self.legs > 0
-            && (!self.retracing || cfg.toy_reverse_chance >= 100.)
+            && (!self.retracing || !varied && cfg.toy_reverse_chance >= 100.)
             && rolls[0] * 100. < cfg.toy_reverse_chance
             && (self.route == Route::Circle || (old - b.pos).length() > 0.28 * n);
         self.from = b.pos;
@@ -176,7 +184,7 @@ impl Rally {
                 Route::Arc => {}
             }
         } else {
-            self.route = match cfg.toy_push_route {
+            self.route = match route {
                 1 => Route::Arc,
                 2 => Route::Circle,
                 3 => Route::Weave,
@@ -275,6 +283,7 @@ mod tests {
             max: vec2(0., 640.),
         };
         let mut cfg = Settings::desktop();
+        cfg.toy_random = false;
         cfg.toy_push_route = 2;
         cfg.toy_reverse_chance = 0.;
         for initial in [vec2(-480., 290.), vec2(-802., 530.), vec2(-122., 123.)] {
@@ -286,7 +295,14 @@ mod tests {
             for _ in 0..1400 {
                 let prev = b.pos;
                 if rally.needs_leg() {
-                    rally.plan(&b, area, 120., vec2(1., 0.), [0.5, 0.72, 0.62, 0.8], &cfg);
+                    rally.plan(
+                        &b,
+                        area,
+                        120.,
+                        vec2(1., 0.),
+                        [0.5, 0.72, 0.62, 0.8, 0.],
+                        &cfg,
+                    );
                 }
                 let aim = rally.step(&mut b, yaw, 1. / 60., 120., 1.);
                 yaw = aim.x.atan2(aim.y / GROUND_Y);
@@ -313,6 +329,7 @@ mod tests {
             max: vec2(1000., 730.),
         };
         let mut cfg = Settings::desktop();
+        cfg.toy_random = false;
         cfg.toy_push_route = 3;
         cfg.toy_reverse_chance = 100.;
         let mut rally = Rally::default();
@@ -320,7 +337,7 @@ mod tests {
             let mut b = toy(vec2(490., 365.));
             rally.legs = 0;
             let dir = crate::settings::direction(i).unwrap();
-            rally.plan(&b, area, 128., dir, [0.12, 0.53, 0.76, 0.19], &cfg);
+            rally.plan(&b, area, 128., dir, [0.12, 0.53, 0.76, 0.19, 0.], &cfg);
             let a = rally.sample(0.22).0;
             let c = rally.sample(0.78).0;
             let normal = vec2(-dir.y, dir.x);
@@ -331,7 +348,7 @@ mod tests {
                 assert!(area.inside(at) && tangent.dot(dir) > 1.);
             }
             b.pos = rally.goal;
-            rally.plan(&b, area, 128., dir, [0.1; 4], &cfg);
+            rally.plan(&b, area, 128., dir, [0.1; 5], &cfg);
             assert!(
                 (rally.sample(0.22).0 - c).length() < 0.01
                     && (rally.sample(0.78).0 - a).length() < 0.01

@@ -75,6 +75,22 @@ pub struct Settings {
     pub toy_count: u8,
     pub toy_autoplay: bool,
     pub toy_fetch: bool,
+    pub toy_random: bool,
+    pub toy_varied_counts: bool,
+    pub toy_varied_routes: bool,
+    pub toy_varied_duration: bool,
+    pub toy_varied_motion: bool,
+    pub toy_quit_chance: f32,
+    pub toy_keep_chance: f32,
+    #[serde(deserialize_with = "whole_number")]
+    pub toy_fetch_rounds: u8,
+    pub toy_rest_seconds: f32,
+    pub parked_idle_variation: f32,
+    pub toy_tease: bool,
+    pub toy_tease_chance: f32,
+    #[serde(deserialize_with = "whole_number")]
+    pub toy_tease_tries: u8,
+    pub toy_tease_seconds: f32,
     pub toy_mixed: bool,
     pub toy_inertia: f32,
     pub toy_watch: bool,
@@ -344,6 +360,20 @@ impl Default for Settings {
             toy_count: 3,
             toy_autoplay: true,
             toy_fetch: true,
+            toy_random: true,
+            toy_varied_counts: true,
+            toy_varied_routes: true,
+            toy_varied_duration: true,
+            toy_varied_motion: true,
+            toy_quit_chance: 12.,
+            toy_keep_chance: 22.,
+            toy_fetch_rounds: 5,
+            toy_rest_seconds: 16.,
+            parked_idle_variation: 20.,
+            toy_tease: true,
+            toy_tease_chance: 55.,
+            toy_tease_tries: 2,
+            toy_tease_seconds: 8.,
             toy_mixed: false,
             toy_inertia: 1.,
             toy_watch: true,
@@ -785,6 +815,14 @@ impl Settings {
         self.toy_watch_s = self.toy_watch_s.clamp(0.15, 2.);
         self.toy_idle_s = self.toy_idle_s.clamp(1., 90.);
         self.toy_interest = self.toy_interest.clamp(0., 100.);
+        self.toy_quit_chance = self.toy_quit_chance.clamp(0., 100.);
+        self.toy_keep_chance = self.toy_keep_chance.clamp(0., 100.);
+        self.toy_fetch_rounds = self.toy_fetch_rounds.clamp(1, 12);
+        self.toy_rest_seconds = self.toy_rest_seconds.clamp(3., 120.);
+        self.parked_idle_variation = self.parked_idle_variation.clamp(0., 45.);
+        self.toy_tease_chance = self.toy_tease_chance.clamp(0., 100.);
+        self.toy_tease_tries = self.toy_tease_tries.clamp(1, 5);
+        self.toy_tease_seconds = self.toy_tease_seconds.clamp(2., 20.);
         self.toy_delivery = self.toy_delivery.clamp(0., 100.);
         self.toy_push_seconds = self.toy_push_seconds.clamp(3., 180.);
         self.toy_reverse_chance = self.toy_reverse_chance.clamp(0., 100.);
@@ -1241,6 +1279,46 @@ mod tests {
             assert_eq!(profile.validated().reverse_px, expected);
         }
     }
+    #[test]
+    fn play_variation_and_teasing_use_persistent_limits() {
+        let cfg = Settings::from_profile(
+            r#"{"toy_tease_chance":222,"toy_tease_tries":0,"toy_tease_seconds":99,
+            "toy_quit_chance":-1,"toy_keep_chance":170,"toy_fetch_rounds":36,"toy_rest_seconds":-5,
+            "toy_wait_pose":4,"toy_push_route":3,"parked_idle_variation":52,"pickup_delay":0.01}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                cfg.toy_tease_chance,
+                cfg.toy_tease_tries,
+                cfg.toy_tease_seconds
+            ),
+            (100., 1, 20.)
+        );
+        assert_eq!(
+            (
+                cfg.toy_quit_chance,
+                cfg.toy_keep_chance,
+                cfg.toy_fetch_rounds,
+                cfg.toy_rest_seconds
+            ),
+            (0., 100., 12, 3.)
+        );
+        assert_eq!(
+            (
+                cfg.toy_wait_pose,
+                cfg.toy_push_route,
+                cfg.parked_idle_variation,
+                cfg.pickup_delay
+            ),
+            (3, 3, 45., 0.12)
+        );
+        assert_eq!(
+            Settings::from_profile(&serde_json::to_string(&cfg).unwrap()).unwrap(),
+            cfg
+        );
+    }
+
     #[test]
     fn new_play_and_parked_sleep_controls_are_bounded_and_persist() {
         let cfg = Settings::from_profile(

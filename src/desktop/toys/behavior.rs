@@ -3,11 +3,13 @@
 //! travel, returning the ball and waiting for the player have separate
 //! clocks. Mouse sampling and ball contacts stay in the parent module.
 use super::*;
+mod lure;
 use crate::{
     Scene,
     desktop::{portal::Portal, pounce::Pounce},
     pose,
 };
+pub(super) use lure::Lure;
 use std::f32::consts::{PI, TAU};
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +118,13 @@ pub(super) struct Behavior {
 }
 
 impl Behavior {
+    pub(super) fn reassess(&mut self) {
+        self.chase = None;
+        self.fixated = 0.;
+        self.from = Vec2::ZERO;
+        self.landing = Vec2::ZERO;
+    }
+
     pub(super) fn clear(&mut self) {
         *self = Self {
             blocked: self.blocked,
@@ -238,7 +247,7 @@ impl World {
         mouse: Vec2,
     ) -> bool {
         let request = self.pending.take();
-        if request.is_none() && self.age < self.delay.max(cfg.toy_idle_s) {
+        if request.is_none() && (self.mood.rest > 0. || self.age < self.delay.max(cfg.toy_idle_s)) {
             return false;
         }
         let next_wait = cfg.toy_idle_s * (1. + 0.55 * self.next());
@@ -291,15 +300,13 @@ impl World {
                 self.another_contact()
             };
             if more {
-                self.behavior.chase = None;
-                self.behavior.fixated = 0.;
-                self.behavior.from = Vec2::ZERO;
-                self.behavior.landing = Vec2::ZERO;
+                self.behavior.reassess();
                 self.enter(Phase::Notice);
             } else {
                 self.enter(Phase::Finish);
             }
         }
+        self.consider_play(cfg, board, mouse, points);
         self.behavior.rise += dt;
         self.behavior.call = 0.;
         self.solo.crouch = 0.;
@@ -334,7 +341,17 @@ impl World {
             self.solo.rally.switch_route(cfg.toy_push_route);
         }
         if phase == Phase::Carry && rally && self.solo.rally.needs_leg() {
-            let rolls = [self.next(), self.next(), self.next(), self.next()];
+            let rolls = [
+                self.next(),
+                self.next(),
+                self.next(),
+                self.next(),
+                if cfg.toy_random && cfg.toy_varied_routes {
+                    self.next()
+                } else {
+                    0.
+                },
+            ];
             self.solo
                 .rally
                 .plan(&self.balls[self.which], board, points, self.dir, rolls, cfg);
@@ -610,7 +627,7 @@ impl World {
                     let span = (ground - hunt.landing).length() / points;
                     hunt.airborne = Chase::Jump.allowed(cfg) && span > 0.32;
                     hunt.duration = if hunt.airborne {
-                        (0.15 + 0.16 * span) / cfg.dash_speed
+                        (0.15 + 0.16 * span) / (cfg.dash_speed * hunt.launch_speed)
                     } else {
                         span / if cfg.run { 2.65 } else { 1.34 }
                     };
@@ -712,6 +729,14 @@ impl World {
                     next = Some(Phase::Release);
                 }
             }
+            Phase::Reconsider => {
+                paw = smooth(1. - age / 0.24);
+                b.lift *= (-dt * 20.).exp();
+                if age >= 0.25 {
+                    b.lift = 0.;
+                    next = Some(Phase::Notice);
+                }
+            }
             Phase::Reach => {
                 aim = self.dir;
                 paw = smooth(age / 0.28);
@@ -721,8 +746,8 @@ impl World {
                 }
             }
             Phase::Carry if rally || self.solo.rally.legs > 0 => {
-                let remaining = cfg.toy_push_seconds - age;
-                let endless = cfg.toy_push_forever && self.pending.is_none();
+                let remaining = self.mood.push_time(cfg) - age;
+                let endless = remaining.is_infinite() && self.pending.is_none();
                 let fade = if endless { 1. } else { smooth(remaining / 0.4) };
                 paw = 1.;
                 self.dir = self.solo.rally.step(b, self.yaw, dt, points, fade);
@@ -842,10 +867,16 @@ impl World {
                     }
                     brain.call = smooth(call / 0.11) * smooth((0.65 - call) / 0.36);
                     if call >= cfg.toy_wait_s {
-                        if brain.invites < cfg.toy_tries {
+                        if brain.invites < self.mood.invitations.min(cfg.toy_tries)
+                            && self.mood.rest <= 0.
+                        {
                             brain.called = false;
                             next = Some(Phase::Offer);
-                        } else if cfg.toy_fallback && cfg.toy_autoplay && !cfg.follow_enabled {
+                        } else if self.mood.rest <= 0.
+                            && cfg.toy_fallback
+                            && cfg.toy_autoplay
+                            && !cfg.follow_enabled
+                        {
                             // A solo round breaks the invitation cycle.
                             brain.deliver = false;
                             self.fetching = false;
@@ -926,6 +957,9 @@ impl World {
             paw_mask,
         });
         if let Some(next) = next {
+            if phase == Phase::Carry && next == Phase::Release && deliver {
+                self.mood.delivered(cfg);
+            }
             if next == Phase::Offer {
                 self.waiting.begin(cfg, self.random, self.behavior.invites);
             }

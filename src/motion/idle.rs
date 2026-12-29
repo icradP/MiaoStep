@@ -28,7 +28,7 @@ impl IdleTimer {
         Self::new(3.4, 2.5, 6., 0., 0x8c9b_af47)
     }
 
-    fn random(&mut self) -> f64 {
+    pub(super) fn random(&mut self) -> f64 {
         let mut x = self.seed;
         x ^= x << 13;
         x ^= x >> 17;

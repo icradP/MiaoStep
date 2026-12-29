@@ -3056,8 +3056,10 @@
       toggleRow('toy_push_loop','连续推球','双爪贴着球往返。关闭后只推一段。',renderCurrentPage),
       ...(s.toy_push_loop ? [
         selectRow('toy_push_route','推球路线',[['随机换路线',0],['自由弧线',1],['绕圈',2],['S 形',3]],'转弯时也会贴着球推，到屏幕边缘会向内绕。'),
-        toggleRow('toy_push_forever','一直推球','抓住球、安排其他玩法或恢复跟随即可结束。',renderCurrentPage),
-        ...(!s.toy_push_forever ? [sliderRow('toy_push_seconds','每轮连续推多久',3,180,1,'秒',{integer:true})] : []),
+        toggleRow('toy_push_forever','一直推球','开启随机时长后会延长这轮，但玩累了会停。抓住球可以接管。',renderCurrentPage),
+        ...(!s.toy_push_forever || s.toy_random && s.toy_varied_duration ? [
+          sliderRow('toy_push_seconds','每轮推球基准时长',3,180,1,'秒',{integer:true})
+        ] : []),
         sliderRow('toy_reverse_chance','原路折返概率',0,100,1,'%',{
           integer:true,hint:'其余时候随机换方向。开启后退时可以倒着把球带回来。'
         })
@@ -3068,7 +3070,7 @@
       sliderRow('toy_hunt_weight','捕猎练习',0,100,1,'权重',{
         integer:true,toggleKey:'toy_hunt',hint:'后退蓄力，扑住后再放开。关闭飞扑时贴地靠近。'
       }),
-      sliderRow('toy_hunt_rounds','每轮扑抓次数',1,6,1,'次',{integer:true}),
+      sliderRow('toy_hunt_rounds','每轮扑抓次数',1,6,1,'次',{integer:true,hint:'开启随机次数时，这是每轮上限。'}),
       sliderRow('toy_miss_chance','飞扑失误概率',0,100,1,'%',{
         integer:true,toggleKey:'toy_miss',hint:'没按稳时球会弹开。落点线条由「拍击特效」控制。'
       }),
@@ -3091,7 +3093,7 @@
       h('div',{class:'row-ctrl'},once('推球','push'),once('练习捕猎','hunt'),once('整理到角落','tidy')));
     actions.dataset.search='指定下一轮 推球 练习捕猎 整理到角落';
     rows.push(actions);
-    return makeSection('自己玩什么',rows,'权重影响自己挑选玩法的频率。小猫会优先换着玩。设为 0 仍可手动安排，关闭开关后停用。');
+    return makeSection('自己玩什么',rows,'权重影响自己挑选玩法的频率。设为 0 仍可手动安排。指定玩法也会遵循随机设置。');
   }
 
   function buildToyBehavior(s) {
@@ -3120,6 +3122,28 @@
     }));
     const blocks = [
       makeSection('观察与兴趣',interest),
+      makeSection('玩兴与休息',[
+        toggleRow('toy_random','随机变化','暂停跟随时生效。关闭后按指定的路线、时长和次数执行。',renderCurrentPage),
+        ...(s.toy_random ? [
+          toggleRow('toy_varied_routes','随机换路线','指定的推球路线会优先出现，中途也会拐向其他路线。'),
+          toggleRow('toy_varied_duration','随机时长','勾选「一直推球」时也会随机停下。关闭此项可持续推球。',renderCurrentPage),
+          toggleRow('toy_varied_counts','随机次数','捕猎、逗猫、巡回和邀请次数在各自的上限内抽取。'),
+          toggleRow('toy_varied_motion','随机步幅和速度','后退的距离、快慢和飞扑距离每次都可能不同。'),
+          sliderRow('toy_quit_chance','半路放弃概率',0,100,1,'%',{integer:true,hint:'追球时可能停下来休息。整理角落不受影响。'}),
+          sliderRow('toy_keep_chance','送球时改主意的概率',0,100,1,'%',{integer:true,hint:'送到一半时改成自己玩，需要开启「小猫自己玩」。'}),
+          sliderRow('toy_fetch_rounds','连续巡回上限',1,12,1,'次',{integer:true}),
+          sliderRow('toy_rest_seconds','累了休息多久',3,120,1,'秒',{integer:true,hint:'这时可以手动安排下一轮。'}),
+          sliderRow('parked_idle_variation','待机节奏浮动',0,45,1,'%',{integer:true,hint:'每轮坐下、趴下和入睡的节奏可快可慢，设为 0 固定。'})
+        ]:[])
+      ]),
+      makeSection('拿球逗猫',[
+        toggleRow('toy_tease','晃动手里的球吸引小猫','暂停跟随后，按住桌面球来回晃动或画圈。单向拖动不会引它追。',renderCurrentPage),
+        ...(s.toy_tease ? [
+          sliderRow('toy_tease_chance','愿意追的概率',0,100,1,'%',{integer:true,hint:'每次拿起球只判断一次。没兴趣时留在原地看。'}),
+          sliderRow('toy_tease_tries','最多追几次',1,5,1,'次',{integer:true}),
+          sliderRow('toy_tease_seconds','最多追多久',2,20,1,'秒',{integer:true,hint:'追不到就坐下看。放下球再拿起，才能重新邀请。'})
+        ]:[])
+      ]),
       makeSection('追球方式',modes,'开关与「动作开关」同步。权重越高，追球时越常选中。设为 0 只停用这一种追球方式，全部为 0 时不追球。')
     ];
     if (s.toy_autoplay) blocks.push(buildSoloPlay(s));

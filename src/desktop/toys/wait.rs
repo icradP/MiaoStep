@@ -11,6 +11,12 @@ pub(super) struct Waiting {
 }
 
 impl Waiting {
+    pub fn observe(&mut self, cfg: &Settings, dt: f32) {
+        self.seconds += dt;
+        self.choice = if cfg.sit { 2 } else { 1 };
+        self.weight = (self.weight + dt / 0.56).min(1.);
+    }
+
     pub fn begin(&mut self, cfg: &Settings, seed: u64, invitations: u8) {
         let pick = if cfg.toy_wait_pose == 0 {
             let choices = [2, 3, 1];

@@ -3,6 +3,7 @@
 //! in desktop points. No play action generates an OS mouse or keyboard event.
 use super::Input;
 mod behavior;
+mod mood;
 mod rally;
 mod solo;
 mod wait;
@@ -240,6 +241,7 @@ enum Phase {
     Offer,
     Approach,
     Reach,
+    Reconsider,
     Carry,
     Release,
     Watch,
@@ -325,6 +327,8 @@ pub(crate) struct World {
     pub balls: Vec<Toy>,
     pub(super) action: Option<Action>,
     behavior: Behavior,
+    mood: mood::Mood,
+    lure: behavior::Lure,
     waiting: wait::Waiting,
     solo: Solo,
     pending: Option<Game>,
@@ -374,6 +378,8 @@ impl World {
         self.rest(2.2);
     }
     fn rest(&mut self, wait: f32) {
+        self.mood.reset_round();
+        self.lure = Default::default();
         self.solo = Solo::default();
         self.portal = None;
         self.behavior.clear();
@@ -537,10 +543,14 @@ impl World {
             let launch = grab.throw_velocity(b.radius);
             b.velocity = launch;
             self.grab = None;
+            if !self.lure.committed() {
+                self.rest(1.8);
+            }
             self.protected = Some((index, 0.42));
             self.age = 0.;
             if cfg.toy_fetch
                 && cfg.actions_enabled
+                && self.mood.rest <= 0.
                 && !cfg.attached()
                 && !self.behavior.blocked
                 && launch != Vec2::ZERO
@@ -606,13 +616,20 @@ impl World {
         self.protected = self
             .protected
             .and_then(|(id, left)| (left > dt).then_some((id, left - dt)));
+        self.mood
+            .advance(cfg, dt, self.phase == Phase::Rest && self.action.is_none());
         self.control(cfg, i, board, dt, point, old_mouse, yaw);
         let held = self.grab.as_ref().map(|g| g.index);
         let protected = self.protected.map(|p| p.0);
         let controlled = held.or_else(|| {
             (matches!(
                 self.phase,
-                Phase::Hook | Phase::Carry | Phase::Reach | Phase::Catch | Phase::Swat
+                Phase::Hook
+                    | Phase::Carry
+                    | Phase::Reach
+                    | Phase::Catch
+                    | Phase::Swat
+                    | Phase::Reconsider
             ) || (self.phase == Phase::Spring && self.solo.landed && !self.solo.escaped))
                 .then_some(self.which)
         });
@@ -665,7 +682,20 @@ impl World {
                 }
             }
         }
-        if held.is_none()
+        let teasing = cfg.toy_tease
+            && self.mood.rest <= 0.
+            && !cfg.follow_enabled
+            && cfg.actions_enabled
+            && !self.behavior.blocked
+            && board.inside(ground);
+        if teasing && (held.is_some() || self.lure.committed()) {
+            let index = held.unwrap_or(self.which);
+            if index < self.balls.len() {
+                self.tease(index, dt, ground, yaw, i.points, board, cfg);
+            } else {
+                self.rest(1.8);
+            }
+        } else if held.is_none()
             && cfg.actions_enabled
             && !self.behavior.blocked
             && board.inside(ground)
@@ -679,7 +709,11 @@ impl World {
         } else if self.phase != Phase::Rest || self.action.is_some() {
             self.rest(2.2);
         }
-        self.waiting.advance(cfg, self.phase == Phase::Offer, dt);
+        if self.lure.sitting() {
+            self.waiting.observe(cfg, dt);
+        } else {
+            self.waiting.advance(cfg, self.phase == Phase::Offer, dt);
+        }
         self.moving = self.action.is_some() || held.is_some() || self.waiting.weight > 0.;
         let mut colliders = [(Vec2::ZERO, 0.); 25];
         for (j, b) in self.balls.iter_mut().enumerate() {
@@ -735,6 +769,7 @@ mod tests {
     use crate::desktop::Pet;
     fn config() -> Settings {
         Settings {
+            toy_random: false,
             toys_enabled: true,
             toy_count: 3,
             toy_mixed: true,
@@ -780,6 +815,7 @@ mod tests {
     fn player() -> Pet {
         let mut pet = Pet::new();
         let s = &mut pet.scene.motion.settings;
+        s.toy_random = false;
         s.follow_enabled = false;
         s.toys_enabled = true;
         s.toy_count = 1;
@@ -797,6 +833,289 @@ mod tests {
         pet.toys.balls[0].pos = vec2(782., 278.);
         pet.toys.age = 2.5;
         pet
+    }
+
+    fn teaser() -> Pet {
+        let mut p = player();
+        let s = &mut p.scene.motion.settings;
+        s.toy_tease = true;
+        s.toy_tease_chance = 100.;
+        s.toy_tease_tries = 2;
+        s.toy_tease_seconds = 12.;
+        s.toy_watch_s = 0.17;
+        s.toy_autoplay = false;
+        s.toy_interest = 0.;
+        p
+    }
+
+    fn shake(p: &mut Pet) {
+        for t in 0..=32 {
+            p.sample(at(
+                vec2(
+                    782.,
+                    278. + 55. * (t as f32 * std::f32::consts::TAU / 32.).sin(),
+                ),
+                1,
+            ));
+        }
+    }
+
+    #[test]
+    fn simple_drag_or_uninterested_cat_does_not_start_pursuit() {
+        for mode in 0..3 {
+            let mut p = teaser();
+            if mode == 1 {
+                p.scene.motion.settings.toy_tease_chance = 0.;
+            }
+            if mode == 2 {
+                p.scene.motion.settings.toy_tease = false;
+            }
+            let start = p.last_ground.unwrap();
+            for t in 0..255 {
+                let target = if mode == 0 {
+                    vec2(782. - (t as f32 * 5.).min(556.), 278.)
+                } else {
+                    vec2(782., 278. + 55. * (t as f32 * 0.31).sin())
+                };
+                p.sample(at(target, 1));
+                assert!((p.last_ground.unwrap() - start).length() < 0.02);
+                assert!(p.toys.action.is_none() && p.toys.held().is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn lure_uses_each_enabled_mode_and_never_steals_a_caught_ball() {
+        use super::behavior::Chase::*;
+        for style in [Walk, Run, Jump, Portal] {
+            let mut p = teaser();
+            let s = &mut p.scene.motion.settings;
+            s.walk = style == Walk;
+            s.run = style == Run;
+            s.dash = style == Jump;
+            s.portal = style == Portal;
+            shake(&mut p);
+            let mark = vec2(782., 278.);
+            let mut paw = false;
+            let mut caught = false;
+            let mut through = false;
+            let mut air = false;
+            for _ in 0..850 {
+                p.sample(at(mark, 1));
+                let w = &p.toys;
+                assert!((w.held().unwrap().0 - mark).length() < 0.1);
+                through |= p.portal_layer().is_some();
+                air |= p.scene.render.lift > 4.;
+                if let Some(a) = w.action {
+                    paw |= a.pose > 0.85;
+                    caught |= a.hug > 0.32;
+                    assert_eq!(a.bubble, 0.);
+                }
+                if w.lure.sitting() {
+                    break;
+                }
+            }
+            assert_eq!(p.toys.behavior.chase, Some(style));
+            assert!(
+                p.toys.lure.sitting() && paw && caught,
+                "{style:?}: paw {paw}, hold {caught}"
+            );
+            assert_eq!(through, style == Portal);
+            if style == Jump {
+                assert!(air);
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_misses_end_in_a_stationary_sit_and_a_new_grip_can_restart_play() {
+        let mut pet = teaser();
+        shake(&mut pet);
+        let mut target = vec2(782., 278.);
+        let mut attempts = 0;
+        for _ in 0..800 {
+            pet.sample(at(target, 1));
+            if pet.toys.lure.attempts != attempts {
+                attempts = pet.toys.lure.attempts;
+                target = if attempts == 1 {
+                    vec2(147., 334.)
+                } else {
+                    vec2(777., 320.)
+                };
+            }
+            if pet.toys.lure.sitting() {
+                break;
+            }
+        }
+        assert_eq!(attempts, 2);
+        assert!(pet.toys.lure.sitting());
+        let stopped = pet.last_ground.unwrap();
+        for t in 0..245 {
+            let at_ball = target + vec2(0., (t as f32 * 0.17).sin() * 95.);
+            pet.sample(at(at_ball, 1));
+            assert!((pet.last_ground.unwrap() - stopped).length() < 0.02);
+            assert!((pet.toys.action.unwrap().look - at_ball).length() < 0.05);
+        }
+        assert_eq!(pet.toys.waiting.choice, 2);
+        assert!(pet.toys.waiting.weight > 0.99);
+        for _ in 0..12 {
+            pet.sample(at(target, 1));
+        }
+        pet.sample(at(target, 0));
+        assert!(!pet.toys.fetching && !pet.toys.lure.sitting());
+        pet.toys.balls[0].pos = vec2(782., 278.);
+        shake(&mut pet);
+        assert!(pet.toys.action.is_some() && !pet.toys.lure.sitting());
+    }
+
+    #[test]
+    fn throwing_during_an_airborne_tease_completes_the_locked_jump_then_fetches() {
+        let mut pet = teaser();
+        let s = &mut pet.scene.motion.settings;
+        s.walk = false;
+        s.run = false;
+        s.dash = true;
+        s.portal = false;
+        shake(&mut pet);
+        let a = vec2(782., 278.);
+        for _ in 0..200 {
+            pet.sample(at(a, 1));
+            if pet.toys.lure.committed() {
+                break;
+            }
+        }
+        assert!(pet.toys.lure.committed());
+        for tick in 1..=5 {
+            pet.sample(at(a - vec2(12. * tick as f32, 0.), 1));
+        }
+        let end = a - vec2(60., 0.);
+        pet.sample(at(end, 0));
+        assert!(pet.toys.lure.committed() && pet.toys.fetching);
+        pet.scene.motion.settings.walk = true;
+        for _ in 0..1000 {
+            pet.sample(at(end, 0));
+            if pet.toys.phase == Phase::Offer {
+                break;
+            }
+        }
+        assert_eq!(pet.toys.phase, Phase::Offer);
+    }
+
+    #[test]
+    fn a_tired_cat_stops_on_the_way_and_observes_a_rest_interval() {
+        let mut p = player();
+        let s = &mut p.scene.motion.settings;
+        s.toy_random = true;
+        s.toy_quit_chance = 100.;
+        s.toy_rest_seconds = 4.;
+        s.run = false;
+        let first = p.last_ground.unwrap();
+        let ball = p.toys.balls[0].pos;
+        for _ in 0..610 {
+            p.sample(scene());
+            if p.toys.phase == Phase::Rest {
+                break;
+            }
+        }
+        let stopped = p.last_ground.unwrap();
+        assert!(p.toys.mood.rest > 3.9 && (first - stopped).length() > 1.);
+        assert!((stopped - ball).length() > 80.);
+        for _ in 0..175 {
+            p.sample(scene());
+            assert!(p.toys.action.is_none());
+            assert_eq!(p.toys.balls[0].pos, ball);
+        }
+        assert!(p.toys.mood.rest > 0.);
+    }
+
+    #[test]
+    fn midway_change_of_plan_keeps_contact_and_the_same_ball() {
+        let mut p = player();
+        let s = &mut p.scene.motion.settings;
+        s.toy_random = true;
+        s.toy_quit_chance = 0.;
+        s.toy_keep_chance = 100.;
+        s.toy_bat = false;
+        s.toy_hunt = false;
+        s.toy_push_forever = true;
+        s.toy_push_seconds = 3.;
+        let mut changed = false;
+        let mut frames = 0;
+        for _ in 0..1500 {
+            let was = p.toys.behavior.deliver;
+            let before = p.toys.balls[0].pos;
+            p.sample(scene());
+            let w = &p.toys;
+            if was && !w.behavior.deliver {
+                assert_eq!(w.solo.game, Some(Game::Push));
+                assert!(w.balls[0].pos.x > 490. && w.balls[0].pos.x < 768.);
+                assert!((before - w.balls[0].pos).length() < 4.);
+                assert!(w.action.unwrap().pose > 0.98);
+                changed = true;
+            }
+            if changed && w.phase == Phase::Carry {
+                frames += 1;
+            }
+            if w.phase == Phase::Rest {
+                break;
+            }
+        }
+        assert!(changed && (148..460).contains(&frames), "{frames}");
+        assert_eq!(p.toys.phase, Phase::Rest);
+    }
+
+    #[test]
+    fn random_rounds_and_retreats_vary_even_with_a_manual_request() {
+        let mut cfg = config();
+        cfg.follow_enabled = false;
+        cfg.toy_count = 1;
+        cfg.toy_random = true;
+        cfg.toy_hunt_rounds = 5;
+        cfg.toy_push_forever = true;
+        let mut w = world(&cfg);
+        let board = Board::from(scene());
+        let at = vec2(460., 320.);
+        let mut counts = 0u32;
+        let mut tempos = Vec::new();
+        let mut distances = Vec::new();
+        for _ in 0..100 {
+            w.rest(0.);
+            assert!(w.start_solo(&cfg, board, at, 112., Some(Game::Hunt)));
+            assert!((1..=5).contains(&w.solo.remaining));
+            counts |= 1 << w.solo.remaining;
+            w.solo.prepare(at, vec2(1., 0.), board, 112., &cfg);
+            let span = (at - w.solo.retreat).length();
+            distances.push(span);
+            tempos.push(span / w.solo.duration);
+        }
+        let variation = |values: Vec<f32>| {
+            values.iter().copied().fold(f32::MIN, f32::max)
+                - values.iter().copied().fold(f32::MAX, f32::min)
+        };
+        assert_eq!(counts.count_ones(), 5);
+        assert!(variation(distances) > 80. && variation(tempos) > 45.);
+    }
+
+    #[test]
+    fn consecutive_deliveries_exhaust_a_budget_even_when_the_player_regrabs() {
+        let mut cfg = config();
+        cfg.follow_enabled = false;
+        cfg.toy_random = true;
+        cfg.toy_varied_counts = false;
+        cfg.toy_fetch_rounds = 2;
+        cfg.toy_quit_chance = 0.;
+        cfg.toy_keep_chance = 0.;
+        let mut w = world(&cfg);
+        let board = Board::from(scene());
+        for i in 1..=2 {
+            w.rest(0.);
+            w.behavior.deliver = true;
+            w.consider_play(&cfg, board, vec2(460., 320.), 112.);
+            w.mood.delivered(&cfg);
+            assert_eq!(w.mood.rest > 0., i == 2);
+        }
+        w.mood.advance(&cfg, cfg.toy_rest_seconds + 0.1, true);
+        assert_eq!(w.mood.rest, 0.);
     }
 
     #[test]
@@ -1753,6 +2072,7 @@ mod tests {
         for follow in [true, false] {
             let mut pet = Pet::new();
             let cfg = &mut pet.scene.motion.settings;
+            cfg.toy_random = false;
             cfg.toys_enabled = true;
             cfg.toy_count = 1;
             cfg.toy_fetch = true;
@@ -1931,6 +2251,7 @@ mod tests {
     fn parked_cat_reaches_lifts_pushes_releases_and_tracks_the_toy() {
         let mut pet = Pet::new();
         let cfg = &mut pet.scene.motion.settings;
+        cfg.toy_random = false;
         cfg.toys_enabled = true;
         cfg.follow_enabled = false;
         cfg.toy_idle_s = 1.;

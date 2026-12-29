@@ -24,7 +24,7 @@ impl Game {
         }
     }
 
-    fn pick(s: &Settings, count: usize, last: Option<Self>, unit: f32) -> Option<Self> {
+    pub(super) fn pick(s: &Settings, count: usize, last: Option<Self>, unit: f32) -> Option<Self> {
         let choices = [
             (Self::Push, s.toy_push_weight),
             (Self::Bat, s.toy_bat_weight),
@@ -148,6 +148,9 @@ impl Rack {
 pub(super) struct Solo {
     pub rally: super::rally::Rally,
     pub slip: f32,
+    pub stride_roll: f32,
+    pub speed_roll: f32,
+    pub launch_speed: f32,
     pub deflection: f32,
     pub power: f32,
     pub landed: bool,
@@ -223,11 +226,27 @@ impl Solo {
         self.start = ground;
         self.landed = false;
         self.escaped = false;
-        self.retreat = area.stance(ground - dir * (n * (0.63 + 0.32 * self.tension)), n);
+        let varied = cfg.toy_random && cfg.toy_varied_motion;
+        let distance = if varied {
+            0.42 + 1.0 * self.stride_roll
+        } else {
+            0.8
+        };
+        self.retreat = area.stance(ground - dir * n * distance, n);
         if !cfg.backstep {
             self.retreat = ground;
         }
-        self.duration = 0.32 + 0.58 * (self.retreat - ground).length() / n;
+        let tempo = if varied {
+            0.76 + 0.58 * self.speed_roll
+        } else {
+            1.
+        };
+        self.launch_speed = if varied {
+            0.84 + 0.30 * self.tension
+        } else {
+            1.
+        };
+        self.duration = (0.32 + 0.58 * (self.retreat - ground).length() / n) / tempo;
     }
     pub fn pose(&self, p: &mut Pose) {
         let k = self.crouch;
@@ -317,8 +336,13 @@ impl World {
         };
         if kind == Game::Hunt {
             solo.slip = self.next();
+            solo.stride_roll = self.next();
+            solo.speed_roll = self.next();
         }
         solo.remaining = match kind {
+            Game::Hunt if cfg.toy_random && cfg.toy_varied_counts => {
+                super::mood::Mood::count(cfg.toy_hunt_rounds, self.next())
+            }
             Game::Hunt => cfg.toy_hunt_rounds,
             Game::Bat => 1 + (self.next() * 3.) as u8,
             Game::Tidy => {
@@ -357,6 +381,8 @@ impl World {
             self.solo.flick = self.next();
             if self.solo.game == Some(Game::Hunt) {
                 self.solo.slip = self.next();
+                self.solo.stride_roll = self.next();
+                self.solo.speed_roll = self.next();
             }
         } else {
             return false;
