@@ -25,8 +25,8 @@ pub(crate) struct Gaze {
     pitch: f32,
     lift: f32,
     eyes: [Vec2; 2],
-    #[cfg(test)]
     pub(crate) forward: V,
+    pub(crate) toy_yaw: Option<f32>,
     #[cfg(test)]
     pub(crate) projection: [(Vec2, Vec2, f32); 2],
 }
@@ -72,7 +72,16 @@ impl Gaze {
         let dy = cursor.y - head.o.y;
         let heading = head.z.x.atan2(head.z.z);
         let face = smooth((head.z.z + 0.65) / 0.94);
-        let turn = if input.parked {
+        let turn = if let Some(goal) = self.toy_yaw.take() {
+            // The toy sits on the desk, possibly *behind* the cat. Keep
+            // the neck inside its range while the feet catch up.
+            let pitch = crate::motion::GROUND_Y;
+            let chest = head
+                .z
+                .x
+                .atan2(head.z.z * (1. - pitch * pitch).sqrt() - head.z.y * pitch);
+            crate::motion::wrap(goal - chest).clamp(-0.91, 0.91)
+        } else if input.parked {
             // A stationary torso cannot turn to share the movement. Let
             // the head look across the chest without twisting behind it.
             let aim = dx.atan2(52. + 0.42 * dy.abs()).clamp(-0.94, 0.94);
@@ -142,10 +151,7 @@ impl Gaze {
         });
         // Track each iris independently. The head is curved, so a local
         // movement along an eyelid also changes the depth of that eye.
-        #[cfg(test)]
-        {
-            self.forward = aimed.z;
-        }
+        self.forward = aimed.z;
         let [spacing, level, ..] = cat.eyes;
         let [width, height, depth] = cat.head;
         let z = depth

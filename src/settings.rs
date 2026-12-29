@@ -77,6 +77,24 @@ pub struct Settings {
     pub toy_fetch: bool,
     pub toy_mixed: bool,
     pub toy_inertia: f32,
+    pub toy_watch: bool,
+    pub toy_watch_s: f32,
+    pub toy_no_wake: bool,
+    pub toy_idle_s: f32,
+    pub toy_interest: f32,
+    pub toy_delivery: f32,
+    pub toy_invite: bool,
+    pub toy_meow: bool,
+    pub toy_bubble: bool,
+    pub toy_message: String,
+    pub toy_wait_s: f32,
+    #[serde(deserialize_with = "whole_number")]
+    pub toy_tries: u8,
+    pub toy_fallback: bool,
+    pub toy_walk_weight: f32,
+    pub toy_run_weight: f32,
+    pub toy_dash_weight: f32,
+    pub toy_portal_weight: f32,
     #[serde(deserialize_with = "whole_number")]
     pub fps: u32,
     #[serde(deserialize_with = "whole_number")]
@@ -299,6 +317,23 @@ impl Default for Settings {
             toy_fetch: true,
             toy_mixed: false,
             toy_inertia: 1.,
+            toy_watch: true,
+            toy_watch_s: 0.45,
+            toy_no_wake: true,
+            toy_idle_s: 6.,
+            toy_interest: 70.,
+            toy_delivery: 60.,
+            toy_invite: true,
+            toy_meow: true,
+            toy_bubble: true,
+            toy_message: "喵，再丢一次".into(),
+            toy_wait_s: 4.5,
+            toy_tries: 2,
+            toy_fallback: true,
+            toy_walk_weight: 44.,
+            toy_run_weight: 35.,
+            toy_dash_weight: 16.,
+            toy_portal_weight: 5.,
             fps: 120,
             transition_fps: 60,
             idle_fps: 30,
@@ -693,6 +728,23 @@ impl Settings {
         self.yarn_model.validate();
         self.toy_count = self.toy_count.clamp(1, 24);
         self.toy_inertia = self.toy_inertia.clamp(0.3, 3.);
+        self.toy_watch_s = self.toy_watch_s.clamp(0.15, 2.);
+        self.toy_idle_s = self.toy_idle_s.clamp(1., 90.);
+        self.toy_interest = self.toy_interest.clamp(0., 100.);
+        self.toy_delivery = self.toy_delivery.clamp(0., 100.);
+        self.toy_wait_s = self.toy_wait_s.clamp(1., 30.);
+        self.toy_tries = self.toy_tries.clamp(1, 5);
+        self.toy_walk_weight = self.toy_walk_weight.clamp(0., 100.);
+        self.toy_run_weight = self.toy_run_weight.clamp(0., 100.);
+        self.toy_dash_weight = self.toy_dash_weight.clamp(0., 100.);
+        self.toy_portal_weight = self.toy_portal_weight.clamp(0., 100.);
+        self.toy_message = self
+            .toy_message
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(8)
+            .collect();
         self.walk_speed = self.walk_speed.clamp(3.0, 100.0);
         self.run_speed = self.run_speed.clamp(60.0, 600.0);
         self.reverse_px = self.reverse_px.clamp(4.0, 55.0);
@@ -1111,6 +1163,31 @@ mod tests {
             assert_eq!(profile.validated().reverse_px, expected);
         }
     }
+    #[test]
+    fn toy_preferences_round_trip_and_clamp_without_changing_global_actions() {
+        let s:Settings=serde_json::from_str(r#"{"toy_watch_s":0.001,"toy_wait_s":200,"toy_interest":-30,
+            "toy_delivery":126,"toy_tries":11,"toy_meow":false,"toy_message":"  一二三四五六七八九  ",
+            "toy_portal_weight":999,"portal":false,"toy_dash_weight":0,"dash":true}"#).unwrap();
+        let s = s.validated();
+        assert_eq!(
+            (
+                s.toy_watch_s,
+                s.toy_wait_s,
+                s.toy_interest,
+                s.toy_delivery,
+                s.toy_tries
+            ),
+            (0.15, 30., 0., 100., 5)
+        );
+        assert_eq!(s.toy_message, "一二三四五六七八");
+        assert!(s.toy_no_wake && !s.toy_meow && s.toy_bubble);
+        assert!(s.dash && s.toy_dash_weight == 0. && !s.portal && s.toy_portal_weight == 100.);
+        assert_eq!(
+            serde_json::from_slice::<Settings>(&serde_json::to_vec(&s).unwrap()).unwrap(),
+            s
+        );
+    }
+
     #[test]
     fn bubble_text_keeps_eight_unicode_characters() {
         let profile: Settings =

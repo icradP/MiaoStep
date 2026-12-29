@@ -50,6 +50,56 @@ enum Phase {
 }
 
 impl Pounce {
+    // Sample the regular anticipation, flight and braking poses for a
+    // committed toy jump. Both paws and ground travel use the same phase.
+    pub(super) fn for_toy(
+        from: Vec2,
+        to: Vec2,
+        time: f32,
+        duration: f32,
+        brake: f32,
+    ) -> (Self, Vec2, bool) {
+        let yaw = bearing(to - from);
+        let t = time - 0.13;
+        let (phase, elapsed, at) = if t < 0. {
+            (Phase::Load, time, from)
+        } else if t < duration {
+            let progress = t / duration;
+            let at = from.lerp(to, progress + 0.14 * progress * (1. - progress));
+            (
+                Phase::Air {
+                    from,
+                    to,
+                    focus: to,
+                    yaw,
+                    duration,
+                    power: 0.94,
+                },
+                t,
+                at,
+            )
+        } else {
+            (
+                Phase::Brake {
+                    at: to,
+                    yaw,
+                    duration: brake,
+                },
+                t - duration,
+                to,
+            )
+        };
+        (
+            Self {
+                phase,
+                elapsed,
+                ..Self::default()
+            },
+            at,
+            t >= duration + brake,
+        )
+    }
+
     #[cfg(any(windows, test))]
     pub(super) fn change_pixel_scale(&mut self, ratio: f32) {
         match &mut self.phase {

@@ -591,7 +591,7 @@ impl Pet {
     }
 
     pub(crate) fn portal_layer(&self) -> Option<(Vec2, &[u32])> {
-        self.portal.as_ref()?.layer()
+        self.portal.as_ref().or(self.toys.portal.as_ref())?.layer()
     }
 
     pub(crate) fn sample(&mut self, input: Input) -> Frame {
@@ -626,6 +626,7 @@ impl Pet {
         }
         let pointer = vec2(input.x, input.y);
         let foot = vec2(95., 126.) * (input.points / 190.);
+        self.toys.perceive(&self.scene);
         self.toys.update(
             &self.scene.motion.settings,
             input,
@@ -707,6 +708,9 @@ impl Pet {
             );
             frame.x = pos.x;
             frame.y = pos.y;
+            if let Some(portal) = &mut self.toys.portal {
+                portal.translate_entry(delta);
+            }
             frame
         } else {
             self.render_sample(input, None)
@@ -720,6 +724,16 @@ impl Pet {
                 && let Some(voice) = self.scene.message()
             {
                 voice.paint(&mut self.pixels, frame.pixels as usize, false);
+            } else if let Some(action) = play.filter(|a| a.bubble > 0.01) {
+                let message = crate::fx::Message {
+                    head: self.scene.render.head_pos,
+                    time: self.scene.time as f32,
+                    amount: action.bubble,
+                    text: &self.scene.motion.settings.toy_message,
+                    loud: true,
+                };
+                let below = input.top + frame.y < 0.;
+                message.paint(&mut self.pixels, frame.pixels as usize, below);
             }
             // Fading cannot affect the measured silhouette or grip.
             appearance::fade(&mut self.pixels, self.scene.motion.settings.pet_opacity);
@@ -857,7 +871,16 @@ impl Pet {
         }
         // Pointer packets during a fall do not drive walking, a second
         // shake, or a pounce. Only the current destination matters on wake.
-        let (raw, mut step) = if holding_fall {
+        let (raw, mut step) = if let Some(play) = self.toys.action {
+            // Play has its own planted ground path. Do not interpret a
+            // moving ball or a portal exit as a mouse flick or a shake.
+            self.pursuit = Pursuit {
+                previous: Some(point),
+                ..Default::default()
+            };
+            self.scene.motion.attend_to_toy(play.yaw);
+            (Vec2::ZERO, Vec2::ZERO)
+        } else if holding_fall {
             self.pursuit.destination = None;
             (Vec2::ZERO, Vec2::ZERO)
         } else if self.attached {
@@ -1126,7 +1149,13 @@ impl Pet {
         // Native windows land on whole display pixels. Carry the fraction
         // into the ray origins so the cat and its contact shadow stay on
         // the continuous path, even when the window moves by one pixel.
-        let screen = (point + if self.parked { -foot } else { predicted }) * input.scale;
+        let screen = (point
+            + if parked_gaze.is_some() {
+                -foot
+            } else {
+                predicted
+            })
+            * input.scale;
         let subpixel = vec2(screen.x - screen.x.round(), screen.y - screen.y.round())
             * (density / input.scale);
         scene.render.subpixel = subpixel;
@@ -1175,7 +1204,11 @@ impl Pet {
         };
         if scene.motion.settings.gaze_enabled {
             if let Some((aim, edge)) = parked_gaze {
-                let weight = attention * scene.motion.parked_attention();
+                let weight = if self.toys.action.is_some() {
+                    1. - fx.sleep
+                } else {
+                    attention * scene.motion.parked_attention()
+                };
                 scene
                     .render
                     .gaze
@@ -1192,7 +1225,8 @@ impl Pet {
         } else {
             scene.render.gaze = Default::default();
         }
-        if let Some(portal) = &mut self.portal {
+        self.toys.animate(scene, &mut state.0);
+        if let Some(portal) = self.portal.as_mut().or(self.toys.portal.as_mut()) {
             portal.prepare(
                 scene,
                 &mut state.0,
@@ -1204,20 +1238,20 @@ impl Pet {
         }
         // Apply the paw on top of the airborne pose, after drawing the
         // trailing half of a portal so it never receives a second impact.
-        let striking = actions::strike(
-            scene,
-            &mut state.0,
-            state.1,
-            cursor,
-            input,
-            n as usize,
-            swing,
-        );
+        let striking = self.toys.action.is_none()
+            && actions::strike(
+                scene,
+                &mut state.0,
+                state.1,
+                cursor,
+                input,
+                n as usize,
+                swing,
+            );
         self.pointer
             .contact(scene, &mut state.0, cursor, input, n as usize);
         scene.render.gaze.pivot = transfer.map_or(0., |step| step.weight());
         if let Some(play) = self.toys.action {
-            scene.render.gaze.pivot = play.attention() * 0.78;
             play.paint(&mut state.0, &mut scene.render, foot, density);
         }
         if let Some(step) = transfer {
@@ -1229,7 +1263,7 @@ impl Pet {
             }
         }
         scene.paint_frame_into(&mut self.pixels, state, n as usize);
-        if let Some(portal) = &self.portal {
+        if let Some(portal) = self.portal.as_ref().or(self.toys.portal.as_ref()) {
             portal.paint(&mut self.pixels, n as usize, &scene.render, subpixel);
         }
         // Re-clamping the panel around an outstretched paw would move

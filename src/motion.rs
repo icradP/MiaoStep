@@ -2742,6 +2742,27 @@ impl Motion {
         (1. - curve(0.025, 0.40, nod)) * (1. - self.effects.meow)
     }
 
+    // A toy is a low-priority stimulus. It cannot interrupt a nap, a
+    // stretch, a wash or the recovery from a fall/real user gesture.
+    pub(crate) fn ready_for_play(&self) -> bool {
+        let sleeping = self.effects.sleep > 0.01
+            || (self.settings.sleep && self.sleep_age() >= 0.)
+            || self.dozing().is_some();
+        (!self.settings.toy_no_wake || !sleeping)
+            && self.wake <= 0.
+            && !self.stretching()
+            && self.grooming().is_none()
+            && !self.fallen()
+            && !self.rolling()
+            && self.effects.happy < 0.01
+    }
+
+    pub(crate) fn attend_to_toy(&mut self, yaw: f32) {
+        self.rest = 0.;
+        self.drowsy = false;
+        self.step_around_heel(yaw, yaw);
+    }
+
     fn relax(&self, p: &mut Pose) {
         let r = self.rest;
         let t = self.time;

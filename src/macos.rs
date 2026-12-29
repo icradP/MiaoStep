@@ -328,6 +328,14 @@ pub extern "C" fn miaostep_frame(mut input: Input, short_edge: f32, keep_arrow: 
             input.skin = st.pet.scene.current() as u32;
             st.pet.pointer.keep_arrow = keep_arrow != 0;
             let f = st.pet.sample(input);
+            if f.pixels != 0
+                && let Some(wav) = st.pet.toys.take_invitation()
+            {
+                unsafe extern "C" {
+                    fn miaostep_play_invitation(bytes: *const u8, count: usize);
+                }
+                unsafe { miaostep_play_invitation(wav.as_ptr(), wav.len()) };
+            }
             let ball = &st.pet.pointer;
             let side = ball.side as f32 * input.points / f.pixels.max(1) as f32;
             st.toys.clear();

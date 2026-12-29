@@ -4,6 +4,18 @@ import QuartzCore
 
 private weak var sharedDelegate: MiaoStep?
 
+// Keep the short invitation alive through playback. The shared simulation
+// emits only the leading edge, never a new sound for every rendered frame.
+private var invitation: NSSound?
+
+@_cdecl("miaostep_play_invitation")
+public func miaostepPlayInvitation(_ bytes: UnsafePointer<UInt8>, _ count: Int) {
+    if invitation == nil {
+        invitation = NSSound(data: Data(bytes: bytes, count: count))
+    }
+    invitation?.play()
+}
+
 @_cdecl("miaostep_update_available")
 public func miaostepUpdateAvailable(_ tag: UnsafePointer<CChar>) {
     let version = String(cString: tag)

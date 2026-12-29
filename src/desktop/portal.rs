@@ -104,6 +104,43 @@ pub(super) struct Portal {
 }
 
 impl Portal {
+    // A toy chase already owns world-space footholds and a fixed landing.
+    // Share both portal surfaces, the aperture clock and the dive rig with
+    // a cursor jump without injecting a synthetic cursor movement.
+    pub(super) fn for_toy(from: Vec2, to: Vec2) -> Self {
+        Self {
+            entry: Gate {
+                mark: from,
+                hot: vec2(95., 126.),
+                axis: (to - from).normalize_or_zero(),
+                center: None,
+            },
+            exit: None,
+            elapsed: 0.,
+            touchdown: false,
+            other: Layer::default(),
+        }
+    }
+
+    pub(super) fn toy_step(&mut self, t: f32, to: Vec2, size: f32) -> Option<Vec2> {
+        if t >= TOTAL {
+            return None;
+        }
+        self.elapsed = t;
+        if t >= OPEN_EXIT {
+            self.exit = Some(Gate {
+                mark: to,
+                ..self.entry
+            });
+        }
+        let active = self.exit.unwrap_or(self.entry);
+        Some(active.mark + active.offset(self.exit.is_some(), t) * (size / 190.))
+    }
+
+    pub(super) fn translate_entry(&mut self, delta: Vec2) {
+        self.other.pos += delta;
+    }
+
     #[cfg(any(windows, test))]
     pub(super) fn change_pixel_scale(&mut self, ratio: f32) {
         self.entry.rescale(ratio);

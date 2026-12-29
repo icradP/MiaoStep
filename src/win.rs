@@ -2444,6 +2444,21 @@ pub fn run(smoke: bool) -> Result<(), String> {
                 input.buttons = buttons;
                 input.wheel = wheel;
                 let frame = engine.sample(input);
+                if frame.pixels != 0
+                    && let Some(wav) = engine.toys.take_invitation()
+                {
+                    #[link(name = "winmm")]
+                    unsafe extern "system" {
+                        fn PlaySoundW(
+                            bytes: *const u8,
+                            module: *mut std::ffi::c_void,
+                            flags: u32,
+                        ) -> i32;
+                    }
+                    // SND_MEMORY | SND_NODEFAULT | SND_ASYNC. Embedded
+                    // bytes remain valid until asynchronous playback ends.
+                    PlaySoundW(wav.as_ptr(), std::ptr::null_mut(), 0x04 | 0x02 | 0x01);
+                }
                 pet.show_toys(&engine, input.scale)?;
                 if attached && let Some(id) = active_role {
                     match frames.present_attached(&mut arrow, id, &mut engine, &input, &frame, now)

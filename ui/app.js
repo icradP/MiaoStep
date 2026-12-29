@@ -3017,20 +3017,83 @@
     const note=windows
       ? '鼠标模式将小猫合成到系统光标中，尺寸上限为 256 像素。遇到应用专用指针时会暂时改用透明浮层。'
       : 'macOS 仅在喵步试玩区内使用原生合成光标。在其他应用中保留系统指针，毛线球贴着箭头尖端，鼠标模式使用紧贴指针的小浮层。';
+    return [makeSection('鼠标设置',config,note), buildYarnStudio(yarn), ...buildToyOptions(s)];
+  }
+
+  function buildToyOptions(s) {
     const toys=[toggleRow('toys_enabled','桌面玩具','按住球可以连续推行。停稳后松开放下，快速甩动再松开抛球。',renderCurrentPage)];
     if(s.toys_enabled) {
       toys.push(
         sliderRow('toy_count','玩具数量',1,24,1,'个',{integer:true}),
         toggleRow('toy_mixed','混合球款','按毛线球、网球和足球的顺序摆放。关闭后使用当前球款。'),
         sliderRow('toy_inertia','滚动惯性',0.3,3,0.05,'倍',{hint:'数值越大，松开后滚得越远。'}),
-        toggleRow('toy_fetch','抛球巡回','桌宠模式下，猫会把甩出去的球推回鼠标旁，等你再抛。'),
-        toggleRow('toy_autoplay','小猫自己玩','暂停跟随后，小猫会主动挑球。开着巡回时送到鼠标旁，关掉时朝随机方向推。'),
+        toggleRow('toy_fetch','抛球巡回','桌宠模式下，猫会把甩出去的球推回鼠标旁。', renderCurrentPage),
+        toggleRow('toy_autoplay','小猫自己玩','暂停跟随后，小猫会自己挑球，也可能邀请你一起玩。', renderCurrentPage),
         toggleRow('follow_enabled','跟随鼠标','关掉跟随即可让猫自己玩。恢复跟随后仍保留桌面上的球。',()=>renderCurrentPage())
       );
     }
     const toysBlock=makeSection('桌面玩具',toys,s.toys_enabled?'玩具窗口允许点击穿透。请在桌面空白处操作，避免误点下面的窗口。':'');
-    toysBlock.id='toySettings';
-    return [makeSection('鼠标设置',config,note),buildYarnStudio(yarn),toysBlock];
+    if (toysBlock) toysBlock.id='toySettings';
+    return [toysBlock, ...(s.toys_enabled ? buildToyBehavior(s) : [])].filter(Boolean);
+  }
+
+  function buildToyBehavior(s) {
+    const interest = [
+      toggleRow('toy_no_wake','睡觉时不追球','打盹和熟睡时暂停邀玩。此时抛球仍会滚动。'),
+      sliderRow('toy_watch_s','追之前先看球',0.15,2,0.05,'秒',{
+        toggleKey:'toy_watch',hint:'对准球后开始计时。关闭后仍会起身和转向。'
+      })
+    ];
+    if (s.toy_autoplay) {
+      interest.push(
+        sliderRow('toy_idle_s','最短休息间隔',1,90,1,'秒',{integer:true,hint:'每轮结束后随机多休息一会儿。'}),
+        sliderRow('toy_interest','主动玩球概率',0,100,1,'%',{integer:true,hint:'每次休息结束时决定要不要玩。'})
+      );
+      if (s.toy_fetch) interest.push(sliderRow('toy_delivery','主动送球概率',0,100,1,'%',{
+        integer:true,hint:'自己挑球后，按这个概率推给你，其余时候自己玩。'
+      }));
+    }
+    const modes = [
+      ['walk','走过去','短距离更常用小步走。'],
+      ['run','跑过去','距离越远，越倾向跑步。'],
+      ['dash','跳跃飞扑','留足落地空间后才会起跳。'],
+      ['portal','黑洞穿梭','只用于远处的球。']
+    ].map(([key, title, hint]) => sliderRow('toy_' + key + '_weight', title, 0,100,1,'权重',{
+      integer:true, toggleKey:key, hint
+    }));
+    const blocks = [
+      makeSection('观察与兴趣',interest),
+      makeSection('追球方式',modes,'开关与「动作开关」同步。权重越高，追球时越常选中。设为 0 只停用这一种追球方式，全部为 0 时不追球。')
+    ];
+    if (!s.toy_fetch) return blocks;
+    const invitation = [toggleRow('toy_invite','送到后邀请我','球停在鼠标旁时，小猫会抬头等你接球。',renderCurrentPage)];
+    if (s.toy_invite) {
+      invitation.push(
+        toggleRow('toy_meow','邀请时叫一声','每次邀请只叫一次。'),
+        toggleRow('toy_bubble','显示邀请气泡','可以单独关闭声音或文字。',renderCurrentPage)
+      );
+      if (s.toy_bubble) {
+        const input = h('input',{ type:'text',class:'text-box',maxlength:'16',
+          'aria-label':'邀请文字',placeholder:'MEOW!',value:s.toy_message });
+        input.addEventListener('change',()=>{
+          input.value = Array.from(input.value.trim()).slice(0,8).join('');
+          state.settings.toy_message = input.value;
+          scheduleSave(true);
+        });
+        const row = h('div',{class:'setting-row'},
+          h('div',{class:'row-label'},h('span',{class:'row-title'},'邀请文字'),
+            h('span',{class:'row-hint'},'最多 8 个字符。留空显示手绘 MEOW!')), input);
+        row.dataset.search = '邀请文字 气泡 toy_message';
+        invitation.push(row);
+      }
+      invitation.push(
+        sliderRow('toy_wait_s','每次等你多久',1,30,0.5,'秒'),
+        sliderRow('toy_tries','最多邀请几次',1,5,1,'次',{integer:true}),
+        toggleRow('toy_fallback','没人接球就自己玩','暂停跟随并开启「小猫自己玩」时，先独自推一轮，再恢复随机选择。')
+      );
+    }
+    blocks.push(makeSection('送球与邀请',invitation));
+    return blocks;
   }
 
   function buildYarnStudio(active) {
@@ -3321,6 +3384,7 @@
       blocks = [
         ...buildMotionPage(), ...buildFollowPage(), ...buildClickPage(),
         ...buildRestPage(), ...buildGeneralPage(), ...buildBubblePage(),
+        ...buildToyOptions(state.settings),
         ...buildActionsPage(), ...buildShortcutPage(),
       ].filter((block) => {
         // Prefer the control next to its parameters over a repeated switch.

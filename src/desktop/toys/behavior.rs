@@ -1,0 +1,690 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The cat owns one play decision at a time. Perception, committed
+//! travel, returning the ball and waiting for the player have separate
+//! clocks. Mouse sampling and ball contacts stay in the parent module.
+use super::*;
+use crate::{
+    Scene,
+    desktop::{portal::Portal, pounce::Pounce},
+    pose,
+};
+use std::f32::consts::{PI, TAU};
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Chase {
+    #[default]
+    Walk,
+    Run,
+    Jump,
+    Portal,
+}
+
+impl Chase {
+    fn allowed(self, cfg: &Settings) -> bool {
+        match self {
+            Self::Walk => cfg.walk && cfg.toy_walk_weight > 0.,
+            Self::Run => cfg.run && cfg.toy_run_weight > 0.,
+            Self::Jump => cfg.dash && cfg.toy_dash_weight > 0.,
+            Self::Portal => cfg.portal && cfg.toy_portal_weight > 0.,
+        }
+    }
+
+    // One draw per pursuit. Unavailable channels do not consume probability.
+    // On a short route leave space to brake and put both feet down.
+    fn choose(cfg: &Settings, distance: f32, roll: f32) -> Option<Self> {
+        let far = smooth((distance - 1.) / 3.);
+        let options = [
+            (Self::Walk, cfg.toy_walk_weight * (1.25 - 0.82 * far)),
+            (Self::Run, cfg.toy_run_weight * (0.72 + 0.63 * far)),
+            (
+                Self::Jump,
+                cfg.toy_dash_weight * smooth((distance - 1.05) / 0.8),
+            ),
+            (
+                Self::Portal,
+                cfg.toy_portal_weight * smooth((distance - 2.25) / 1.4),
+            ),
+        ];
+        let weights = options.map(|(kind, w)| if kind.allowed(cfg) { w } else { 0. });
+        let mut pick = roll * weights.iter().sum::<f32>();
+        for ((kind, _), weight) in options.into_iter().zip(weights) {
+            pick -= weight;
+            if pick < 0. {
+                return Some(kind);
+            }
+        }
+        None
+    }
+}
+
+fn bearing(d: Vec2) -> f32 {
+    d.x.atan2(d.y / GROUND_Y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_same_weights_favour_walks_nearby_and_allow_rare_long_trips() {
+        let mut cfg = Settings::desktop();
+        cfg.dash = true;
+        cfg.portal = true;
+        let distribution = |cfg: &Settings, d| {
+            let mut counts = [0; 4];
+            for step in 0..1000 {
+                let mode = Chase::choose(cfg, d, step as f32 / 1000.).unwrap();
+                counts[mode as usize] += 1;
+            }
+            counts
+        };
+        let close = distribution(&cfg, 0.8);
+        let far = distribution(&cfg, 5.);
+        assert!(close[0] > close[1] && close[2] + close[3] == 0);
+        assert!(far[1] > far[0] && far[2] > far[3] && far[3] > 0);
+        cfg.portal = false;
+        cfg.toy_dash_weight = 0.;
+        cfg.toy_walk_weight = 0.;
+        assert_eq!(distribution(&cfg, 5.), [0, 1000, 0, 0]);
+        cfg.run = false;
+        assert_eq!(Chase::choose(&cfg, 5., 0.), None);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Behavior {
+    pub(super) blocked: bool,
+    pub(super) deliver: bool,
+    pub(super) invites: u8,
+    pub(super) chase: Option<Chase>,
+    gaze_yaw: Option<f32>,
+    fixated: f32,
+    last_pose: Option<Pose>,
+    rise: f32,
+    turn_speed: f32,
+    stride: f32,
+    pace: f32,
+    stepping: f32,
+    turn_step: f32,
+    speed: f32,
+    from: Vec2,
+    landing: Vec2,
+    flight: Option<Pounce>,
+    sound: bool,
+    called: bool,
+    call: f32,
+}
+
+impl Behavior {
+    pub(super) fn clear(&mut self) {
+        *self = Self {
+            blocked: self.blocked,
+            last_pose: self.last_pose,
+            gaze_yaw: self.gaze_yaw,
+            ..Self::default()
+        };
+    }
+
+    // Angular acceleration is limited even when the goal crosses the back
+    // of the head, and the last step slows down before transferring weight.
+    fn turn(&mut self, yaw: f32, aim: Vec2, top: f32, dt: f32) -> f32 {
+        let error = if aim.length_squared() > 0.00001 {
+            wrap(bearing(aim) - yaw)
+        } else {
+            0.
+        };
+        let accel: f32 = 18.;
+        let want = error.signum() * (2. * accel * error.abs()).sqrt().min(top);
+        self.turn_speed += (want - self.turn_speed).clamp(-accel * dt, accel * dt);
+        let mut arc = self.turn_speed * dt;
+        if arc * error >= 0. && arc.abs() >= error.abs() {
+            self.turn_speed = 0.;
+            arc = error;
+        }
+        wrap(yaw + arc)
+    }
+
+    fn footwork(&mut self, distance: f32, yaw_delta: f32, dt: f32, running: bool) {
+        let turn = (yaw_delta.abs() / dt / 2.8).clamp(0., 1.);
+        let moving = smooth(distance / dt / 0.52);
+        let fade = 1. - (-dt * 16.).exp();
+        self.turn_step += (turn * (1. - moving) - self.turn_step) * fade;
+        self.stepping += (moving.max(turn * 0.72) - self.stepping) * fade;
+        self.pace += (f32::from(running) * moving - self.pace) * fade;
+        // Drive the planted length from actual displacement, including
+        // rotation in place. Throttle animation on fast catch-up frames.
+        let cycles = distance / (0.32 + self.pace * 0.38) + yaw_delta.abs() * 0.57;
+        self.stride = (self.stride + cycles.min(dt * (3.1 + 1.5 * self.pace))).fract();
+    }
+}
+
+impl World {
+    pub(in crate::desktop) fn perceive(&mut self, scene: &Scene) {
+        self.behavior.blocked = !scene.motion.ready_for_play();
+        let face = scene.render.gaze.forward;
+        self.behavior.gaze_yaw =
+            (scene.motion.settings.gaze_enabled && face.length_squared() > 0.5).then(|| {
+                face.x
+                    .atan2(face.z * (1. - GROUND_Y * GROUND_Y).sqrt() - face.y * GROUND_Y)
+            });
+    }
+
+    pub(crate) fn take_invitation(&mut self) -> Option<&'static [u8]> {
+        std::mem::take(&mut self.behavior.sound).then_some(include_bytes!("invite.wav"))
+    }
+
+    pub(in crate::desktop) fn animate(&mut self, scene: &mut Scene, p: &mut Pose) {
+        let b = &mut self.behavior;
+        let Some(action) = self.action else {
+            if !self.balls.is_empty() {
+                b.last_pose = Some(*p);
+            }
+            return;
+        };
+        if let Some(start) = b.last_pose {
+            // Keep the current sit/loaf through the first ear movement,
+            // then unfold the forelegs before moving the hips.
+            let lift = smooth((b.rise - 0.09) / 0.42);
+            let mut stand = start.lerp(p, lift);
+            let lead = smooth(b.rise / 0.35);
+            stand.head = start.head.lerp(p.head, lead);
+            stand.eye_open = start.eye_open + (p.eye_open - start.eye_open) * lead;
+            for i in 0..2 {
+                stand.paws[i] = start.paws[i].lerp(p.paws[i], lead);
+            }
+            *p = stand;
+            if lift >= 1. {
+                b.last_pose = None;
+            }
+        }
+        if b.stepping > 0.001 && self.portal.is_none() {
+            let mut step = pose::walk(b.stride, 0.94 - 0.62 * b.turn_step);
+            if b.pace > 0.01 {
+                step = step.lerp(&pose::gallop(b.stride, 0.92), b.pace);
+            }
+            // Alternating outer and inner paws sweep across the turning arc.
+            for (i, foot) in step.paws.iter_mut().enumerate() {
+                let wave = (TAU * b.stride + if i % 2 == 0 { 0. } else { PI }).sin();
+                foot.x += b.turn_step * wave * b.turn_speed.signum() * if i < 2 { 4. } else { -8. };
+            }
+            step.eye_open = p.eye_open;
+            *p = p.lerp(&step, b.stepping);
+        }
+        if let Some(jump) = &b.flight {
+            jump.apply(scene, p);
+        }
+        if b.call > 0. {
+            p.head.y += b.call * 3.;
+            p.head_pitch -= b.call * 0.13;
+            p.head_roll += b.call * if b.invites % 2 == 1 { 0.12 } else { -0.12 };
+            p.tail_lift += b.call * 0.18;
+            p.eye_happy += b.call * 0.46;
+            scene.render.meow = scene.render.meow.max(b.call);
+        }
+        scene.render.gaze.toy_yaw = action.gaze;
+    }
+
+    fn decide(&mut self, cfg: &Settings, ground: Vec2, yaw: f32, points: f32) -> bool {
+        if self.age < self.delay.max(cfg.toy_idle_s) {
+            return false;
+        }
+        let next_wait = cfg.toy_idle_s * (1. + 0.55 * self.next());
+        if self.next() * 100. >= cfg.toy_interest {
+            self.rest(next_wait);
+            return false;
+        }
+        // Prefer a ball in the current field of view. A glance and tiny
+        // steps can bring one behind the cat into view before any chase.
+        let facing = self.behavior.gaze_yaw.unwrap_or(yaw);
+        let mut best = f32::NEG_INFINITY;
+        for j in 0..self.balls.len() {
+            let d = self.balls[j].pos - ground;
+            let score =
+                self.next() + 0.3 * (bearing(d) - facing).cos() - 0.03 * d.length() / points;
+            if score > best {
+                best = score;
+                self.which = j;
+            }
+        }
+        self.behavior.deliver = cfg.toy_fetch && self.next() * 100. < cfg.toy_delivery;
+        self.yaw = yaw;
+        self.enter(Phase::Notice);
+        true
+    }
+
+    pub(super) fn play(
+        &mut self,
+        dt: f32,
+        ground: Vec2,
+        prev_yaw: f32,
+        points: f32,
+        board: Board,
+        mouse: Vec2,
+        cfg: &Settings,
+    ) {
+        self.age += dt;
+        if self.phase == Phase::Rest && !self.decide(cfg, ground, prev_yaw, points) {
+            return;
+        }
+        self.behavior.rise += dt;
+        self.behavior.call = 0.;
+        let phase = self.phase;
+        if matches!(phase, Phase::Notice | Phase::Track) && self.behavior.chase.is_none() {
+            let distance = (self.balls[self.which].pos - ground).length() / points;
+
+            // Base the choice on how far the ball has really travelled.
+            // A throw may still be within paw reach at the first sample.
+            if phase == Phase::Notice
+                || self.age >= 1.25
+                || (self.age >= 0.48 && self.balls[self.which].velocity.length() < points * 1.25)
+            {
+                self.behavior.chase = Chase::choose(cfg, distance, self.next());
+                if self.behavior.chase.is_none() {
+                    self.rest(cfg.toy_idle_s);
+                    return;
+                }
+            }
+        }
+        if phase != Phase::Flight && self.behavior.chase.is_some_and(|kind| !kind.allowed(cfg)) {
+            self.rest(cfg.toy_idle_s);
+            return;
+        }
+        self.behavior.deliver &= cfg.toy_fetch;
+        let deliver = self.behavior.deliver;
+        let mut bubble = 0.;
+        let mut running = false;
+        let brain = &mut self.behavior;
+        let age = self.age;
+        let b = &mut self.balls[self.which];
+        let r = b.radius;
+        let mut at = ground;
+        let mut paw = 0.;
+        let mut weight = 1.;
+        let mut next = None;
+        // Yaw is measured on the ground plane, while the eyes pitch
+        // towards the centre of the elevated sphere.
+        let mut aim = b.pos + vec2(0., r * 0.9) - ground;
+        let mouse = board.limit(mouse, 0.);
+        let handoff = |p: Vec2| {
+            // Leave the tip visible, with the nearest side of the ball
+            // immediately beside it. Aim inward when the mouse is at a wall.
+            let mut side = (p - mouse).normalize_or_zero();
+            if side == Vec2::ZERO {
+                side = vec2(-1., 0.);
+            }
+            let distance = r * 1.92 + 6.;
+            let candidate = board.limit(mouse + side * distance, r + 3.);
+            if (candidate - mouse).length() >= distance - 0.2 {
+                candidate
+            } else {
+                let open = (board.limit(mouse, distance + r + 3.) - mouse).normalize_or_zero();
+                board.limit(mouse + open * distance, r + 3.)
+            }
+        };
+        let approach = |from: Vec2, to: Vec2, budget: f32| {
+            let delta = to - from;
+            from + delta * (budget / delta.length().max(budget).max(0.001))
+        };
+        let stand = |area: Board, p: Vec2, dir: Vec2| {
+            let yaw = dir.x.atan2(dir.y / GROUND_Y);
+            area.stance(
+                p + crate::yarn::stance(yaw, r, points, smooth(-yaw.cos())),
+                points,
+            )
+        };
+        match phase {
+            Phase::Notice | Phase::Track => {
+                weight = smooth(age / 0.30);
+                // The first movement is the ears and head. No displacement
+                // is allowed even when the throw spans the whole monitor.
+                if age < 0.28 {
+                    aim = Vec2::ZERO;
+                }
+                if age >= 0.48
+                    && brain.chase.is_some()
+                    && (b.velocity.length() < points * 1.25 || age >= 1.25)
+                {
+                    self.destination = if deliver {
+                        handoff(b.pos)
+                    } else {
+                        let angle = (self.random % 360) as f32 * std::f32::consts::TAU / 360.;
+                        board.limit(
+                            b.pos + vec2(angle.cos(), angle.sin()) * points,
+                            points * 0.5,
+                        )
+                    };
+                    self.dir = (self.destination - b.pos).normalize_or_zero();
+                    if self.dir == Vec2::ZERO {
+                        self.dir = vec2(1., 0.);
+                    }
+                    next = Some(Phase::Turn);
+                }
+            }
+            Phase::Turn => {
+                let angle = bearing(aim);
+                let gaze = if cfg.gaze_enabled {
+                    brain.gaze_yaw.unwrap_or(self.yaw)
+                } else {
+                    self.yaw
+                };
+                let seen = !cfg.toy_watch || wrap(angle - gaze).abs() < 0.78;
+                let ready = aim.length() < 1. || (wrap(angle - self.yaw).abs() < 0.27 && seen);
+                brain.fixated = if ready { brain.fixated + dt } else { 0. };
+                // Count only continuous fixation, never the time spent
+                // unfolding or turning around to find the target.
+                let dwell = if !cfg.toy_watch {
+                    0.035
+                } else if brain.from != brain.landing {
+                    cfg.toy_watch_s.min(0.16)
+                } else {
+                    cfg.toy_watch_s
+                };
+                if brain.fixated >= dwell {
+                    next = Some(Phase::Approach);
+                } else if age > 4. + dwell {
+                    // Losing sight of the ball never authorizes a blind chase.
+                    next = Some(Phase::Finish);
+                }
+            }
+            Phase::Flight => {
+                aim = brain.landing - brain.from;
+                let done;
+                if let Some(portal) = &mut self.portal {
+                    let pos = portal.toy_step(age, brain.landing, points);
+                    at = pos.unwrap_or(brain.landing);
+                    done = pos.is_none();
+                } else {
+                    let duration =
+                        ((brain.landing - brain.from).length() / points / 6. / cfg.dash_speed)
+                            .clamp(0.23, 0.63);
+                    let (jump, pos, landed) =
+                        Pounce::for_toy(brain.from, brain.landing, age, duration, cfg.dash_brake);
+                    at = pos;
+                    brain.flight = Some(jump);
+                    done = landed;
+                }
+                if done {
+                    brain.flight = None;
+                    self.portal = None;
+                    brain.fixated = 0.;
+                    next = Some(Phase::Turn);
+                }
+            }
+            Phase::Approach => {
+                if deliver {
+                    self.destination = handoff(b.pos);
+                }
+                let home = board.limit(b.pos, points * 0.63 + r);
+                let hook = (home - b.pos).length() > r * 0.22;
+                let toward = (self.destination - b.pos).normalize_or_zero();
+                if toward != Vec2::ZERO {
+                    self.dir = toward;
+                }
+                let behind = stand(board, b.pos, self.dir);
+                let aim_at = if hook {
+                    board.stance(
+                        b.pos + (home - b.pos).normalize_or_zero() * (r + 0.13 * points),
+                        points,
+                    )
+                } else {
+                    board.around(ground, b.pos, behind, points, r)
+                };
+                let remaining = aim_at - ground;
+                let d = remaining.length();
+                let face = if hook {
+                    b.pos - ground
+                } else {
+                    self.dir * (points * 0.23)
+                };
+                // Follow the approach tangent until close enough to turn
+                // towards the ball. Ease the walk to zero on a tight bend.
+                aim = if d < 3. {
+                    face
+                } else {
+                    let t = smooth(1. - d / (points * 0.23));
+                    let a = bearing(remaining) + wrap(bearing(face) - bearing(remaining)) * t;
+                    vec2(a.sin(), a.cos() * GROUND_Y)
+                };
+                let yaw_error = wrap(bearing(aim) - self.yaw).abs();
+                let style = brain.chase.unwrap_or_default();
+                let airborne = matches!(style, Chase::Jump | Chase::Portal);
+                if airborne && brain.landing == brain.from && d > points * 0.85 {
+                    if yaw_error < 0.16 {
+                        brain.from = ground;
+                        // Commit a point short of the ball so the landing
+                        // cannot pass straight through it on the way round.
+                        let near =
+                            b.pos + (ground - b.pos).normalize_or_zero() * (r + points * 0.26);
+                        brain.landing = board.stance(near, points);
+                        if style == Chase::Portal {
+                            self.portal = Some(Portal::for_toy(ground, brain.landing));
+                        }
+                        next = Some(Phase::Flight);
+                    }
+                } else {
+                    let path_error = wrap(bearing(remaining) - self.yaw).abs();
+                    let alignment = if d < points * 0.24 {
+                        1.
+                    } else {
+                        smooth((1.13 - path_error) / 0.87)
+                    };
+                    running = style == Chase::Run && d > points * 0.45;
+                    let pace = if running { 3.12 } else { 1.27 };
+                    let desired = (pace * points).min(0.31 * points + d * 4.6) * alignment;
+                    brain.speed +=
+                        (desired - brain.speed).clamp(-dt * points * 12., dt * points * 7.);
+                    at = approach(ground, aim_at, brain.speed * dt);
+                }
+                if d < 2.5
+                    && yaw_error < 0.22
+                    && (hook || (behind - ground).length() < 2.5)
+                    && b.velocity.length() < 65.
+                {
+                    b.velocity = Vec2::ZERO;
+                    if hook {
+                        self.release_point = b.pos;
+                        self.rescue = home;
+                        next = Some(Phase::Hook);
+                    } else {
+                        next = Some(Phase::Reach);
+                    }
+                }
+            }
+            Phase::Hook => {
+                // There is no room to stand behind a ball at a wall.
+                // Walk in from the open side, hook it out and step back
+                // with it. Then change sides for the actual push.
+                aim = self.release_point - self.rescue;
+                let u = smooth((age - 0.18) / 0.52);
+                let inward = (self.rescue - self.release_point).normalize_or_zero();
+                b.pos = self.release_point.lerp(self.rescue, u);
+                b.lift = (u * std::f32::consts::PI).sin().abs() * 0.22 * r;
+                paw = smooth(age / 0.16) * smooth((0.84 - age) / 0.18);
+                let space = CROUCH_ROOM * (paw * points);
+                let area = Board {
+                    min: board.min - space,
+                    max: board.max + vec2(space.x, 0.),
+                };
+                at = approach(ground, stand(area, b.pos, -inward), dt * points * 1.65);
+                if age > 0.84 {
+                    b.lift = 0.;
+                    next = Some(Phase::Approach);
+                }
+            }
+            Phase::Reach => {
+                aim = self.dir;
+                paw = smooth(age / 0.28);
+                if age >= 0.3 {
+                    self.fly_time = 0.;
+                    next = Some(Phase::Carry);
+                }
+            }
+            Phase::Carry => {
+                paw = 1.;
+                if deliver {
+                    let desired = handoff(b.pos);
+                    self.destination = approach(self.destination, desired, points * 3. * dt);
+                }
+                let to_goal = self.destination - b.pos;
+                let dist = to_goal.length();
+                if dist > 0.1 {
+                    let turn = wrap(to_goal.y.atan2(to_goal.x) - self.dir.y.atan2(self.dir.x));
+                    let angle = self.dir.y.atan2(self.dir.x) + turn.clamp(-dt * 5.5, dt * 5.5);
+                    self.dir = vec2(angle.cos(), angle.sin());
+                }
+                // Reach pressure ramps up, keeps contact around corners
+                // and eases off within a paw length of the hand-off.
+                let effort = smooth(age / 0.21);
+                let settle = smooth(dist / (points * 0.35));
+                let pace = (0.47 + 1.38 * settle) * points;
+                let step = (dt * pace * effort).min(dist);
+                self.fly_time += step / r;
+                b.pos = board.limit(b.pos + self.dir * step, r + 2.);
+                b.lift = effort
+                    * settle
+                    * r
+                    * (0.38
+                        * (self.fly_time * 0.78)
+                            .min(std::f32::consts::PI)
+                            .sin()
+                            .max(0.));
+                at = approach(ground, stand(board, b.pos, self.dir), dt * points * 2.4);
+                aim = self.dir;
+                if dist < 3. || age > 10. {
+                    b.lift = 0.;
+                    b.velocity = self.dir
+                        * if deliver {
+                            // Integrate the same exponential drag as step().
+                            // Leave about a quarter-radius gap to the tip,
+                            // even with the slipperiest toy setting.
+                            let coast = (r * 0.67 + 4.) * 2.65 / cfg.toy_inertia;
+                            (r * 2.).clamp(36., 48.).min(coast + 2.5)
+                        } else {
+                            (points * 1.4).min(420.)
+                        };
+                    self.release_point = b.pos;
+                    next = Some(Phase::Release);
+                }
+            }
+            Phase::Release => {
+                paw = smooth(1. - age / 0.2);
+                if age > 0.21 {
+                    next = Some(Phase::Watch);
+                }
+            }
+            Phase::Watch => {
+                if age >= 0.55 {
+                    next = Some(
+                        if deliver && cfg.toy_invite && (b.pos - mouse).length() < 3.5 * r + 10. {
+                            Phase::Offer
+                        } else {
+                            Phase::Finish
+                        },
+                    );
+                }
+            }
+            Phase::Offer => {
+                // Look from the delivered toy up to the player before
+                // calling. Each invitation emits at most one audio edge.
+                weight = 1. - smooth(age / 0.3);
+                aim = mouse - ground;
+                let call = age - 0.27;
+                if !cfg.toy_invite
+                    || !deliver
+                    || (cfg.follow_enabled && (mouse - b.pos).length() > points)
+                {
+                    next = Some(Phase::Finish);
+                } else {
+                    if call >= 0. && !brain.called {
+                        brain.called = true;
+                        brain.invites += 1;
+                        brain.sound = cfg.toy_meow;
+                    }
+                    let span = cfg.say_seconds.min(cfg.toy_wait_s);
+                    if cfg.toy_bubble {
+                        bubble = smooth(call / 0.13) * smooth((span - call) / 0.26);
+                    }
+                    brain.call = smooth(call / 0.11) * smooth((0.65 - call) / 0.36);
+                    if call >= cfg.toy_wait_s {
+                        if brain.invites < cfg.toy_tries {
+                            brain.called = false;
+                            next = Some(Phase::Offer);
+                        } else if cfg.toy_fallback && cfg.toy_autoplay && !cfg.follow_enabled {
+                            // One independent push breaks the invitation
+                            // cycle. The next rest starts a fresh decision.
+                            brain.deliver = false;
+                            brain.fixated = 0.;
+                            brain.chase = None;
+                            brain.from = Vec2::ZERO;
+                            brain.landing = Vec2::ZERO;
+                            self.fetching = false;
+                            next = Some(Phase::Notice);
+                        } else {
+                            next = Some(Phase::Finish);
+                        }
+                    }
+                }
+            }
+            Phase::Finish => {
+                weight = 1. - smooth(age / 0.52);
+                aim = Vec2::ZERO;
+                if age > 0.58 {
+                    next = Some(Phase::Rest);
+                }
+            }
+            Phase::Rest => return,
+        }
+        let rate = match phase {
+            Phase::Flight => 0.,
+            Phase::Notice | Phase::Track | Phase::Watch | Phase::Offer => 2.6,
+            _ => 4.2,
+        } * cfg.turn_rate.sqrt();
+        let before = self.yaw;
+        self.yaw = brain.turn(before, aim, rate, dt);
+        let travel = if phase == Phase::Flight {
+            0.
+        } else {
+            (at - ground).length() / points
+        };
+        brain.footwork(travel, wrap(self.yaw - before), dt, running);
+        let visible = b.pos - vec2(0., b.lift);
+        let contact = if phase == Phase::Release {
+            self.release_point
+        } else {
+            visible
+        };
+        let look = mouse.lerp(visible, weight);
+        let toward = look + vec2(0., (r * 0.9 + b.lift) * weight) - at;
+        let gaze =
+            (cfg.gaze_enabled && toward.length() > 0.5 && phase != Phase::Flight).then(|| {
+                let goal = bearing(toward);
+                if phase == Phase::Offer {
+                    // Look up at the player for the call, then back to their pointer.
+                    goal * (1. - brain.call * 0.38)
+                } else {
+                    goal
+                }
+            });
+        self.action = Some(Action {
+            ground: at,
+            look,
+            contact,
+            yaw: self.yaw,
+            gaze,
+            bubble,
+            radius: r,
+            pose: paw,
+        });
+        if let Some(next) = next {
+            if next == Phase::Rest {
+                let pause = cfg.toy_idle_s * (1. + self.next() * 0.65);
+                self.rest(pause);
+            } else {
+                if next != Phase::Approach {
+                    self.behavior.speed = 0.;
+                }
+                self.enter(next);
+            }
+        }
+    }
+}
