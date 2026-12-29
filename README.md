@@ -111,11 +111,11 @@
 
 ![轻拍睡着的小猫，尾巴分别扫向脸颊和后背上的点击位置](docs/media/sleep.gif)
 
-以上功能晚于 v0.5.0 发布包。
+跨屏玩球、暂停跟随时的互动和软件更新均已加入 v0.6.0。
 
 ## 检查和下载更新
 
-在设置面板打开 **软件更新**，或从 Mac 菜单栏、Windows 托盘选择 **检查更新**。更新源固定为 [MiaoStep 的 GitHub Releases](https://github.com/icradP/MiaoStep/releases/latest)，只检查正式版。v0.5.0 发布包尚未包含此功能，首次升级需要手动下载安装。
+在设置面板打开 **软件更新**，或从 Mac 菜单栏、Windows 托盘选择 **检查更新**。更新源固定为 [MiaoStep 的 GitHub Releases](https://github.com/icradP/MiaoStep/releases/latest)，只检查正式版。从 v0.5.0 发布包升级时，请先手动下载并安装 v0.6.0。此后可以直接在喵步内检查和下载新版。
 
 开启 **自动检查更新** 后，喵步会在启动时和持续运行期间每 24 小时查询一次。发现新版时，Mac 菜单栏或 Windows 托盘会提示。关闭自动检查后仍可手动检查。
 
