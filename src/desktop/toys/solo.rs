@@ -346,9 +346,14 @@ impl World {
             Game::Hunt => cfg.toy_hunt_rounds,
             Game::Bat => 1 + (self.next() * 3.) as u8,
             Game::Tidy => {
-                let Some(mut rack) =
-                    Rack::new(board, mouse, count, n, self.balls[0].radius, cfg.toy_corner)
-                else {
+                let Some(mut rack) = Rack::new(
+                    board.local(self.balls[self.which].pos),
+                    mouse,
+                    count,
+                    n,
+                    self.balls[0].radius,
+                    cfg.toy_corner,
+                ) else {
                     return false;
                 };
                 let Some(index) = rack.next(&self.balls) else {

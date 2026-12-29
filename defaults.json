@@ -80,7 +80,6 @@
   "toy_tidy": true,
   "toy_tidy_weight": 12,
   "toy_corner": 0,
-  "toy_walk_weight": 44,
   "toy_run_weight": 35,
   "toy_dash_weight": 16,
   "toy_portal_weight": 5,

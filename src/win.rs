@@ -2434,13 +2434,14 @@ pub fn run(smoke: bool) -> Result<(), String> {
                         y: (p.y * coordinate_dpi as f32 / 96.).round() as i32,
                     });
                 let mon = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
-                let Ok((display, refreshed)) = displays.desktop(mon, now) else {
+                let Ok((mut display, refreshed)) = displays.desktop(mon, now) else {
                     pet.hide();
                     displays.0.clear();
                     prev = None;
                     next = cursor_retry(&mut last, now, true);
                     continue;
                 };
+                display.dpi = engine.play_dpi(coordinate_dpi, display.dpi);
                 let dpi = display.dpi.clamp(96, 768);
                 if prev.is_none() {
                     engine.reset_tracking();

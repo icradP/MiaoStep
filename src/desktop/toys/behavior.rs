@@ -15,7 +15,6 @@ use std::f32::consts::{PI, TAU};
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Chase {
     #[default]
-    Walk,
     Run,
     Jump,
     Portal,
@@ -24,7 +23,6 @@ pub(super) enum Chase {
 impl Chase {
     fn allowed(self, cfg: &Settings) -> bool {
         match self {
-            Self::Walk => cfg.walk && cfg.toy_walk_weight > 0.,
             Self::Run => cfg.run && cfg.toy_run_weight > 0.,
             Self::Jump => cfg.dash && cfg.toy_dash_weight > 0.,
             Self::Portal => cfg.portal && cfg.toy_portal_weight > 0.,
@@ -36,7 +34,6 @@ impl Chase {
     fn choose(cfg: &Settings, distance: f32, roll: f32) -> Option<Self> {
         let far = smooth((distance - 1.) / 3.);
         let options = [
-            (Self::Walk, cfg.toy_walk_weight * (1.25 - 0.82 * far)),
             (Self::Run, cfg.toy_run_weight * (0.72 + 0.63 * far)),
             (
                 Self::Jump,
@@ -55,7 +52,12 @@ impl Chase {
                 return Some(kind);
             }
         }
-        None
+        // If only airborne approaches are enabled, keep the invitation
+        // even when the toy is already close enough for the last step.
+        options
+            .into_iter()
+            .map(|(kind, _)| kind)
+            .find(|kind| kind.allowed(cfg))
     }
 }
 
@@ -78,12 +80,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_same_weights_favour_walks_nearby_and_allow_rare_long_trips() {
+    fn short_chases_run_and_long_chases_can_also_jump_or_use_portals() {
         let mut cfg = Settings::desktop();
         cfg.dash = true;
         cfg.portal = true;
         let distribution = |cfg: &Settings, d| {
-            let mut counts = [0; 4];
+            let mut counts = [0; 3];
             for step in 0..1000 {
                 let mode = Chase::choose(cfg, d, step as f32 / 1000.).unwrap();
                 counts[mode as usize] += 1;
@@ -92,12 +94,12 @@ mod tests {
         };
         let close = distribution(&cfg, 0.8);
         let far = distribution(&cfg, 5.);
-        assert!(close[0] > close[1] && close[2] + close[3] == 0);
-        assert!(far[1] > far[0] && far[2] > far[3] && far[3] > 0);
+        assert_eq!(close, [1000, 0, 0]);
+        assert!(far[0] > far[1] && far[1] > far[2] && far[2] > 0);
         cfg.portal = false;
         cfg.toy_dash_weight = 0.;
-        cfg.toy_walk_weight = 0.;
-        assert_eq!(distribution(&cfg, 5.), [0, 1000, 0, 0]);
+        assert_eq!(distribution(&cfg, 5.), [1000, 0, 0]);
+        cfg.walk = true;
         cfg.run = false;
         assert_eq!(Chase::choose(&cfg, 5., 0.), None);
     }
@@ -336,13 +338,13 @@ impl World {
         let phase = self.phase;
         if matches!(phase, Phase::Notice | Phase::Track) && self.behavior.chase.is_none() {
             let ball = &self.balls[self.which];
-            self.behavior.chase = if phase == Phase::Track {
-                let distance = (lead(ball, board, cfg, 0.37) - ground).length() / points;
-                lure::choose_approach(cfg, distance, self.next())
+            let target = if phase == Phase::Track {
+                lead(ball, board, cfg, 0.37)
             } else {
-                let distance = (ball.pos - ground).length() / points;
-                Chase::choose(cfg, distance, self.next())
+                ball.pos
             };
+            self.behavior.chase =
+                Chase::choose(cfg, (target - ground).length() / points, self.next());
             if self.behavior.chase.is_none() {
                 self.rest(cfg.toy_idle_s);
                 return;
@@ -553,6 +555,7 @@ impl World {
                     points,
                 );
                 let aim_at = aim_at.lerp(intercept, moving);
+                let aim_at = board.chase(ground, aim_at, points);
                 let remaining = aim_at - ground;
                 let d = remaining.length();
                 let face = if hook {
@@ -592,8 +595,10 @@ impl World {
                     } else {
                         smooth((1.13 - path_error) / 0.87)
                     };
-                    running = style == Chase::Run && d > points * 0.45;
-                    let pace = if running { 3.12 } else { 1.27 };
+                    // A miss after landing can leave a long gap to a
+                    // moving toy. Resume at pursuit speed until braking.
+                    running = style == Chase::Run || d > points * 0.45 && Chase::Run.allowed(cfg);
+                    let pace = 3.12;
                     let alignment = if self.fetching {
                         alignment.max(0.15)
                     } else {
@@ -637,10 +642,8 @@ impl World {
                 b.lift = (u * std::f32::consts::PI).sin().abs() * 0.22 * r;
                 paw = smooth(age / 0.16) * smooth((0.84 - age) / 0.18);
                 let space = CROUCH_ROOM * (paw * points);
-                let area = Board {
-                    min: board.min - space,
-                    max: board.max + vec2(space.x, 0.),
-                };
+                let local = board.local(b.pos);
+                let area = Board::rect(local.min - space, local.max + vec2(space.x, 0.));
                 at = approach(ground, stand(area, b.pos, -inward), dt * points * 1.65);
                 if age > 0.84 {
                     b.lift = 0.;
@@ -813,9 +816,9 @@ impl World {
                     let desired = handoff(b.pos);
                     self.destination = approach(self.destination, desired, points * 3. * dt);
                 }
-                let to_goal = self.destination - b.pos;
-                let dist = to_goal.length();
-                if dist > 0.1 {
+                let to_goal = board.push(b.pos, self.destination, r) - b.pos;
+                let dist = (self.destination - b.pos).length();
+                if to_goal.length() > 0.1 {
                     let turn = wrap(to_goal.y.atan2(to_goal.x) - self.dir.y.atan2(self.dir.x));
                     let angle = self.dir.y.atan2(self.dir.x) + turn.clamp(-dt * 5.5, dt * 5.5);
                     self.dir = vec2(angle.cos(), angle.sin());
@@ -825,7 +828,7 @@ impl World {
                 let effort = smooth(age / 0.21);
                 let settle = smooth(dist / (points * 0.35));
                 let pace = (0.47 + 1.38 * settle) * points;
-                let step = (dt * pace * effort).min(dist);
+                let step = (dt * pace * effort).min(to_goal.length());
                 self.fly_time += step / r;
                 b.pos = board.limit(b.pos + self.dir * step, r + 2.);
                 b.lift = effort
@@ -841,7 +844,7 @@ impl World {
                 // A moving cursor may outrun a delivery. A corner slot is
                 // stationary, even across a very wide screen. Never mark a
                 // ball as packed before it actually reaches its own slot.
-                if dist < 3. || (deliver && age > 10.) {
+                if dist < 3. || (deliver && cfg.follow_enabled && age > 10.) {
                     b.lift = 0.;
                     b.velocity = self.dir
                         * if self.solo.target().is_some() {

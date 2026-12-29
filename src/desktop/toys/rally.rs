@@ -146,12 +146,13 @@ impl Rally {
         rolls: [f32; 5],
         cfg: &Settings,
     ) {
+        let board = board.local(b.pos);
         let span = board.max - board.min;
         let margin = (n * 0.52 + b.radius).min(span.x.min(span.y) * 0.30);
-        let area = Board {
-            min: board.min + Vec2::splat(margin),
-            max: board.max - Vec2::splat(margin),
-        };
+        let area = Board::rect(
+            board.min + Vec2::splat(margin),
+            board.max - Vec2::splat(margin),
+        );
         let old = self.from;
         let next_orbit = self.orbit.take();
         let varied = cfg.toy_random && cfg.toy_varied_routes;
@@ -278,10 +279,7 @@ mod tests {
     }
     #[test]
     fn circles_roll_through_a_full_turn_inside_the_playable_area() {
-        let area = Board {
-            min: vec2(-920., 0.),
-            max: vec2(0., 640.),
-        };
+        let area = Board::rect(vec2(-920., 0.), vec2(0., 640.));
         let mut cfg = Settings::desktop();
         cfg.toy_random = false;
         cfg.toy_push_route = 2;
@@ -324,10 +322,7 @@ mod tests {
     }
     #[test]
     fn s_paths_bend_both_ways_with_continuous_forward_motion() {
-        let area = Board {
-            min: vec2(0., 0.),
-            max: vec2(1000., 730.),
-        };
+        let area = Board::rect(vec2(0., 0.), vec2(1000., 730.));
         let mut cfg = Settings::desktop();
         cfg.toy_random = false;
         cfg.toy_push_route = 3;

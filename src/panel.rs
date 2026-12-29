@@ -1004,8 +1004,14 @@ impl PanelService {
                         "请先显示小猫、打开动作和桌面玩具，暂停跟随并开启「小猫自己玩」。".into(),
                     );
                 }
-                if !(cfg.run && cfg.toy_run_weight > 0. || cfg.walk && cfg.toy_walk_weight > 0.) {
-                    return Err("请启用走路或跑步，并把对应追球权重调到 0 以上。".into());
+                if !(cfg.run && cfg.toy_run_weight > 0.
+                    || cfg.dash && cfg.toy_dash_weight > 0.
+                    || cfg.portal && cfg.toy_portal_weight > 0.)
+                {
+                    return Err(
+                        "请开启跑步、跳跃飞扑或黑洞穿梭中的至少一项，并将对应追球权重调到 0 以上。"
+                            .into(),
+                    );
                 }
                 let round = match a["game"].as_str() {
                     Some("hunt") if cfg.toy_hunt => ToyRequest::Hunt,

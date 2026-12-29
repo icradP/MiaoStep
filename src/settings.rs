@@ -138,7 +138,6 @@ pub struct Settings {
     pub toy_tidy_weight: f32,
     #[serde(deserialize_with = "whole_number")]
     pub toy_corner: u8,
-    pub toy_walk_weight: f32,
     pub toy_run_weight: f32,
     pub toy_dash_weight: f32,
     pub toy_portal_weight: f32,
@@ -420,7 +419,6 @@ impl Default for Settings {
             toy_tidy: true,
             toy_tidy_weight: 12.,
             toy_corner: 0,
-            toy_walk_weight: 44.,
             toy_run_weight: 35.,
             toy_dash_weight: 16.,
             toy_portal_weight: 5.,
@@ -848,7 +846,6 @@ impl Settings {
         self.toy_push_route = self.toy_push_route.min(3);
         self.pickup_delay = self.pickup_delay.clamp(0.12, 1.2);
         self.toy_tries = self.toy_tries.clamp(1, 5);
-        self.toy_walk_weight = self.toy_walk_weight.clamp(0., 100.);
         self.toy_run_weight = self.toy_run_weight.clamp(0., 100.);
         self.toy_dash_weight = self.toy_dash_weight.clamp(0., 100.);
         self.toy_portal_weight = self.toy_portal_weight.clamp(0., 100.);

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Independent, click-through desktop toys. Positions and velocities live
 //! in desktop points. No play action generates an OS mouse or keyboard event.
-use super::Input;
+use super::{Input, layout::DisplayRect};
 mod behavior;
+mod board;
 mod depth;
 mod mood;
 mod rally;
@@ -23,45 +24,9 @@ use solo::{Game, Solo};
 // than a standing one. The host and approach use the same extra space.
 const CROUCH_ROOM: Vec2 = vec2(0.04, 0.18);
 
-#[derive(Clone, Copy)]
-struct Board {
-    min: Vec2,
-    max: Vec2,
-}
-impl Board {
-    fn from(i: Input) -> Self {
-        Self {
-            min: vec2(i.x - i.left, i.y - i.top),
-            max: vec2(i.x + i.right, i.y + i.bottom),
-        }
-    }
-    fn inside(self, p: Vec2) -> bool {
-        p.x >= self.min.x && p.y >= self.min.y && p.x <= self.max.x && p.y <= self.max.y
-    }
-    fn stance(self, p: Vec2, n: f32) -> Vec2 {
-        let center = (self.min + self.max) * 0.5;
-        vec2(
-            p.x.clamp(
-                (self.min.x + n * 0.36 + 2.).min(center.x),
-                (self.max.x - n * 0.36 - 2.).max(center.x),
-            ),
-            p.y.clamp(
-                (self.min.y + n * 0.59 + 2.).min(center.y),
-                (self.max.y - n * 0.17 - 2.).max(center.y),
-            ),
-        )
-    }
-    fn limit(self, p: Vec2, margin: f32) -> Vec2 {
-        let center = (self.min + self.max) * 0.5;
-        let bound = |x: f32, min: f32, max: f32, mid: f32| {
-            x.clamp((min + margin).min(mid), (max - margin).max(mid))
-        };
-        vec2(
-            bound(p.x, self.min.x, self.max.x, center.x),
-            bound(p.y, self.min.y, self.max.y, center.y),
-        )
-    }
+use board::Board;
 
+impl Board<'_> {
     // Follow a short arc when the intended pushing side is behind the
     // ball. Sample only the next step of the arc so it follows a moving
     // target, with the same speed budget as an ordinary approach.
@@ -345,7 +310,6 @@ pub(crate) struct World {
     pending: Option<Game>,
     last_game: Option<Game>,
     pub(super) portal: Option<super::portal::Portal>,
-    board: Option<Board>,
     previous: Option<(Vec2, Vec2)>,
     phase: Phase,
     grab: Option<Grab>,
@@ -376,10 +340,6 @@ impl World {
             || matches!(self.phase, Phase::Finish | Phase::Rest) && self.grab.is_none()
     }
     pub fn rescale(&mut self, k: f32) {
-        if let Some(area) = &mut self.board {
-            area.min *= k;
-            area.max *= k;
-        }
         for ball in &mut self.balls {
             ball.pos *= k;
             ball.velocity *= k;
@@ -595,7 +555,19 @@ impl World {
         }
     }
 
-    pub(super) fn update(&mut self, cfg: &Settings, i: Input, ground: Vec2, yaw: f32) {
+    #[cfg(test)]
+    fn update(&mut self, cfg: &Settings, i: Input, ground: Vec2, yaw: f32) {
+        self.update_on(cfg, i, ground, yaw, &[]);
+    }
+
+    pub(super) fn update_on(
+        &mut self,
+        cfg: &Settings,
+        i: Input,
+        ground: Vec2,
+        yaw: f32,
+        areas: &[DisplayRect],
+    ) {
         if !cfg.toys_enabled || !cfg.pet_visible {
             if !self.balls.is_empty() {
                 *self = Self::default();
@@ -615,16 +587,9 @@ impl World {
         }
         let dt = i.dt.clamp(0.0001, 0.1);
         let point = vec2(i.x, i.y);
-        let current = Board::from(i);
-        if !cfg.follow_enabled
-            && current.inside(ground)
-            && self.board.is_some_and(|old| !old.inside(ground))
-        {
-            self.balls.clear();
-            self.board = None;
-            self.reset_tracking();
-        }
-        let board = *self.board.get_or_insert(current);
+        // The live layout is independent of which panel owns the mouse.
+        // Crossing an internal seam must preserve the same ball and grab.
+        let board = Board::desktop(i, areas);
         self.populate(cfg, i, ground, board);
         if cfg.follow_enabled || !cfg.toy_autoplay || !cfg.actions_enabled {
             self.pending = None;
@@ -774,14 +739,15 @@ impl World {
             b.art.roll(b.pos - old, b.radius);
             let other = colliders[index];
             colliders[index] = body;
+            let local = board.local(b.pos);
             self.moving |= b.art.simulate_thread(
                 &b.model,
                 dt,
                 b.pos,
                 b.radius,
                 b.lift,
-                board.min,
-                board.max,
+                local.min,
+                local.max,
                 &colliders[..count],
             );
             colliders[index] = other;
@@ -942,20 +908,12 @@ mod tests {
     #[test]
     fn a_distant_fast_lure_gets_a_real_attempt_before_timeout_or_quitting() {
         use super::behavior::Chase::*;
-        for (gait, pattern) in [
-            (Walk, 0),
-            (Run, 0),
-            (Jump, 0),
-            (Portal, 0),
-            (Run, 1),
-            (Walk, 2),
-        ] {
+        for (gait, pattern) in [(Run, 0), (Jump, 0), (Portal, 0), (Run, 1), (Run, 2)] {
             let mut p = teaser();
             let s = &mut p.scene.motion.settings;
             s.toy_random = true;
             s.toy_quit_chance = 100.;
             s.toy_tease_seconds = 2.;
-            s.walk = gait == Walk;
             s.run = gait == Run;
             s.dash = gait == Jump;
             s.portal = gait == Portal;
@@ -989,7 +947,7 @@ mod tests {
                     ..at(ball, 1)
                 });
                 let ground = p.last_ground.unwrap();
-                if matches!(gait, Walk | Run) {
+                if gait == Run {
                     assert!((ground - prev).length() < 12., "{gait:?} teleported");
                 }
                 prev = ground;
@@ -1066,10 +1024,9 @@ mod tests {
     #[test]
     fn lure_uses_each_enabled_mode_and_never_steals_a_caught_ball() {
         use super::behavior::Chase::*;
-        for style in [Walk, Run, Jump, Portal] {
+        for style in [Run, Jump, Portal] {
             let mut p = teaser();
             let s = &mut p.scene.motion.settings;
-            s.walk = style == Walk;
             s.run = style == Run;
             s.dash = style == Jump;
             s.portal = style == Portal;
@@ -1175,7 +1132,7 @@ mod tests {
         let end = a - vec2(60., 0.);
         pet.sample(at(end, 0));
         assert!(pet.toys.lure.committed() && pet.toys.fetching);
-        pet.scene.motion.settings.walk = true;
+        pet.scene.motion.settings.run = true;
         for _ in 0..1000 {
             pet.sample(at(end, 0));
             if pet.toys.phase == Phase::Offer {
@@ -1192,7 +1149,7 @@ mod tests {
         s.toy_random = true;
         s.toy_quit_chance = 100.;
         s.toy_rest_seconds = 4.;
-        s.run = false;
+        s.run = true;
         let first = p.last_ground.unwrap();
         let ball = p.toys.balls[0].pos;
         for _ in 0..610 {
@@ -2099,12 +2056,11 @@ mod tests {
     }
 
     #[test]
-    fn all_four_chases_use_their_own_gait_and_fixed_flight_landing() {
+    fn all_three_chases_use_their_own_gait_and_fixed_flight_landing() {
         use super::behavior::Chase::*;
-        for mode in [Walk, Run, Jump, Portal] {
+        for mode in [Run, Jump, Portal] {
             let mut pet = player();
             let cfg = &mut pet.scene.motion.settings;
-            cfg.walk = mode == Walk;
             cfg.run = mode == Run;
             cfg.dash = mode == Jump;
             cfg.portal = mode == Portal;
@@ -2148,7 +2104,6 @@ mod tests {
             assert_eq!(took_off, matches!(mode, Jump | Portal));
             assert_eq!(entry.is_some(), mode == Portal);
             match mode {
-                Walk => assert!(max < 3.5, "{max}"),
                 Run => assert!(max > 4. && max < 6.),
                 Jump => assert!(max > 7. && max < 22.),
                 Portal => assert!(max > 180.),
@@ -2299,7 +2254,7 @@ mod tests {
         }
         cfg.toy_interest = 100.;
         cfg.toy_run_weight = 0.;
-        cfg.toy_walk_weight = 0.;
+        cfg.walk = true;
         for _ in 0..420 {
             w.update(&cfg, scene(), vec2(460., 320.), 0.);
             assert!(w.action.is_none());

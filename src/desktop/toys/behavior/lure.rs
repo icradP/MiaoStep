@@ -157,16 +157,6 @@ impl Lure {
     }
 }
 
-pub(super) fn choose_approach(s: &Settings, d: f32, roll: f32) -> Option<Chase> {
-    // Never discard an invitation merely because the last few steps
-    // are shorter than the minimum distance for a portal or jump.
-    Chase::choose(s, d, roll).or_else(|| {
-        [Chase::Run, Chase::Walk, Chase::Jump, Chase::Portal]
-            .into_iter()
-            .find(|mode| mode.allowed(s))
-    })
-}
-
 impl World {
     pub(in crate::desktop::toys) fn tease(
         &mut self,
@@ -230,7 +220,7 @@ impl World {
             && !self.lure.sitting()
             && self.behavior.chase.is_none_or(|m| !m.allowed(cfg))
         {
-            self.behavior.chase = choose_approach(cfg, distance, self.next());
+            self.behavior.chase = Chase::choose(cfg, distance, self.next());
             if self.behavior.chase.is_none() {
                 self.lure.enter(Stage::Sit);
             }
@@ -304,6 +294,11 @@ impl World {
                     brain.chase = Some(mode);
                 }
                 let goal = game.approach(point, ground, board, n, radius);
+                let goal = if matches!(mode, Chase::Jump | Chase::Portal) {
+                    goal
+                } else {
+                    board.chase(ground, goal, n)
+                };
                 if t < dt * 1.5 {
                     game.landing = goal;
                 }
@@ -329,7 +324,7 @@ impl World {
                         next = Some(Stage::Flight);
                     }
                 } else {
-                    run = mode == Chase::Run && span > 0.37 * n;
+                    run = mode == Chase::Run;
                     let pace = if run {
                         3.1 + smooth((distance - 2.) / 5.) * 1.45
                     } else {

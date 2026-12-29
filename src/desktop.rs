@@ -477,6 +477,23 @@ impl Pet {
             .filter(|_| !self.scene.motion.settings.follow_enabled)
     }
 
+    // Windows re-expresses the whole desktop when changing DPI. Keep one
+    // coordinate system until a grab, flight or delivery has finished so
+    // changing monitors cannot release a ball or reset a planned landing.
+    #[cfg(any(windows, test))]
+    pub(crate) fn play_dpi(&self, previous: usize, next: usize) -> usize {
+        let playing = self.toys.held().is_some()
+            || self.toys.action.is_some()
+            || self.pickup.active()
+            || self.handoff.active()
+            || self.parked_press.is_some();
+        if previous > 0 && playing {
+            previous
+        } else {
+            next
+        }
+    }
+
     // A new Windows DPI changes the coordinate system, even far from the
     // primary origin. Keep the rendered ground point in physical pixels.
     // macOS already uses a common logical space across all backing scales.
@@ -678,7 +695,7 @@ impl Pet {
         }
         // A tentative pickup is not a pause. Keep the play clock and
         // current footing until a deliberate long press takes ownership.
-        self.toys.update(
+        self.toys.update_on(
             &self.scene.motion.settings,
             if self.pickup.active() || matches!(self.parked_press, Some(0 | 1)) {
                 Input {
@@ -690,6 +707,7 @@ impl Pet {
             },
             self.last_ground.unwrap_or(pointer),
             self.scene.motion.heading(),
+            self.displays.play_areas(),
         );
         let play = self.toys.action;
         if input.paint != 0 && self.scene.motion.settings.yarn() {

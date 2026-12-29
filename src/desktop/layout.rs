@@ -71,6 +71,10 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
+    pub(super) fn play_areas(&self) -> &[DisplayRect] {
+        &self.regions
+    }
+
     pub fn update(&mut self, screens: impl IntoIterator<Item = DisplayRect>) {
         let regions = &mut self.regions;
         regions.clear();
