@@ -159,6 +159,7 @@ final class Input {
     }
 
     private func receive(_ event: NSEvent) {
+        if FencePicker.active { return }
         let point = event.window?.convertPoint(toScreen: event.locationInWindow) ?? event.locationInWindow
         if event.type == .scrollWheel {
             guard miaostep_roll_enabled() != 0 else {

@@ -17,7 +17,9 @@ impl Pet {
         } else if dt.is_finite() && dt > 0. {
             self.canvas_size += remaining * (1. - (-14. * dt.min(0.1)).exp());
         }
-        self.canvas_size.round() as u32
+        self.fence
+            .sync(&self.displays, &self.scene.motion.settings, None);
+        self.fence.canvas(self.canvas_size.round()) as u32
     }
 }
 

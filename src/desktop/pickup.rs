@@ -153,7 +153,8 @@ impl Pet {
         }
         let point = vec2(i.x, i.y);
         let n = i.points.max(1.);
-        let can_start = self.portal_layer().is_none() && !self.toys.committed();
+        let can_start =
+            !self.fence.traveling() && self.portal_layer().is_none() && !self.toys.committed();
         let lift = &mut self.pickup;
         let fresh = down && !lift.down;
         lift.down = down;
@@ -269,6 +270,31 @@ mod tests {
         let head = p.last_ground.unwrap() + vec2(h.0, h.1) / 1.5 - vec2(95., 126.) * (148. / 190.);
         (p, head)
     }
+    #[test]
+    fn dragging_and_releasing_outside_a_fence_keeps_the_whole_cat_inside() {
+        let (mut pet, head) = pet_at_rest(0);
+        let cfg = &mut pet.scene.motion.settings;
+        cfg.fence_enabled = true;
+        cfg.activity_fence = vec![crate::desktop::fence::Fence {
+            id: 0,
+            screen: [0., 0., 1280., 780.],
+            area: [200., 130., 520., 460.],
+        }];
+        pet.sample(sample(head, false, 0));
+        for _ in 0..32 {
+            pet.sample(sample(head, true, 0));
+        }
+        assert!(pet.pickup.active());
+        let outside = vec2(1120., 42.);
+        for tick in 0..90 {
+            let f = pet.sample(sample(outside, tick < 25, 0));
+            let o = outside + vec2(f.x, f.y);
+            assert!(o.x >= 199.99 && o.y >= 129.99 && o.x + 148. <= 720.01 && o.y + 148. <= 590.01);
+        }
+        assert!(!pet.pickup.active());
+        assert!(pet.last_ground.unwrap().x > 600.);
+    }
+
     #[test]
     fn a_held_body_hangs_and_lands_at_release_despite_later_pointer_travel() {
         for skin in 0..3 {

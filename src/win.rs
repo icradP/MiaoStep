@@ -11,6 +11,7 @@ mod caption;
 #[cfg(test)]
 mod composite;
 pub(crate) mod desktop;
+pub(crate) mod fence;
 mod focus;
 mod glyph;
 mod hit;
@@ -72,6 +73,7 @@ const RECORD_SHORTCUT: u32 = WM_APP + 19;
 const SHORTCUT_FAILURE: u32 = WM_APP + 20;
 const TOY_ROUND: u32 = WM_APP + 21;
 const PANEL_TRIAL: u32 = WM_APP + 22;
+const FENCE_PICK: u32 = WM_APP + 23;
 const CAT: usize = 100;
 pub(crate) const CLASS: *const u16 = w!("MiaoStep_NativeCursor_2");
 const PET_CLASS: *const u16 = w!("MiaoStep_TransparentPet");
@@ -2200,6 +2202,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
             shortcuts.refresh(&engine.scene);
             let mut paused = !engine.scene.motion.settings.pet_visible;
             let mut preview_until = last;
+            let mut drawing_fence = false;
             let mut auto = engine.scene.motion.settings.auto_pause;
             let mut fullscreen = false;
             let mut next_scan = last;
@@ -2244,6 +2247,13 @@ pub fn run(smoke: bool) -> Result<(), String> {
                             };
                             PANEL_DIRTY.store(true, std::sync::atomic::Ordering::Release);
                             engine.toys.request(game);
+                        }
+                        FENCE_PICK => {
+                            // The picker can be owned by a separate --panel
+                            // process. Its drag must never become a pet grab.
+                            drawing_fence = fence::active();
+                            pending = Raw::default();
+                            next = Instant::now();
                         }
                         PANEL_TRIAL => {
                             let now = Instant::now();
@@ -2397,6 +2407,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
                         }
                         WM_INPUT => {
                             if !paused
+                                && !drawing_fence
                                 && (engine.scene.motion.settings.follow_enabled
                                     || engine.scene.motion.settings.parked_pat
                                     || engine.scene.motion.settings.pickup
@@ -2474,8 +2485,14 @@ pub fn run(smoke: bool) -> Result<(), String> {
                     }
                 }
                 let trial = now < preview_until && engine.scene.motion.settings.follow_enabled;
-                let suspended =
-                    paused || fullscreen || trial || GetWindowLongPtrW(h, GWLP_USERDATA) != 0;
+                if drawing_fence {
+                    drawing_fence = fence::active();
+                }
+                let suspended = paused
+                    || fullscreen
+                    || trial
+                    || drawing_fence
+                    || GetWindowLongPtrW(h, GWLP_USERDATA) != 0;
                 let sample = (!suspended).then(cursor_sample).flatten();
                 let Some(info) = sample.filter(visible_cursor) else {
                     sampler.pause();

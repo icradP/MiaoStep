@@ -68,6 +68,9 @@ impl DisplayRect {
 #[derive(Default)]
 pub(crate) struct Layout {
     regions: Vec<DisplayRect>,
+    pub(super) screens: Vec<(u32, DisplayRect)>,
+    pub(super) revision: u64,
+    pub(crate) native_scale: f32,
 }
 
 impl Layout {
@@ -75,11 +78,19 @@ impl Layout {
         &self.regions
     }
 
+    #[cfg(test)]
     pub fn update(&mut self, screens: impl IntoIterator<Item = DisplayRect>) {
+        self.update_named(screens.into_iter().map(|r| (0, r)));
+    }
+
+    pub(crate) fn update_named(&mut self, screens: impl IntoIterator<Item = (u32, DisplayRect)>) {
         let regions = &mut self.regions;
+        self.revision = self.revision.wrapping_add(1);
+        self.screens.clear();
         regions.clear();
-        for r in screens {
+        for (id, r) in screens {
             if r.valid() && !regions.contains(&r) {
+                self.screens.push((id, r));
                 regions.push(r);
             }
         }
@@ -87,6 +98,10 @@ impl Layout {
             regions.clear();
             return;
         }
+        Self::join_regions(regions);
+    }
+
+    pub(super) fn join_regions(regions: &mut Vec<DisplayRect>) {
         // Also join contiguous strips across three or more displays. The
         // candidate edges all come from the original layout.
         let mut i = 0;

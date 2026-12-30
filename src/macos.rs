@@ -305,7 +305,11 @@ pub extern "C" fn miaostep_reload_profile() {
 /// The main-thread AppKit host lends a contiguous array for this call.
 /// Copy the geometry so no Cocoa storage survives a display change.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn miaostep_set_displays(displays: *const DisplayRect, count: usize) {
+pub(crate) unsafe extern "C" fn miaostep_set_displays(
+    displays: *const DisplayRect,
+    ids: *const u32,
+    count: usize,
+) {
     let _ = catch_unwind(|| {
         let frames = if displays.is_null() || count == 0 {
             &[]
@@ -313,7 +317,20 @@ pub(crate) unsafe extern "C" fn miaostep_set_displays(displays: *const DisplayRe
             // SAFETY: Swift keeps the buffer alive through withUnsafeBufferPointer.
             unsafe { std::slice::from_raw_parts(displays, count) }
         };
-        STATE.with_borrow_mut(|st| st.pet.displays.update(frames.iter().copied()));
+        let keys = if ids.is_null() || frames.is_empty() {
+            &[]
+        } else {
+            // SAFETY: the host provides one screen number for each frame.
+            unsafe { std::slice::from_raw_parts(ids, count) }
+        };
+        STATE.with_borrow_mut(|st| {
+            st.pet.displays.update_named(
+                frames
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &frame)| (keys.get(i).copied().unwrap_or_default(), frame)),
+            )
+        });
     });
 }
 

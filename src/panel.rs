@@ -1780,6 +1780,12 @@ impl PanelService {
                     "workshop": self.workshop.state_json(),
                 }))
             }
+            #[cfg(windows)]
+            "fence_screens" => Ok(crate::win::fence::list()),
+            #[cfg(windows)]
+            "pick_fence" => crate::win::fence::begin(),
+            #[cfg(windows)]
+            "poll_fence" => crate::win::fence::poll(),
             "begin_trial" => {
                 let cat = self
                     .cats

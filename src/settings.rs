@@ -124,6 +124,8 @@ pub struct Settings {
     pub toy_push_route: u8,
     pub pickup: bool,
     pub pickup_delay: f32,
+    pub fence_enabled: bool,
+    pub activity_fence: Vec<crate::desktop::fence::Fence>,
     pub roam_enabled: bool,
     pub roam_screen: bool,
     pub roam_screen_gap: f32,
@@ -421,6 +423,8 @@ impl Default for Settings {
             toy_push_route: 0,
             pickup: true,
             pickup_delay: 0.18,
+            fence_enabled: false,
+            activity_fence: Vec::new(),
             roam_enabled: true,
             roam_screen: true,
             roam_screen_gap: 96.,
@@ -880,6 +884,9 @@ impl Settings {
         self.toy_wait_pose = self.toy_wait_pose.min(3);
         self.toy_push_route = self.toy_push_route.min(3);
         self.pickup_delay = self.pickup_delay.clamp(0.12, 1.2);
+        self.activity_fence.retain(|area| area.valid());
+        self.activity_fence.truncate(32);
+        self.fence_enabled &= !self.activity_fence.is_empty();
         self.roam_interest = self.roam_interest.min(3);
         self.roam_screen_gap = self.roam_screen_gap.clamp(64., 480.);
         self.roam_interval = self.roam_interval.clamp(4., 90.);

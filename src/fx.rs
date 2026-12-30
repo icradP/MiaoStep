@@ -129,6 +129,22 @@ mod lettering {
         pub coverage: Vec<u8>,
     }
 
+    impl Mask {
+        pub(super) fn sample(&self, x: usize, y: usize, w: usize, h: usize) -> f32 {
+            let coord = |p: usize, dst: usize, src: usize| {
+                let u = ((p as f32 + 0.5) * src as f32 / dst as f32 - 0.5).max(0.);
+                (u as usize, (u as usize + 1).min(src - 1), u.fract())
+            };
+            let (x0, x1, u) = coord(x, w, self.width);
+            let (y0, y1, v) = coord(y, h, self.height);
+            let row = |j: usize| {
+                let k = j * self.width;
+                f32::from(self.coverage[k + x0]) * (1. - u) + f32::from(self.coverage[k + x1]) * u
+            };
+            row(y0) * (1. - v) + row(y1) * v
+        }
+    }
+
     // Only a small monochrome mask survives the first frame. Never retain a
     // GDI handle, allocate a font per animation tick, or cache an unbounded
     // number of old messages when the user edits their settings.
@@ -389,13 +405,42 @@ impl Canvas<'_> {
         self.shape(c, P::splat(r), rgb, a, |q| q.length() - r);
     }
 
-    fn oval(&mut self, c: P, r: P, rgb: u32, a: f32) {
-        self.shape(c, r, rgb, a, |v| {
-            let u = p(v.x / r.x, v.y / r.y);
-            let n = u.length();
-            let g = p(u.x / r.x, u.y / r.y).length();
-            if g < 1e-5 { -r.y } else { (n - 1.) * n / g }
-        });
+    // A continuous ink contour shared by platform text, the vector
+    // fallback and the little thought bubbles. The pen varies with angle,
+    // never with time, so a resting line does not shimmer between frames.
+    fn speech_oval(&mut self, c: P, r: P, pen: f32, alpha: f32) {
+        if r.x <= 0. || r.y <= 0. || alpha <= 0.001 {
+            return;
+        }
+        let nib = pen.max((0.96 / self.scale).min(r.y * 0.22));
+        let wobble = (r.y * 0.092).min(1.55);
+        let inv = p(1. / r.x, 1. / r.y);
+        for (layer, ink) in [(1, PAPER), (0, INK), (-1, PAPER)] {
+            self.shape(c, r + P::splat(nib * 1.7 + wobble * 1.6), ink, alpha, |v| {
+                let u = p(v.x * inv.x, v.y * inv.y);
+                let rr = u.length_squared();
+                if rr < 0.01 {
+                    return -r.y;
+                }
+                let d = rr.sqrt();
+                let x = u.x / d;
+                let y = u.y / d;
+                // The first and last strokes lean slightly in opposite
+                // directions. Higher harmonics add a subtle pen wobble.
+                let xy = x * y;
+                let curve = 1.06 * xy
+                    + 0.48 * x * (1. - 4. * y * y)
+                    + 0.21 * y * (1. - 12. * x * x + 16. * x * x * x * x);
+                let width = nib * (1. + 0.19 * x - 0.12 * y + 0.18 * xy * (x * x - y * y));
+                let offset = match layer {
+                    1 => width * 0.5 + nib * 0.65,
+                    0 => width * 0.5,
+                    _ => -width * 0.5,
+                };
+                let slope = p(x * inv.x, y * inv.y).length();
+                (d - 1.) / slope - wobble * curve - offset
+            });
+        }
     }
 
     // A polyline is drawn as a union, so round joins don't darken when the
@@ -530,38 +575,44 @@ impl Canvas<'_> {
     }
 
     #[cfg(any(windows, all(target_os = "macos", feature = "macos-app")))]
-    fn label_bubble(&mut self, h: P, radius: P, amount: f32) -> P {
+    fn label_bubble(&mut self, h: P, half: P, amount: f32, loud: bool) -> P {
+        let ink = if loud { 2.05 } else { 1.8 };
+        // Enclose the corners of the actual glyph mask in the *inner*
+        // ellipse. Long labels need extra vertical room at both ends.
+        // At the smallest cursor sizes the ink and paper rim still need
+        // physical pixels of clearance, even when the logical box fits.
+        let pad = (2.8 / self.scale).max(6.);
+        let x = (half.x * 1.33 + 6.).clamp(18., 87_f32.min(95. - pad));
+        let corner = ((half.x + 1.6) / (x - 2.)).min(0.93);
+        let y = ((half.y + 1.8) / (1. - corner * corner).sqrt() + 2.5).clamp(11.5, 77.);
+        let radius = p(x, y);
         let drift = (self.t * 9.).sin() * 1.1;
         let c = inset(
             p(
                 95. + (h.x - 95.) * 0.75 + 12.,
-                h.y - 47. + drift + 3. * (1. - amount),
+                h.y - 47. - (y - 13.).max(0.) + drift + 3. * (1. - amount),
             ),
-            radius.x + 5.,
-            radius.y + 5.,
+            x + pad,
+            y + pad,
         );
-        for (rise, t, sz) in [(8., 0.35, 1.65), (3., 0.18, 2.5)] {
-            let dot = c + p(
-                (h.x - c.x) * t,
-                if self.below {
-                    -radius.y - rise
-                } else {
-                    radius.y + rise
-                },
+        for (rise, t, sz) in [(10., 0.36, 1.7), (4., 0.18, 2.55)] {
+            let offset = (h.x - c.x) * t;
+            let edge = y * (1. - (offset / x).powi(2)).max(0.).sqrt();
+            let dot = inset(
+                c + p(
+                    offset,
+                    if self.below {
+                        -edge - rise
+                    } else {
+                        edge + rise
+                    },
+                ),
+                sz + pad,
+                sz + pad,
             );
-            self.dot(dot, sz + 2., PAPER, amount);
-            self.dot(dot, sz + 1., INK, amount);
-            self.dot(dot, sz, PAPER, amount);
+            self.speech_oval(dot, p(sz * 1.06, sz), 1.22, amount);
         }
-        for (expand, color) in [(1.8, PAPER), (0.75, INK), (-0.92, PAPER)] {
-            let r = radius + P::splat(expand);
-            // Straight sides preserve the first and last Chinese glyphs.
-            let corner = (8. + expand).min(r.y);
-            self.shape(c, r, color, amount, |v| {
-                let q = p(v.x.abs(), v.y.abs()) - r + P::splat(corner);
-                p(q.x.max(0.), q.y.max(0.)).length() + q.x.max(q.y).min(0.) - corner
-            });
-        }
+        self.speech_oval(c, radius, ink, amount);
         c
     }
 
@@ -569,20 +620,28 @@ impl Canvas<'_> {
         #[cfg(any(windows, all(target_os = "macos", feature = "macos-app")))]
         {
             if let Some(mask) = lettering::label(message.trim(), self.n, loud) {
-                let half = p(mask.width as f32, mask.height as f32) / (2. * self.scale);
-                let pad = if loud { p(9., 5.) } else { p(7., 4.) };
-                let r = p((half.x + pad.x).max(16.), (half.y + pad.y).max(11.));
-                let c = self.label_bubble(h, r, amount);
+                // Fit tall, wrapped messages as one unit. This preserves the
+                // original line break and doesn't shave off the outer glyphs.
+                let fit = (self.scale * 25. / mask.height as f32).min(1.);
+                let width = (mask.width as f32 * fit).round().max(1.) as usize;
+                let height = (mask.height as f32 * fit).round().max(1.) as usize;
+                let half = p(width as f32, height as f32) / (2. * self.scale);
+                let c = self.label_bubble(h, half, amount, loud);
                 let x = ((c.x - half.x) * self.scale).round().max(0.) as usize;
                 let y = ((c.y - half.y) * self.scale).round().max(0.) as usize;
-                for (dy, row) in mask.coverage.chunks_exact(mask.width).enumerate() {
+                for dy in 0..height {
                     if y + dy >= self.n {
                         break;
                     }
                     let start = (y + dy) * self.n + x.min(self.n);
-                    let avail = self.n.saturating_sub(x).min(row.len());
-                    for (dst, &v) in self.buf[start..start + avail].iter_mut().zip(&row[..avail]) {
-                        over(dst, INK, amount * f32::from(v) / 255.);
+                    let avail = self.n.saturating_sub(x).min(width);
+                    for (dx, dst) in self.buf[start..start + avail].iter_mut().enumerate() {
+                        let v = if width == mask.width && height == mask.height {
+                            f32::from(mask.coverage[dy * width + dx])
+                        } else {
+                            mask.sample(dx, dy, width, height)
+                        };
+                        over(dst, INK, amount * v / 255.);
                     }
                 }
                 return;
@@ -597,30 +656,27 @@ impl Canvas<'_> {
         let open = size * amount;
         let length = if loud { 36.8 } else { 33.1 };
         let radius = p(length * 0.42 + 5.5, 9.);
+        let margin = (2.8 / self.scale).max(4.);
         let c = inset(
             p(
                 95. + (h.x - 95.) * 0.75 + 12.,
                 h.y - 38. - (small - 1.) * 12.,
             ),
-            (radius.x + 1.) * size + 4.,
-            (radius.y + 1.) * size + 4.,
+            (radius.x + 1.) * size + margin,
+            (radius.y + 1.) * size + margin,
         );
         let step = p(0.35 * (c.x - h.x), c.y - h.y);
         let alpha = fade(amount / 0.22);
         for (t, r) in [(0.50, 1.6), (0.65, 2.4)] {
-            let pad = (r + 2.1) * size + 4.;
+            let pad = (r + 2.1) * size + margin;
             let mut dot = h + step * t;
             if self.below {
                 dot.y = 2. * c.y - dot.y;
             }
             let dot = inset(dot, pad, pad);
-            for (more, rgb) in [(2.1, PAPER), (1., INK), (0., PAPER)] {
-                self.dot(dot, (r + more) * open, rgb, alpha);
-            }
+            self.speech_oval(dot, p(r + 0.6, r + 0.45) * open, 1.15 * open, alpha);
         }
-        for (more, rgb) in [(1., PAPER), (0., INK), (-1.25, PAPER)] {
-            self.oval(c, (radius + P::splat(more)) * open, rgb, alpha);
-        }
+        self.speech_oval(c, radius * open, 1.55 * open, alpha);
         // Hand-lettered paths keep the label independent of installed fonts.
         let w = (1.44_f32 * size).max(0.96 / self.scale) * amount;
         let shift = if loud { 0. } else { 3. };
@@ -1075,6 +1131,34 @@ mod tests {
         let stem = 60 * 190 + 124;
         assert!(quiet[stem] & 255 > 200);
         assert!(loud[stem] & 255 < 100);
+    }
+
+    #[cfg(any(windows, all(target_os = "macos", feature = "macos-app")))]
+    #[test]
+    fn speech_ovals_keep_a_transparent_margin_and_stable_ink() {
+        for n in [48, 64, 112, 190, 320] {
+            for text in ["mewo", "今天也一起玩吧！", "文件我先\n给你让开", ""] {
+                for below in [false, true] {
+                    let mut a = vec![0; n * n];
+                    let mut b = a.clone();
+                    let message = Message {
+                        head: if below { (0., 0.) } else { (n as f32, 0.) },
+                        text,
+                        loud: true,
+                        amount: 1.,
+                        time: 0.4,
+                    };
+                    message.paint(&mut a, n, below);
+                    message.paint(&mut b, n, below);
+                    assert!(a == b && a.iter().any(|&v| v != 0));
+                    for (i, &v) in a.iter().enumerate() {
+                        if i % n == 0 || i / n == 0 || i % n == n - 1 || i / n == n - 1 {
+                            assert_eq!(v, 0, "{text} at {n}px, below={below}, index={i}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(windows)]

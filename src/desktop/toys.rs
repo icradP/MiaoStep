@@ -459,6 +459,8 @@ pub(crate) struct World {
     down: bool,
     protected: Option<(usize, f32)>,
     fetching: bool,
+    // Preserve a fetch while the cat is crossing a disconnected fence.
+    resume_fetch: Option<usize>,
     rescue: Vec2,
     destination: Vec2,
     fly_time: f32,
@@ -489,6 +491,7 @@ impl World {
     }
     pub fn reset_tracking(&mut self) {
         self.contact = Default::default();
+        self.resume_fetch = None;
         self.pending = None;
         self.previous = None;
         self.cursor_ball = None;
@@ -745,7 +748,15 @@ impl World {
 
     #[cfg(test)]
     fn update(&mut self, cfg: &Settings, i: Input, ground: Vec2, yaw: f32) {
-        self.update_on(cfg, i, ground, yaw, &[], Vec2::ZERO);
+        self.update_on(
+            cfg,
+            i,
+            ground,
+            yaw,
+            &[],
+            &mut Default::default(),
+            Vec2::ZERO,
+        );
     }
 
     pub(super) fn update_on(
@@ -755,6 +766,7 @@ impl World {
         ground: Vec2,
         yaw: f32,
         areas: &[DisplayRect],
+        fence: &mut super::fence::Enclosure,
         cursor_offset: Vec2,
     ) {
         if !cfg.toys_enabled || !cfg.pet_visible {
@@ -781,12 +793,21 @@ impl World {
         // The live layout is independent of which panel owns the mouse.
         // Crossing an internal seam must preserve the same ball and grab.
         let board = Board::desktop(i, areas);
-        self.populate(cfg, i, ground, board);
+        let play_board = board.activity(fence.areas());
+        self.populate(cfg, i, ground, play_board);
         self.contact.advance(cfg, self.balls.len(), dt);
         if cfg.follow_enabled || !cfg.toy_autoplay || !cfg.actions_enabled {
             self.pending = None;
         }
-        if !self.solo.valid(cfg, self.balls.len(), i.points)
+        let available = if fence.enabled() {
+            self.balls
+                .iter()
+                .filter(|b| play_board.inside(b.pos))
+                .count()
+        } else {
+            self.balls.len()
+        };
+        if !self.solo.valid(cfg, available, i.points)
             && !matches!(self.phase, Phase::Flight | Phase::Spring)
         {
             self.rest(1.);
@@ -920,18 +941,86 @@ impl World {
                 }
             }
         }
+        // Physical toys and manual drags keep using the whole desktop.
+        // Only the cat's decisions and destinations use the activity board.
+        if !fence.traveling()
+            && let Some(index) = self.resume_fetch.take()
+            && cfg.portal
+            && cfg.actions_enabled
+            && cfg.toy_fetch
+            && held.is_none()
+            && !self.behavior.blocked
+            && self
+                .balls
+                .get(index)
+                .is_some_and(|b| play_board.inside(b.pos))
+        {
+            self.which = index;
+            self.fetching = true;
+            self.behavior.player = Some(point);
+            self.behavior.deliver = true;
+            self.yaw = yaw;
+            self.enter(Phase::Track);
+        }
+        let unreachable = |index: usize| {
+            fence.enabled()
+                && self
+                    .balls
+                    .get(index)
+                    .is_none_or(|ball| !play_board.inside(ball.pos))
+        };
+        let away = held.is_some_and(|index| unreachable(index));
+        let chasing = self.phase != Phase::Rest && unreachable(self.which);
+        let mut visit = None;
+        let fetch_after_crossing = self.fetching && held.is_none();
+        if cfg.portal
+            && fence.has_other()
+            && !self.behavior.blocked
+            && cfg.actions_enabled
+            && self.mood.rest <= 0.
+            && self.portal.is_none()
+            && !self.committed()
+        {
+            if chasing || away && cfg.toy_tease {
+                let index = held.unwrap_or(self.which);
+                visit = self
+                    .balls
+                    .get(index)
+                    .map(|b| b.pos)
+                    .filter(|&p| fence.remote(p));
+            } else if held.is_none()
+                && cfg.toy_autoplay
+                && self.phase == Phase::Rest
+                && available == 0
+                && (self.pending.is_some()
+                    || self.age >= self.delay.max(cfg.toy_idle_s)
+                        && self.next() * 100. < cfg.toy_interest)
+            {
+                visit = self.balls.iter().map(|b| b.pos).find(|&p| fence.remote(p));
+            }
+        }
+        if visit.is_some() && fetch_after_crossing {
+            self.resume_fetch = Some(self.which);
+        }
+        if visit.is_none() && (chasing || (away && self.lure.committed())) {
+            self.rest(0.4);
+        }
         let teasing = cfg.toy_tease
+            && !away
             && self.mood.rest <= 0.
             && !cfg.follow_enabled
             && cfg.actions_enabled
             && !self.behavior.blocked
-            && board.inside(ground);
-        if (teasing && held.is_some())
+            && play_board.inside(ground);
+        if let Some(mark) = visit {
+            self.rest(0.4);
+            fence.start(ground, mark, yaw);
+        } else if (teasing && held.is_some())
             || (self.lure.committed() && cfg.actions_enabled && !cfg.follow_enabled)
         {
             let index = held.unwrap_or(self.which);
             if index < self.balls.len() {
-                self.tease(index, dt, ground, yaw, i.points, board, cfg);
+                self.tease(index, dt, ground, yaw, i.points, play_board, cfg);
             } else {
                 self.rest(1.8);
             }
@@ -939,7 +1028,7 @@ impl World {
             && cfg.actions_enabled
             && !cfg.follow_enabled
             && !self.behavior.blocked
-            && board.inside(ground)
+            && play_board.inside(ground)
             && if self.fetching {
                 cfg.toy_fetch
             } else {
@@ -956,7 +1045,7 @@ impl World {
             {
                 self.behavior.player = Some(point);
             }
-            self.play(dt, ground, yaw, i.points, board, point, cfg);
+            self.play(dt, ground, yaw, i.points, play_board, point, cfg);
         } else if self.phase != Phase::Rest || self.action.is_some() {
             self.rest(2.2);
         }
@@ -1162,6 +1251,109 @@ mod tests {
         pet.toys.balls[0].pos = vec2(782., 278.);
         pet.toys.age = 2.5;
         pet
+    }
+
+    #[test]
+    fn fence_keeps_toys_free_and_only_chooses_reachable_targets() {
+        let mut p = player();
+        let s = &mut p.scene.motion.settings;
+        s.activity_fence = vec![super::super::fence::Fence {
+            id: 0,
+            screen: [0., 0., 920., 640.],
+            area: [200., 140., 460., 360.],
+        }];
+        s.fence_enabled = true;
+        s.roam_enabled = false;
+        let outside = p.toys.balls[0].pos;
+        p.sample(scene());
+        p.toys.age = 12.;
+        for _ in 0..180 {
+            p.sample(scene());
+            assert!(p.toys.action.is_none());
+            assert_eq!(p.toys.balls[0].pos, outside);
+        }
+        p.scene.motion.settings.toy_count = 2;
+        p.sample(scene());
+        let inside = p.toys.balls[1].pos;
+        assert!(inside.x > 200. && inside.x < 660. && inside.y > 140. && inside.y < 500.);
+        p.toys.age = 12.;
+        for _ in 0..60 {
+            p.sample(scene());
+            if p.toys.action.is_some() {
+                break;
+            }
+        }
+        assert!(p.toys.action.is_some());
+        assert_eq!(p.toys.which, 1);
+        p.toys.balls[1].pos = vec2(760., 410.);
+        p.sample(scene());
+        assert!(p.toys.action.is_none());
+        assert!(p.toys.balls[1].pos.x > 660.);
+    }
+
+    #[test]
+    fn a_fetch_crosses_disconnected_fences_by_portal_and_keeps_the_same_ball() {
+        use crate::desktop::fence::Fence;
+        for portal in [false, true] {
+            let mut p = player();
+            let s = &mut p.scene.motion.settings;
+            s.activity_fence = vec![
+                Fence {
+                    id: 11,
+                    screen: [0., 0., 920., 640.],
+                    area: [120., 100., 490., 400.],
+                },
+                Fence {
+                    id: 12,
+                    screen: [920., 0., 920., 640.],
+                    area: [310., 120., 440., 390.],
+                },
+            ];
+            s.fence_enabled = true;
+            s.roam_enabled = false;
+            s.toy_autoplay = false;
+            s.portal = portal;
+            s.portal_min = 2400.;
+            p.displays.update_named([
+                (
+                    11,
+                    DisplayRect {
+                        left: 0.,
+                        top: 0.,
+                        right: 920.,
+                        bottom: 640.,
+                    },
+                ),
+                (
+                    12,
+                    DisplayRect {
+                        left: 920.,
+                        top: 0.,
+                        right: 1840.,
+                        bottom: 640.,
+                    },
+                ),
+            ]);
+            p.sample(scene());
+            p.toys.balls[0].pos = vec2(1480., 315.);
+            p.toys.which = 0;
+            p.toys.fetching = true;
+            p.toys.enter(Phase::Track);
+            let mut layered = false;
+            let mut resumed = false;
+            for _ in 0..165 {
+                let frame = p.sample(scene());
+                let left = frame.x + scene().x;
+                assert!(left < 500. || left >= 1229.99);
+                layered |= p.portal_layer().is_some();
+                if layered && p.toys.action.is_some() && p.toys.fetching && p.toys.which == 0 {
+                    resumed = true;
+                    break;
+                }
+            }
+            assert_eq!(layered, portal);
+            assert_eq!(resumed, portal);
+        }
     }
 
     #[test]

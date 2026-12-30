@@ -3,7 +3,12 @@
 //! The shared desktop controller receives the entire display layout.
 use super::*;
 
-unsafe extern "system" fn collect(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> i32 {
+pub(super) unsafe extern "system" fn collect(
+    m: HMONITOR,
+    _: HDC,
+    _: *mut RECT,
+    data: LPARAM,
+) -> i32 {
     // EnumDisplayMonitors calls synchronously with the list owned by desktop().
     unsafe { &mut *(data as *mut Vec<HMONITOR>) }.push(m);
     1
@@ -43,14 +48,18 @@ impl Displays {
 
     pub(super) fn sync_desktop(&self, engine: &mut crate::desktop::Pet, dpi: usize) {
         let scale = dpi as f32 / 96.;
-        engine
-            .displays
-            .update(self.0.iter().map(|d| crate::desktop::layout::DisplayRect {
-                left: d.rect.left as f32 / scale,
-                top: d.rect.top as f32 / scale,
-                right: d.rect.right as f32 / scale,
-                bottom: d.rect.bottom as f32 / scale,
-            }));
+        engine.displays.native_scale = scale;
+        engine.displays.update_named(self.0.iter().map(|d| {
+            (
+                fence::monitor_id(d.monitor),
+                crate::desktop::layout::DisplayRect {
+                    left: d.rect.left as f32 / scale,
+                    top: d.rect.top as f32 / scale,
+                    right: d.rect.right as f32 / scale,
+                    bottom: d.rect.bottom as f32 / scale,
+                },
+            )
+        }));
     }
 
     // Keep native OLE badge measurements on their original DPI. These

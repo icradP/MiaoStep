@@ -37,7 +37,7 @@ typedef struct {
     float left, top, right, bottom;
 } MiaoDisplay;
 
-void miaostep_set_displays(const MiaoDisplay *displays, size_t count);
+void miaostep_set_displays(const MiaoDisplay *displays, const uint32_t *ids, size_t count);
 uint32_t miaostep_parked_hit(float x, float y);
 size_t miaostep_hit_boxes(MiaoDisplay *boxes, size_t capacity);
 // 0 disabled, 1 preflight only, 2 observe the screen under (x, y).

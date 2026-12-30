@@ -346,6 +346,9 @@ impl World {
         let facing = self.behavior.gaze_yaw.unwrap_or(yaw);
         let mut best = f32::NEG_INFINITY;
         for j in 0..self.balls.len() {
+            if !board.inside(self.balls[j].pos) {
+                continue;
+            }
             let d = self.balls[j].pos - ground;
             let score =
                 self.next() + 0.3 * (bearing(d) - facing).cos() - 0.03 * d.length() / points;
@@ -353,6 +356,10 @@ impl World {
                 best = score;
                 self.which = j;
             }
+        }
+        if !best.is_finite() {
+            self.rest(next_wait);
+            return false;
         }
         self.behavior.deliver =
             request.is_none() && cfg.toy_fetch && self.next() * 100. < cfg.toy_delivery;
@@ -386,7 +393,7 @@ impl World {
             let more = if self.solo.game.is_none() && self.pending.is_none() {
                 self.start_solo(cfg, board, mouse, points, None)
             } else {
-                self.another_contact()
+                self.another_contact(board)
             };
             if more {
                 self.behavior.reassess();

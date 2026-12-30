@@ -9,6 +9,7 @@ pub(super) struct Board<'a> {
     pub(super) min: Vec2,
     pub(super) max: Vec2,
     areas: &'a [DisplayRect],
+    fenced: bool,
 }
 
 impl<'a> Board<'a> {
@@ -17,6 +18,7 @@ impl<'a> Board<'a> {
             min,
             max,
             areas: &[],
+            fenced: false,
         }
     }
 
@@ -26,6 +28,17 @@ impl<'a> Board<'a> {
             vec2(i.x + i.right, i.y + i.bottom),
         )
     }
+    pub(super) fn activity(self, areas: &'a [DisplayRect]) -> Self {
+        if areas.is_empty() {
+            return self;
+        }
+        Self {
+            fenced: true,
+            areas: if areas.len() > 1 { areas } else { &[] },
+            ..Self::bounds(areas[0])
+        }
+    }
+
     fn bounds(r: DisplayRect) -> Self {
         Self::rect(vec2(r.left, r.top), vec2(r.right, r.bottom))
     }
@@ -52,7 +65,10 @@ impl<'a> Board<'a> {
         self.areas
             .iter()
             .max_by(|a, b| room(a).total_cmp(&room(b)))
-            .map_or(self, |r| Self::bounds(*r))
+            .map_or(self, |r| Self {
+                fenced: self.fenced,
+                ..Self::bounds(*r)
+            })
     }
 
     pub(super) fn inside(self, p: Vec2) -> bool {
@@ -61,9 +77,11 @@ impl<'a> Board<'a> {
     }
 
     fn inset(self, lo: Vec2, hi: Vec2) -> Self {
-        let center = (self.min + self.max) * 0.5;
         let a = self.min + lo;
         let b = self.max - hi;
+        // Asymmetric head/foot padding can put the safe interval entirely
+        // below the geometric centre in a small enclosure.
+        let center = (a + b) * 0.5;
         Self::rect(
             vec2(a.x.min(center.x), a.y.min(center.y)),
             vec2(b.x.max(center.x), b.y.max(center.y)),
@@ -97,13 +115,17 @@ impl<'a> Board<'a> {
         nearest
     }
 
-    fn pads(n: f32) -> (Vec2, Vec2) {
+    fn pads(self, n: f32) -> (Vec2, Vec2) {
+        if self.fenced {
+            let foot = vec2(95., 126.) * (n / 190.);
+            return (foot, Vec2::splat(n) - foot);
+        }
         let x = n * 0.36 + 2.;
         (vec2(x, n * 0.59 + 2.), vec2(x, n * 0.17 + 2.))
     }
 
     pub(super) fn stance(self, p: Vec2, n: f32) -> Vec2 {
-        let (lo, hi) = Self::pads(n);
+        let (lo, hi) = self.pads(n);
         self.fit(p, lo, hi)
     }
 
@@ -112,7 +134,7 @@ impl<'a> Board<'a> {
     }
 
     pub(super) fn chase(self, from: Vec2, to: Vec2, n: f32) -> Vec2 {
-        let (lo, hi) = Self::pads(n);
+        let (lo, hi) = self.pads(n);
         self.waypoint(from, to, lo, hi)
     }
 

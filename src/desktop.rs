@@ -4,6 +4,7 @@
 //! simulation produces a premultiplied bitmap and a pointer-relative origin.
 mod actions;
 pub(crate) mod appearance;
+pub(crate) mod fence;
 pub(crate) mod focus;
 mod grab;
 mod handoff;
@@ -388,6 +389,7 @@ pub(crate) struct Pet {
     last_short_edge: f32,
     last_ground: Option<Vec2>,
     parked: bool,
+    fence: fence::Enclosure,
     nap: sleep::Nap,
     pickup: pickup::Pickup,
     roam: toys::roam::Roam,
@@ -445,6 +447,7 @@ impl Pet {
             last_short_edge: 0.,
             last_ground: None,
             parked: false,
+            fence: Default::default(),
             nap: Default::default(),
             pickup: Default::default(),
             roam: Default::default(),
@@ -494,6 +497,7 @@ impl Pet {
     pub(crate) fn play_dpi(&self, previous: usize, next: usize) -> usize {
         let playing = self.toys.held().is_some()
             || self.toys.action.is_some()
+            || self.fence.traveling()
             || self.roam.active()
             || self.pickup.active()
             || self.handoff.active()
@@ -542,6 +546,7 @@ impl Pet {
         self.pivot = Default::default();
         self.pickup = Default::default();
         self.roam = Default::default();
+        self.fence.cancel();
         self.handoff = Default::default();
         self.silhouette = Default::default();
         self.parked_press = None;
@@ -658,7 +663,11 @@ impl Pet {
     }
 
     pub(crate) fn portal_layer(&self) -> Option<(Vec2, &[u32])> {
-        self.portal.as_ref().or(self.toys.portal.as_ref())?.layer()
+        self.portal
+            .as_ref()
+            .or(self.toys.portal.as_ref())
+            .or(self.fence.portal())?
+            .layer()
     }
 
     pub(crate) fn sample(&mut self, input: Input) -> Frame {
@@ -678,6 +687,12 @@ impl Pet {
             self.reset_tracking();
             self.attached = attached;
         }
+        self.fence
+            .sync(&self.displays, &self.scene.motion.settings, Some(input));
+        let changed = self.fence.changed();
+        if !self.scene.motion.settings.portal || !self.scene.motion.settings.actions_enabled {
+            self.fence.cancel();
+        }
         if self.parked != pinned {
             self.reset();
             self.parked = pinned;
@@ -690,6 +705,10 @@ impl Pet {
                 // Resume from the visible pet, even after a long pause.
                 self.pursuit.previous = self.last_ground;
             }
+        } else if changed {
+            // Forget a route planned against the old bounds. On a follow
+            // toggle, keep the resume point established above.
+            self.reset_tracking();
         }
         if input.paint != 0 {
             self.pointer.prepare(&self.scene.motion.settings, input);
@@ -703,6 +722,11 @@ impl Pet {
         }
         let pointer = vec2(input.x, input.y);
         let foot = vec2(95., 126.) * (input.points / 190.);
+        if self.fence.enabled() {
+            let start = self.last_ground.unwrap_or(pointer) - foot;
+            self.fence.select(start, input.points);
+            self.last_ground = Some(self.fence.limit(start, input.points) + foot);
+        }
         // The original hit owns the drag. Crossing another sprite during
         // a press cannot transfer it between the desktop, cat and balls.
         if !pinned || input.buttons == 0 {
@@ -713,7 +737,8 @@ impl Pet {
         let on_cat = self.parked_press == Some(1);
         self.pickup_input(input, on_cat);
         self.nap_input(input, on_cat);
-        self.toys.perceive(&self.scene, self.pickup.active());
+        self.toys
+            .perceive(&self.scene, self.pickup.active() || self.fence.traveling());
         if accept_desktop_commands
             && input.paint != 0
             && let Some(request) = crate::panel::take_toy_request()
@@ -736,6 +761,7 @@ impl Pet {
             self.last_ground.unwrap_or(pointer),
             self.scene.motion.heading(),
             self.displays.play_areas(),
+            &mut self.fence,
             self.pointer.center,
         );
         let play = self.toys.action;
@@ -830,9 +856,9 @@ impl Pet {
             }
             // Resolve the actual pinned canvas first. Gaze uses this
             // origin, including screen clipping, never the idle hotspot.
-            let goal = self
-                .pickup
-                .ground()
+            let crossing = self.fence.step(self.last_ground.unwrap_or(pointer), input);
+            let goal = crossing
+                .or_else(|| self.pickup.ground())
                 .or_else(|| play.map(|a| a.ground))
                 .or_else(|| self.roam.ground())
                 .or(self.last_ground)
@@ -842,7 +868,7 @@ impl Pet {
                     self.last_ground,
                     goal,
                     self.roam.active() || play.is_some() && !self.toys.settling(),
-                    self.pickup.active() || self.toys.committed(),
+                    crossing.is_some() || self.pickup.active() || self.toys.committed(),
                     self.toys.epoch,
                     input.points,
                     input.dt,
@@ -863,7 +889,13 @@ impl Pet {
                 stable.margins = Some((start + room, end + vec2(room.x, 0.)));
             }
             let area = self.displays.body(input, at, &stable);
-            let pos = stable.predict(area, at);
+            let mut pos = stable.predict(area, at);
+            if self.fence.enabled() {
+                if self.pickup.active() || crossing.is_some() {
+                    self.fence.select(pointer + pos, input.points);
+                }
+                pos = self.fence.limit(pointer + pos, input.points) - pointer;
+            }
             let delta = pos + foot;
             let fixed = pointer + delta;
             let gaze = self.parked_target(input, fixed, pos);
@@ -888,8 +920,17 @@ impl Pet {
             );
             frame.x = pos.x;
             frame.y = pos.y;
-            if let Some(portal) = &mut self.toys.portal {
+            if let Some(portal) = self.toys.portal.as_mut().or(self.fence.portal_mut()) {
                 portal.translate_entry(delta);
+            }
+            if self.fence.enabled()
+                && let Some((entry, _)) = self.portal_layer()
+            {
+                let correction =
+                    self.fence.limit_entry(pointer + entry, input.points) - (pointer + entry);
+                if let Some(portal) = self.toys.portal.as_mut().or(self.fence.portal_mut()) {
+                    portal.translate_entry(correction);
+                }
             }
             frame
         } else {
@@ -900,6 +941,7 @@ impl Pet {
                 .finish_contact(&self.scene, &frame, input, self.displays.play_areas());
             if self.toys.moving()
                 || self.roam.active()
+                || self.fence.traveling()
                 || self.handoff.active()
                 || self.pickup.armed()
                 || self.pickup.active()
@@ -924,7 +966,11 @@ impl Pet {
                 let below = input.top + frame.y < 0.;
                 message.paint(&mut self.pixels, frame.pixels as usize, below);
             }
-            if !self.toys.balls.is_empty() && self.portal.is_none() && self.toys.portal.is_none() {
+            if !self.toys.balls.is_empty()
+                && self.portal.is_none()
+                && self.toys.portal.is_none()
+                && !self.fence.traveling()
+            {
                 self.scene
                     .render
                     .toy_floor(&mut self.pixels, frame.pixels as usize);
@@ -1086,6 +1132,7 @@ impl Pet {
             .yaw()
             .or_else(|| self.toys.action.map(|a| a.yaw))
             .or_else(|| self.roam.yaw())
+            .or_else(|| self.fence.yaw())
         {
             // Play has its own planted ground path. Do not interpret a
             // moving ball or a portal exit as a mouse flick or a shake.
@@ -1118,6 +1165,7 @@ impl Pet {
         let scene = &mut self.scene;
         let motion = &mut scene.motion;
         let interrupted = self.attached
+            || self.fence.traveling()
             || self.pickup.active()
             || self.roam.active()
             || self.toys.action.is_some()
@@ -1230,7 +1278,13 @@ impl Pet {
         } else {
             scene.advance_frame(dt, d.x, d.y, buttons, input.wheel, n as usize)
         };
-        if let Some(yaw) = self.toys.action.map(|a| a.yaw).or_else(|| self.roam.yaw()) {
+        if let Some(yaw) = self
+            .toys
+            .action
+            .map(|a| a.yaw)
+            .or_else(|| self.roam.yaw())
+            .or_else(|| self.fence.yaw())
+        {
             state.1 = yaw;
             scene.motion.step_around_heel(yaw, yaw);
         }
@@ -1509,11 +1563,20 @@ impl Pet {
             };
             let delta = ground - last;
             // Ignore discontinuities when switching portal surfaces or displays.
-            if !tunneling && self.toys.portal.is_none() && delta.length() < input.points * 1.2 {
+            if !tunneling
+                && self.toys.portal.is_none()
+                && !self.fence.traveling()
+                && delta.length() < input.points * 1.2
+            {
                 scene.render.tail.movement(delta, input.points);
             }
         }
-        if let Some(portal) = self.portal.as_mut().or(self.toys.portal.as_mut()) {
+        if let Some(portal) = self
+            .portal
+            .as_mut()
+            .or(self.toys.portal.as_mut())
+            .or(self.fence.portal_mut())
+        {
             portal.prepare(
                 scene,
                 &mut state.0,
@@ -1602,7 +1665,12 @@ impl Pet {
             n as usize,
             tap.is_none() && self.toys.action.is_none(),
         );
-        if let Some(portal) = self.portal.as_ref().or(self.toys.portal.as_ref()) {
+        if let Some(portal) = self
+            .portal
+            .as_ref()
+            .or(self.toys.portal.as_ref())
+            .or(self.fence.portal())
+        {
             portal.paint(&mut self.pixels, n as usize, &scene.render, subpixel);
         }
         // Re-clamping the panel around an outstretched paw would move

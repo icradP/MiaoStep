@@ -124,12 +124,12 @@ impl Rack {
         })
     }
 
-    fn next(&mut self, balls: &[Toy]) -> Option<usize> {
+    fn next(&mut self, balls: &[Toy], board: Board) -> Option<usize> {
         while let Some(slot) = self.slots.get(self.done.count_ones() as usize) {
             let (idx, b) = balls
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| self.done & (1 << i) == 0)
+                .filter(|(i, ball)| self.done & (1 << i) == 0 && board.inside(ball.pos))
                 .min_by(|(_, a), (_, b)| {
                     (a.pos - *slot)
                         .length_squared()
@@ -323,7 +323,10 @@ impl World {
         n: f32,
         request: Option<Game>,
     ) -> bool {
-        let count = self.balls.len();
+        let count = self.balls.iter().filter(|b| board.inside(b.pos)).count();
+        if count == 0 {
+            return false;
+        }
         let game = request.or_else(|| Game::pick(cfg, count, self.last_game, self.next()));
         let Some(kind) = game.filter(|m| m.enabled(cfg)) else {
             return false;
@@ -357,7 +360,7 @@ impl World {
                 ) else {
                     return false;
                 };
-                let Some(index) = rack.next(&self.balls) else {
+                let Some(index) = rack.next(&self.balls, board) else {
                     return false;
                 };
                 self.which = index;
@@ -371,12 +374,12 @@ impl World {
         true
     }
 
-    pub(super) fn another_contact(&mut self) -> bool {
+    pub(super) fn another_contact(&mut self, board: Board) -> bool {
         if self.pending.is_some() {
             return false;
         }
         if let Some(rack) = &mut self.solo.rack {
-            let Some(index) = rack.next(&self.balls) else {
+            let Some(index) = rack.next(&self.balls, board) else {
                 return false;
             };
             self.which = index;

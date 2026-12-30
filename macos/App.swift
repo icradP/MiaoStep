@@ -428,10 +428,14 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
             return MiaoDisplay(left: Float(f.minX), top: -Float(f.maxY),
                                right: Float(f.maxX), bottom: -Float(f.minY))
         }
-        frames.withUnsafeBufferPointer { miaostep_set_displays($0.baseAddress, $0.count) }
+        let ids = screens.map { $0.fenceID }
+        ids.withUnsafeBufferPointer { keys in
+            frames.withUnsafeBufferPointer { miaostep_set_displays($0.baseAddress, keys.baseAddress, $0.count) }
+        }
     }
 
     @objc private func screensChanged(_ notification: Notification) {
+        panelWindow?.syncDesktopControls()
         guard petVisible else { return }
         link?.invalidate()
         link = nil
@@ -604,7 +608,7 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
             win.isVisible && win.isKeyWindow && win.frame.contains(point)
         } ?? false)
 
-        if overPanel || inOwnDrag {
+        if overPanel || inOwnDrag || FencePicker.active {
             if !hiddenOverPanel {
                 hiddenOverPanel = true
                 hideSurfaces()

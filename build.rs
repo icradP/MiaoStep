@@ -103,6 +103,7 @@ fn appkit() {
             "macos/bridge.h",
             "macos/App.swift",
             "macos/Focus.swift",
+            "macos/Fence.swift",
             "macos/Input.swift",
             "macos/Hotkeys.swift",
             "macos/Panel.swift",

@@ -61,8 +61,18 @@ private final class MiaoRpcHandler: NSObject, WKScriptMessageHandlerWithReply {
         }
         if let data = payload.data(using: .utf8),
            let request = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let cmd = request["cmd"] as? String, cmd == "screen_access" || cmd == "lighting_status"
+           let cmd = request["cmd"] as? String,
+           cmd == "screen_access" || cmd == "lighting_status" || (cmd == "pick_fence" || cmd == "fence_screens") && message.frameInfo.isMainFrame
         {
+            if cmd == "fence_screens" {
+                let screens = NSScreen.screens.compactMap { $0.fencePart($0.frame) }
+                replyHandler(["ok": true, "data": screens] as [String: Any], nil)
+                return
+            }
+            if cmd == "pick_fence" {
+                FencePicker.begin(from: message.webView?.window, reply: replyHandler)
+                return
+            }
             if cmd == "lighting_status" {
                 // A follower hides over the settings window. Its stream may
                 // be paused, but we can still report a missing permission.

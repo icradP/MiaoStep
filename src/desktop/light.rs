@@ -475,7 +475,11 @@ impl super::Pet {
             let goal = self.lighting.at(cfg, position, radius * 2.5);
             ball.art.illuminate(goal, input.dt, radius * input.scale);
         }
-        if let Some(portal) = self.portal.as_mut().or(self.toys.portal.as_mut())
+        if let Some(portal) = self
+            .portal
+            .as_mut()
+            .or(self.toys.portal.as_mut())
+            .or(self.fence.portal_mut())
             && let Some((pos, _)) = portal.layer()
         {
             let point = cursor + pos + Vec2::splat(input.points * 0.5);

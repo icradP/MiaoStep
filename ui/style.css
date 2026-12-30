@@ -271,7 +271,7 @@ button:focus-visible, [role=button]:focus-visible, input[type=range]:focus-visib
   gap: 12px;
   width: 100%;
   padding: 0 clamp(9px,1vw,16px);
-  min-height:clamp(29px,min(4.8vh,calc(6.25vh - 13px)),45px);
+  min-height:clamp(29px,min(4.45vh,calc(5.8vh - 13px)),45px);
   border: none;
   border-radius: 14px;
   background: transparent;
@@ -1835,4 +1835,47 @@ input[type=range]::-moz-range-thumb {border-color:#d8a331;background:#fffcf4;}
   .light-page .light-row {align-items:flex-start;flex-direction:column;}
   .light-palette {gap:8px;justify-content:flex-start;}
   .light-preview {padding-top:20px;}
+}
+
+/* Selection geometry is local to the chosen display. No screenshot is stored. */
+.fence-tools,.fence-actions,.fence-desc,.fence-values,.fence-values label {
+  display:flex;align-items:center;flex-wrap:wrap;gap:8px;
+}
+.fence-tools .row-label {min-width:210px!important;}
+.fence-actions button {white-space:nowrap;}
+.fence-badge {font-size:12px;font-weight:550;color:var(--text-secondary);}
+.fence-badge.on {color:var(--gold-ink);}
+.fence-diagram {padding:15px 0;}
+.fence-stage {display:grid;place-items:center;padding:10px 16px;}
+
+.fence-map {position:relative;width:100%;}
+.fence-screen {
+  position:absolute;cursor:pointer;
+  background:radial-gradient(circle,var(--stage-dot) 1px,transparent 1px) 0 0/13px 13px,var(--bg-pane);
+  box-shadow:inset 0 0 0 1px var(--text-secondary);border-radius:7px;
+}
+.fence-screen.chosen {box-shadow:inset 0 0 0 2px var(--text-primary);cursor:default;z-index:1;}
+.fence-screen:not(.chosen) .fence-area {pointer-events:none;border-color:var(--text-secondary);}
+.fence-index {position:absolute;left:7px;top:7px;font-size:11px;line-height:21px;width:21px;
+  text-align:center;border-radius:6px;background:var(--tile);color:var(--text-secondary);pointer-events:none;}
+.chosen .fence-index,.fence-tab[aria-pressed="true"] {background:var(--gold);color:#17130b;}
+.fence-tabs {display:flex;align-items:center;gap:5px;flex-wrap:wrap;}
+.fence-tab {appearance:none;cursor:pointer;border:none;background:var(--bg-pane);color:var(--text-primary);
+  border-radius:11px;font-size:12px;font-weight:550;padding:6px 12px;}
+.fence-desc .fence-actions {margin-left:auto;gap:14px;}
+.fence-area {
+  position:absolute;display:grid;place-items:center;cursor:move;
+  background:rgba(237,182,56,.19);border:2px dashed var(--gold-ink);border-radius:6px;
+  touch-action:none;grid-template: minmax(0,1fr) / minmax(0,1fr);
+}
+.fence-area canvas {height:100%;width:100%;max-height:84px;max-width:84px;object-fit:contain;pointer-events:none;}
+.fence-handle {position:absolute;bottom:-8px;right:-8px;width:16px;height:16px;border-radius:50%;background:var(--gold);border:2px solid var(--tile);cursor:nwse-resize;}
+.fence-desc {justify-content:space-between;color:var(--text-secondary);font-size:12px;margin:8px 0 13px;}
+.fence-values {justify-content:space-between;}
+.fence-values label {gap:5px;font-size:13px;}
+.fence-values .num-box {width:72px;}
+.fence-values span {font-size:12px;color:var(--text-secondary);}
+@container (max-width:620px) {
+  .fence-values {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));}
+  .fence-values label {justify-content:space-between;}
 }

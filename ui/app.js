@@ -154,6 +154,7 @@
 
   // --- Metadata Constants ---
   const PAGE_META = {
+    fence: ['活动围栏', '划定小猫暂停跟随时的活动范围。'],
     lighting: ['环境光', '为小猫、鼠标球和桌面玩具设置环境色。'],
     yarn: ['球体涂装', '选择球款并绘制贴图。'],
     pointer: ['鼠标与指针', '选择跟随方式、碰撞范围和鼠标外观。'],
@@ -1343,6 +1344,206 @@
     return [preview,settings,info];
   }
 
+  // Each selection replaces only the parts of the desktop that it touches.
+  // Other screens retain their own bounds, including disconnected screens.
+  let pickingFence = false, fenceScreens = null, currentScreen = null;
+  let loadingScreens = false;
+
+  function sameScreen(a,b) {
+    if (!a || !b) return false;
+    return a.id && b.id ? a.id===b.id : a.screen[0]===b.screen[0] && a.screen[1]===b.screen[1];
+  }
+
+  async function refreshFenceScreens() {
+    if (loadingScreens || state.page!=='fence') return;
+    loadingScreens=true;
+    try {
+      const screens=await rpc('fence_screens');
+      if (JSON.stringify(screens)===JSON.stringify(fenceScreens)) return;
+      fenceScreens=screens;
+      if (state.page==='fence' && !state.search.trim()) renderCurrentPage();
+    } catch (_) {
+      // Saved bounds are still editable if the host is changing displays.
+      fenceScreens=[];
+    } finally { loadingScreens=false; }
+  }
+  window.addEventListener('focus',refreshFenceScreens);
+  window.addEventListener('miaostep-controls',refreshFenceScreens);
+
+  function saveZones(zones, enabled) {
+    state.settings.activity_fence=zones;
+    state.settings.fence_enabled=!!zones.length && enabled;
+    scheduleSave(true);
+    renderCurrentPage();
+  }
+
+  function applyZones(parts) {
+    const keep=state.settings.activity_fence.filter(old=>!parts.some(p=>sameScreen(p,old)));
+    currentScreen=parts[0];
+    saveZones([...keep,...parts],true);
+  }
+
+  async function pickFence() {
+    if (pickingFence) return;
+    pickingFence=true;
+    try {
+      document.activeElement?.blur();
+      if (pendingSave) scheduleSave(true);
+      await saveQueue;
+      let result=await rpc('pick_fence');
+      while (result?.pending) {
+        await new Promise(resolve=>setTimeout(resolve,140));
+        result=await rpc('poll_fence');
+      }
+      if (!result?.length) return;
+      applyZones(result);
+      await refreshFenceScreens();
+    } catch (e) { toast(e.message); }
+    finally { pickingFence=false; }
+  }
+
+  // Match by local display number and reproject from the original dimensions.
+  // Opening the page never changes the saved geometry.
+  function zoneFor(screen) {
+    const saved=state.settings.activity_fence.find(a=>sameScreen(a,screen));
+    if (!saved) return null;
+    const [,,w,h]=screen.screen;
+    const sx=w/saved.screen[2], sy=h/saved.screen[3];
+    const [x,y,rw,rh]=saved.area;
+    const width=clampVal(Math.round(rw*sx),96,w), height=clampVal(Math.round(rh*sy),96,h);
+    return {...screen,area:[Math.min(Math.round(x*sx),w-width),Math.min(Math.round(y*sy),h-height),width,height]};
+  }
+
+  function fenceDiagram(screens) {
+    const zones=state.settings.activity_fence;
+    const selected=screens.find(a=>sameScreen(a,currentScreen)) || screens.find(a=>zoneFor(a)) || screens[0];
+    currentScreen=selected;
+    const unit=state.platform==='macos'?'点':'像素';
+    const left=Math.min(...screens.map(a=>a.screen[0])), top=Math.min(...screens.map(a=>a.screen[1]));
+    const width=Math.max(...screens.map(a=>a.screen[0]+a.screen[2]))-left;
+    const height=Math.max(...screens.map(a=>a.screen[1]+a.screen[3]))-top;
+    const stage=h('div',{class:'fence-map',style:'aspect-ratio:'+width+'/'+height+';max-width:'+(198*width/height)+'px'});
+    const select=screen=>{currentScreen=screen;renderCurrentPage();};
+    let editor=null;
+    screens.forEach((screen,i)=>{
+      const [x,y,w,ht]=screen.screen;
+      const current=screen===selected;
+      const zone=zoneFor(screen);
+      const tile=h('div',{class:'fence-screen'+(current?' chosen':''),
+        onClick:()=>{if(!current) select(screen);} });
+      Object.assign(tile.style,{left:100*(x-left)/width+'%',top:100*(y-top)/height+'%',
+        width:100*w/width+'%',height:100*ht/height+'%'});
+      stage.append(tile);
+      if(zone) {
+        const cat=h('canvas',{width:160,height:160,'aria-hidden':'true'});
+        if(current) loadThumbInto(cat,activeSkinIndex());
+        const handle=current?h('span',{class:'fence-handle','aria-hidden':'true'}):null;
+        const box=h('div',{class:'fence-area'},current?cat:null,handle);
+        tile.append(box);
+        const bounds=()=>zone.area;
+        function display() {
+          const [x,y,rw,rh]=bounds();
+          Object.assign(box.style,{left:x/w*100+'%',top:y/ht*100+'%',width:rw/w*100+'%',height:rh/ht*100+'%'});
+        }
+        display();
+        if(current) {
+          const fields=['左边距','上边距','宽度','高度'].map(label=>
+            h('input',{class:'num-box',type:'number',step:1,'aria-label':'围栏'+label}));
+          editor=h('div',{class:'fence-values'},fields.map(field=>
+            h('label',{},field.getAttribute('aria-label').slice(2),field,h('span',{},unit))));
+          const sync=()=>{
+            display();
+            const [x,y,rw,rh]=bounds();
+            const limits=[w-rw,ht-rh,w-x,ht-y];
+            fields.forEach((field,i)=>{
+              field.min=i<2?0:96;
+              field.max=limits[i];
+              field.value=bounds()[i];
+            });
+          };
+          const save=()=>{
+            state.settings.activity_fence=state.settings.activity_fence.map(old=>sameScreen(old,zone)?zone:old);
+            scheduleSave(true);
+          };
+          fields.forEach((field,i)=>field.addEventListener('change',()=>{
+            if(Number.isFinite(field.valueAsNumber)) {
+              bounds()[i]=clampVal(Math.round(field.valueAsNumber),Number(field.min),Number(field.max));
+              save();
+            }
+            sync();
+          }));
+          let drag=null;
+          box.addEventListener('pointerdown',event=>{
+            if(event.button!==0 || drag) return;
+            event.preventDefault();
+            box.setPointerCapture(event.pointerId);
+            drag={id:event.pointerId,x:event.clientX,y:event.clientY,resize:event.target===handle,rect:[...bounds()]};
+          });
+          box.addEventListener('pointermove',event=>{
+            if(!drag || event.pointerId!==drag.id) return;
+            const [x,y,rw,rh]=drag.rect, r=tile.getBoundingClientRect();
+            const dx=Math.round((event.clientX-drag.x)*w/r.width);
+            const dy=Math.round((event.clientY-drag.y)*ht/r.height);
+            zone.area=drag.resize
+              ? [x,y,clampVal(rw+dx,96,w-x),clampVal(rh+dy,96,ht-y)]
+              : [clampVal(x+dx,0,w-rw),clampVal(y+dy,0,ht-rh),rw,rh];
+            sync();
+          });
+          box.addEventListener('lostpointercapture',event=>{
+            if(drag && drag.id===event.pointerId){drag=null;save();}
+          });
+          sync();
+        }
+      }
+      if(screens.length>1) tile.append(h('span',{class:'fence-index'},i+1));
+    });
+    const tabs=h('div',{class:'fence-tabs'},screens.map((s,i)=>
+      h('button',{type:'button',class:'fence-tab','aria-pressed':s===selected?'true':'false',
+        onClick:()=>select(s)},'屏幕 '+(i+1))));
+    const [,,w,ht]=selected.screen;
+    const whole=h('button',{type:'button',class:'link-btn fence-whole',
+      onClick:()=>applyZones([{...selected,area:[0,0,w,ht]}])},'使用整屏');
+    const remove=editor?h('button',{type:'button',class:'link-btn fence-remove',onClick:()=>
+      saveZones(state.settings.activity_fence.filter(a=>!sameScreen(a,selected)),state.settings.fence_enabled)},'移除此屏'):null;
+    const offline=zones.filter(a=>!screens.some(b=>sameScreen(a,b)));
+    const status=offline.length===0?'':offline.length===zones.length
+      ? '已划定的屏幕未连接，暂时在当前屏幕按比例使用第一个范围。'
+      : offline.length+' 块屏幕未连接，已保留原范围。';
+    return h('div',{class:'fence-diagram'},
+      h('div',{class:'fence-stage'},stage),
+      h('div',{class:'fence-desc'},tabs,h('span',{},w+' × '+ht+' '+unit),h('div',{class:'fence-actions'},whole,remove)),
+      editor, status?h('div',{class:'fence-desc'},status):null);
+  }
+
+  function buildFencePage() {
+    const s=state.settings;
+    const zones=s.activity_fence, has=zones.length>0;
+    if(fenceScreens===null && state.page==='fence') refreshFenceScreens();
+    const screens=fenceScreens?.length?fenceScreens:zones;
+    const toggle=toggleRow('fence_enabled','启用活动围栏',
+      !has?'先在桌面划定范围，或选择一块屏幕并使用整屏。':s.follow_enabled?'范围已保存，暂停跟随后生效。':'小猫在围栏内散步、追球和飞扑。可提起小猫换到另一个范围。',renderCurrentPage);
+    toggle.querySelector('input').disabled=!has;
+    const choose=h('button',{type:'button',class:'btn btn-ink',onClick:pickFence},iconSvg('move'),has?'添加或重画':'在桌面划定');
+    const reset=has?h('button',{type:'button',class:'btn btn-quiet',onClick:()=>{
+      if(confirm('清除所有屏幕上的围栏？关闭开关可以暂时停用并保留范围。')) saveZones([],false);
+    }},'清除全部'):null;
+    const active=has && s.fence_enabled && !s.follow_enabled;
+    const controls=makeSection('围栏设置',[
+      toggle,
+      toggleRow('follow_enabled','跟随鼠标','跟随时可自由跨屏。暂停跟随后恢复已启用的围栏。',renderCurrentPage),
+      toggleRow('portal','黑洞穿梭','小猫可以穿梭到不相连的范围。与「动作开关」里的黑洞共用一个开关。',renderCurrentPage),
+    ],'围栏只限制小猫。球可以滚出围栏，拖回来就能继续玩。');
+    const tools=h('div',{class:'setting-row fence-tools','data-search':'划定活动围栏 重新划定 自定义 范围 限制 区域 非跟随 多屏 跨屏',
+    },h('div',{class:'row-label'},h('span',{class:'row-title'},'划定活动范围'),
+      h('span',{class:'row-hint'},'可跨屏拖选，每屏保留一个矩形。松手确认，Esc 或右键取消。')),
+      h('div',{class:'fence-actions'},reset,choose));
+    if(state.search.trim()) return [makeSection('活动围栏',[tools]),controls].filter(Boolean);
+    const status=!has?'未划定':!s.fence_enabled?'已停用':active?'已生效':'暂停跟随后生效';
+    const badge=h('span',{class:'fence-badge'+(active?' on':'')},status);
+    const hint=has?'点选屏幕，拖动虚线框调整位置，拖右下角缩放。两边贴到屏幕交界并留足宽度，小猫就能走过去。':'';
+    return [makeSection('桌面范围',[tools,...(screens.length?[fenceDiagram(screens)]:[])],hint,badge),controls];
+  }
+
   function buildFollowPage() {
     const out = [];
     out.push(
@@ -1380,7 +1581,7 @@
         ['随兴趣',0],['随处走走',1],['找鼠标玩',2],['看画面变化',3]
       ],'选「看画面变化」会优先走近变化处。「随兴趣」只会偶尔过去。',renderCurrentPage),
       sliderRow('roam_interval','散步间隔',4,90,1,'秒',{integer:true,hint:'大致的等待时间，偶尔也会多睡一会儿。'})
-    ]));
+    ],'',h('button',{type:'button',class:'link-btn',onClick:()=>switchPage('fence')},'活动围栏 ›')));
     const access = screenAccessButton();
     const cfg = state.settings;
     const approachHint = !cfg.roam_enabled ? '开启上方的「自由活动」后可以走过去。'
@@ -4208,7 +4409,7 @@
   $('gearBtn').addEventListener('click',()=>setTrial(!trial));
   $('closeBtn').addEventListener('click',()=>setTrial(true));
 
-  const tabGroup = {lighting:'general',pointer:'pointer',follow:'pointer',click:'pointer',yarn:'pointer',toys:'actions',
+  const tabGroup = {lighting:'general',pointer:'pointer',follow:'pointer',fence:'pointer',click:'pointer',yarn:'pointer',toys:'actions',
     actions:'actions',motion:'actions',rest:'actions',bubbles:'actions',playground:'actions',
     general:'general',workshop:'general',updates:'general',shortcuts:'general'};
   let lastSettingsPage='pointer';
@@ -4390,6 +4591,7 @@
     state.search='';
     $('searchInput').value='';
     setSearch(false);
+    if(state.page==='fence') refreshFenceScreens();
     if(!widePages.includes(state.page))lastSettingsPage=state.page;
     if(page==='yarn')lastSettingsPage='pointer';
     if(pointerCycleTimer){clearInterval(pointerCycleTimer);pointerCycleTimer=0;}
@@ -4424,7 +4626,7 @@
     if (q) {
       const found = new Set();
       blocks = [
-        ...buildMotionPage(), ...buildFollowPage(), ...buildClickPage(),
+        ...buildMotionPage(), ...buildFollowPage(), ...buildFencePage(), ...buildClickPage(),
         ...buildRestPage(), ...buildGeneralPage(), ...buildLightingPage(), ...buildBubblePage(),
         ...buildPointerPage(true), ...buildToyOptions(state.settings),
         ...buildActionsPage(), ...buildShortcutPage(),
@@ -4455,6 +4657,8 @@
       blocks = buildGeneralPage();
       blocks.splice(2,0,jumpLinks(['shortcuts','updates','lighting']));
       container.append(h('div', { class: 'content-column' }, ...blocks));
+    } else if (state.page === 'fence') {
+      container.append(h('div',{class:'content-column fence-page'},...buildFencePage()));
     } else if (state.page === 'lighting') {
       container.append(h('div', {class:'content-column light-page'}, ...buildLightingPage()));
     } else if (state.page === 'pointer') {

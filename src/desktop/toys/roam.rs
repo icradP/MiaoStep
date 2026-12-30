@@ -149,12 +149,13 @@ impl Pet {
             || !cfg.pet_visible
             || !cfg.actions_enabled
             || !cfg.roam_enabled
-            || !(cfg.walk || cfg.run)
+            || !(cfg.walk || cfg.run || cfg.portal && self.fence.has_other())
             || self.pickup.active()
             || self.pickup.armed()
             || self.toys.held().is_some()
             || self.toys.action.is_some()
             || self.portal.is_some()
+            || self.fence.traveling()
             || self.parked_press == Some(1)
             || !can_watch && roam.trip.as_ref().is_some_and(|t| t.screen_target)
         {
@@ -167,7 +168,12 @@ impl Pet {
         let n = input.points.max(1.);
         let dt = input.dt.clamp(0.0001, 0.1);
         let mouse = vec2(input.x, input.y);
-        let area = Board::desktop(input, self.displays.play_areas()).local(ground);
+        let board = Board::desktop(input, self.displays.play_areas());
+        let area = if self.fence.enabled() {
+            board.activity(self.fence.areas())
+        } else {
+            board.local(ground)
+        };
         if finished {
             roam.after_game = true;
             roam.cooldown = 0.35 + self.toys.next() * 0.46;
@@ -208,6 +214,30 @@ impl Pet {
                 return;
             }
             roam.glance = None;
+            // An isolated island has no continuous walking path. Transit
+            // uses the ordinary portal rig and locks a legal landing.
+            if cfg.portal && self.fence.has_other() {
+                let interest = match cfg.roam_interest {
+                    3 => screen,
+                    2 => Some(mouse),
+                    0 => screen.or(Some(mouse)),
+                    _ => None,
+                };
+                let target = interest.filter(|&p| self.fence.remote(p)).or_else(|| {
+                    if !(cfg.walk || cfg.run) || self.toys.next() < 0.38 {
+                        self.fence.elsewhere(self.toys.next())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(target) = target {
+                    self.fence.start(ground, target, motion.heading());
+                    return;
+                }
+            }
+            if !(cfg.walk || cfg.run) {
+                return;
+            }
             let Some((goal, watch)) = self.toys.outing(area, ground, mouse, screen, n, cfg) else {
                 roam.cooldown = 2.;
                 return;
@@ -235,11 +265,12 @@ impl Pet {
 
         let t = roam.trip.as_mut().unwrap();
         t.age += dt;
-        let delta = t.goal - ground;
+        let delta = area.chase(ground, t.goal, n) - ground;
         let distance = delta.length();
         let toward = delta.normalize_or_zero();
         let near_mouse = (mouse - ground).length() < n * 0.78 && (mouse - ground).dot(delta) > 0.;
-        let done = distance < n * 0.025
+        // Reaching a seam waypoint does not end the outing.
+        let done = (t.goal - ground).length() < n * 0.025
             || near_mouse
             || t.pause > 0.
             || t.age * cfg.follow_speed.min(1.) > 6.5;

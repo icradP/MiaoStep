@@ -67,6 +67,8 @@
   "toy_push_route": 0,
   "pickup": true,
   "pickup_delay": 0.18,
+  "fence_enabled": false,
+  "activity_fence": [],
   "roam_enabled": true,
   "roam_screen": true,
   "roam_screen_gap": 96,

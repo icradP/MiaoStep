@@ -86,7 +86,9 @@ impl Placement {
         };
         // Hover and selection already have their full position in the
         // shared frame. Only a separate OLE image needs a Windows detour.
-        if self.badge.space == super::badge::Insets::default() {
+        if self.badge.space == super::badge::Insets::default()
+            || !engine.scene.motion.settings.follow_enabled
+        {
             if self.initialized {
                 self.initialized = false;
                 self.previous = None;
