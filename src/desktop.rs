@@ -616,10 +616,15 @@ impl Pet {
             .clamp(16., MAX_BITMAP as f32) as usize;
         let scene = &mut self.scene;
         scene.render.shadow_amount = scene.motion.settings.shadow_strength;
+        let mut still = crate::pose::stand();
+        if self.parked {
+            let cfg = &scene.motion.settings;
+            crate::pose::settle_at_rest(&mut still, 2., cfg.sit, cfg.lie);
+        }
         scene.render.draw_into(
             &mut self.pixels,
             &scene.cats[scene.index],
-            &crate::pose::stand(),
+            &still,
             -std::f32::consts::FRAC_PI_4,
             0.,
             0.,
@@ -1144,7 +1149,13 @@ impl Pet {
                 previous: Some(point),
                 ..Default::default()
             };
-            self.scene.motion.attend_to_toy(yaw);
+            // Keep counting rest once a stroll has stopped, including the
+            // final look around. Ending the trip must not undo a sit.
+            if self.roam.paused() || self.toys.finishing() {
+                self.scene.motion.step_around_heel(yaw, yaw);
+            } else {
+                self.scene.motion.attend_to_toy(yaw);
+            }
             (Vec2::ZERO, Vec2::ZERO)
         } else if self.parked {
             // Settling and clipping are already in world space. Feeding

@@ -1038,7 +1038,11 @@ impl Motion {
     }
 
     fn resting_on_ground(&self) -> bool {
-        (self.settings.sit && self.rest >= self.sit_at()) || self.rest >= self.tucked_after()
+        // In parked mode the toy/roaming gait owns steps. The cursor
+        // controller must not move the supporting feet or swivel home.
+        self.desktop_overlay && !self.settings.follow_enabled
+            || self.settings.sit && self.rest >= self.sit_at()
+            || self.rest >= self.tucked_after()
     }
 
     // Ignore disabled stages when scheduling the end of a seated action.
@@ -1774,6 +1778,7 @@ impl Motion {
             dt
         };
         let replant = self.desktop_overlay
+            && self.settings.follow_enabled
             && (self.recovery.collecting()
                 || self.recovery.pivoting
                 || waiting
@@ -2954,7 +2959,11 @@ impl Motion {
         } else {
             self.tucked_after()
         };
-        if self.settings.sit && since_sit > 0. {
+        // A parked desktop pet always has a resting pose. Keep the real
+        // rest clock for grooming, signature gestures, naps and sleep.
+        if self.desktop_overlay && !self.settings.follow_enabled {
+            pose::settle_at_rest(&mut p, r, self.settings.sit, self.settings.lie);
+        } else if self.settings.sit && since_sit > 0. {
             p = p.lerp(&pose::sit(1.), curve(0., 0.55, since_sit));
         }
         let stretch = self.bow_weight();

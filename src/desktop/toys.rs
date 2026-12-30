@@ -287,6 +287,7 @@ fn collide(a: &mut Toy, b: &mut Toy) {
 enum Phase {
     #[default]
     Rest,
+    Search,
     Notice,
     Track,
     Turn,
@@ -481,6 +482,9 @@ impl World {
     pub(super) fn settling(&self) -> bool {
         self.lure.sitting()
             || matches!(self.phase, Phase::Finish | Phase::Rest) && self.grab.is_none()
+    }
+    pub(super) fn finishing(&self) -> bool {
+        self.phase == Phase::Finish
     }
     pub fn rescale(&mut self, k: f32) {
         for ball in &mut self.balls {
@@ -906,7 +910,7 @@ impl World {
                 }
                 if !cfg.follow_enabled
                     && !self.behavior.carried
-                    && (self.action.is_none() || self.which != index)
+                    && (self.action.is_none() || self.phase == Phase::Search || self.which != index)
                     && self.portal.is_none()
                     && self.behavior.flight.is_none()
                     && (ground - old_cat).length() < i.points * 0.35
@@ -970,8 +974,9 @@ impl World {
                     .is_none_or(|ball| !play_board.inside(ball.pos))
         };
         let away = held.is_some_and(|index| unreachable(index));
-        let chasing = self.phase != Phase::Rest && unreachable(self.which);
+        let chasing = !matches!(self.phase, Phase::Rest | Phase::Search) && unreachable(self.which);
         let mut visit = None;
+        let mut scan_remote = false;
         let fetch_after_crossing = self.fetching && held.is_none();
         if cfg.portal
             && fence.has_other()
@@ -983,26 +988,36 @@ impl World {
         {
             if chasing || away && cfg.toy_tease {
                 let index = held.unwrap_or(self.which);
-                visit = self
-                    .balls
-                    .get(index)
-                    .map(|b| b.pos)
-                    .filter(|&p| fence.remote(p));
+                if let Some(b) = self.balls.get(index).filter(|b| fence.remote(b.pos)) {
+                    if self.behavior.sees(b, ground, yaw) {
+                        visit = Some(b.pos);
+                    } else {
+                        scan_remote = true;
+                    }
+                }
             } else if held.is_none()
                 && cfg.toy_autoplay
-                && self.phase == Phase::Rest
+                && matches!(self.phase, Phase::Rest | Phase::Search)
                 && available == 0
-                && (self.pending.is_some()
+                && (self.phase == Phase::Search
+                    || self.pending.is_some()
                     || self.age >= self.delay.max(cfg.toy_idle_s)
                         && self.next() * 100. < cfg.toy_interest)
             {
-                visit = self.balls.iter().map(|b| b.pos).find(|&p| fence.remote(p));
+                for b in self.balls.iter().filter(|b| fence.remote(b.pos)) {
+                    if self.behavior.sees(b, ground, yaw) {
+                        visit = Some(b.pos);
+                        scan_remote = false;
+                        break;
+                    }
+                    scan_remote = true;
+                }
             }
         }
         if visit.is_some() && fetch_after_crossing {
             self.resume_fetch = Some(self.which);
         }
-        if visit.is_none() && (chasing || (away && self.lure.committed())) {
+        if !scan_remote && visit.is_none() && (chasing || (away && self.lure.committed())) {
             self.rest(0.4);
         }
         let teasing = cfg.toy_tease
@@ -1012,7 +1027,15 @@ impl World {
             && cfg.actions_enabled
             && !self.behavior.blocked
             && play_board.inside(ground);
-        if let Some(mark) = visit {
+        if scan_remote {
+            if !self.behavior.searching() {
+                self.yaw = yaw;
+            }
+            if self.phase == Phase::Rest {
+                self.enter(Phase::Search);
+            }
+            self.scan_step(dt, ground, i.points, play_board, cfg);
+        } else if let Some(mark) = visit {
             self.rest(0.4);
             fence.start(ground, mark, yaw);
         } else if (teasing && held.is_some())
@@ -1277,12 +1300,14 @@ mod tests {
         let inside = p.toys.balls[1].pos;
         assert!(inside.x > 200. && inside.x < 660. && inside.y > 140. && inside.y < 500.);
         p.toys.age = 12.;
-        for _ in 0..60 {
+        // The first steps of a scan don't have a selected ball yet.
+        for _ in 0..300 {
             p.sample(scene());
-            if p.toys.action.is_some() {
+            if p.toys.phase == Phase::Notice {
                 break;
             }
         }
+        assert_eq!(p.toys.phase, Phase::Notice);
         assert!(p.toys.action.is_some());
         assert_eq!(p.toys.which, 1);
         p.toys.balls[1].pos = vec2(760., 410.);
@@ -2019,7 +2044,7 @@ mod tests {
     }
 
     #[test]
-    fn a_ball_behind_the_cat_requires_an_actual_look_and_a_planted_turn() {
+    fn a_ball_behind_the_cat_requires_a_sweep_and_small_steps_before_the_chase() {
         for skin in 0..3 {
             let mut p = player();
             let i = Input { skin, ..scene() };
@@ -2038,8 +2063,11 @@ mod tests {
             p.toys.age = 31.;
             let mut turned = false;
             let mut moved = false;
+            let mut searched = false;
+            let mut glances = [false; 2];
+            let mut prior = ground;
             let mut prev = yaw;
-            for t in 0..220 {
+            for t in 0..300 {
                 p.sample(i);
                 let a = p.toys.action.unwrap();
                 if t < 13 {
@@ -2048,7 +2076,21 @@ mod tests {
                 assert!(wrap(a.yaw - prev).abs() < 0.102);
                 prev = a.yaw;
                 turned |= wrap(a.yaw - yaw).abs() > 1.5;
-                if (a.ground - ground).length() > 0.2 {
+                if p.toys.phase == Phase::Search {
+                    let step = a.ground - prior;
+                    assert!(step.length() <= i.points * 0.28 * i.dt + 0.01);
+                    assert!(step.dot(vec2(a.yaw.sin(), a.yaw.cos() * GROUND_Y)) >= -0.01);
+                    assert!((a.look - ball).length() > 5.);
+                    let face = p.scene.render.gaze.forward;
+                    let head = face.x.atan2(face.z * GROUND_HEIGHT - face.y * GROUND_Y);
+                    let glance = wrap(head - a.yaw);
+                    glances[0] |= glance < -0.22;
+                    glances[1] |= glance > 0.22;
+                    searched |= step.length() > 0.1;
+                    assert!(p.toys.portal.is_none() && p.toys.behavior.chase.is_none());
+                }
+                prior = a.ground;
+                if p.toys.phase == Phase::Approach {
                     let face = p.scene.render.gaze.forward;
                     let head = face
                         .x
@@ -2062,8 +2104,75 @@ mod tests {
                     break;
                 }
             }
-            assert!(moved);
+            assert!(
+                moved && searched && glances == [true, true],
+                "{skin} moved={moved} searched={searched} glances={glances:?}"
+            );
         }
+    }
+
+    #[test]
+    fn a_visible_toy_wins_even_when_a_hidden_toy_is_closer() {
+        let mut cfg = config();
+        cfg.follow_enabled = false;
+        cfg.toy_count = 2;
+        cfg.toy_random = false;
+        cfg.toy_delivery = 100.;
+        cfg.toy_interest = 100.;
+        cfg.toy_watch = false;
+        let mut w = world(&cfg);
+        let feet = vec2(460., 320.);
+        let surface = Board::from(scene());
+        for seed in 1..65 {
+            w.rest(0.);
+            w.age = 100.;
+            w.random = seed * 0x987321;
+            let front = seed as usize % 2;
+            w.balls[front].pos = feet + vec2(9., 227.);
+            w.balls[1 - front].pos = feet - vec2(0., 85.);
+            w.play(1. / 60., feet, 0., 112., surface, feet, &cfg);
+            assert_eq!(w.phase, Phase::Notice);
+            assert_eq!(w.which, front);
+        }
+    }
+
+    #[test]
+    fn scanning_does_not_aim_at_an_unseen_ball_or_spend_the_watch_timer() {
+        let mut cfg = config();
+        cfg.toy_count = 1;
+        cfg.follow_enabled = false;
+        cfg.toy_watch = false;
+        cfg.gaze_enabled = false;
+        cfg.toy_interest = 0.;
+        let surface = Board::from(scene());
+        let mut a = world(&cfg);
+        let mut b = world(&cfg);
+        for (w, x) in [(&mut a, 412.), (&mut b, 508.)] {
+            w.balls[0].pos = vec2(x, 80.);
+            w.random = 161;
+            w.request(crate::panel::ToyRequest::Hunt);
+        }
+        let mut feet = vec2(460., 320.);
+        for t in 0..45 {
+            for w in [&mut a, &mut b] {
+                w.play(1. / 60., feet, 0., 112., surface, feet, &cfg);
+                assert_eq!(w.phase, Phase::Search, "frame {t}");
+                assert_eq!(w.pending, Some(Game::Hunt));
+                assert!(w.action.unwrap().gaze.is_none());
+            }
+            let x = a.action.unwrap();
+            let y = b.action.unwrap();
+            assert_eq!((x.look, x.ground, x.yaw), (y.look, y.ground, y.yaw));
+            feet = x.ground;
+        }
+        // The head is disabled. Entering the body's view still acquires
+        // a new position immediately, without rolling interest again.
+        let yaw = a.action.unwrap().yaw;
+        a.balls[0].pos = feet + vec2(yaw.sin(), yaw.cos() * GROUND_Y) * 179.;
+        a.play(1. / 60., feet, yaw, 112., surface, feet, &cfg);
+        assert_eq!(a.phase, Phase::Notice);
+        assert_eq!(a.solo.game, Some(Game::Hunt));
+        assert!(a.pending.is_none());
     }
 
     #[test]
@@ -2652,7 +2761,7 @@ mod tests {
                         match choice {
                             2 => assert!(p.pelvis.y < 16. && p.head.y > 56.),
                             3 => assert!(p.head.y < 35. && p.chest.y < 19.),
-                            _ => assert!(p.pelvis.y > 23.),
+                            _ => assert!(p.pelvis.y < 16. && p.chest.z > 4.),
                         }
                         held = true;
                         break;
@@ -2925,7 +3034,8 @@ mod tests {
         assert_eq!(p.toys.phase, Phase::Rest);
         p.toys.age = 31.;
         p.sample(scene());
-        assert_eq!(p.toys.phase, Phase::Notice);
+        assert!(matches!(p.toys.phase, Phase::Search | Phase::Notice));
+        assert!(p.toys.action.is_some() && !p.toys.fetching);
     }
 
     #[test]

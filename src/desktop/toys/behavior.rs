@@ -4,6 +4,7 @@
 //! clocks. Mouse sampling and ball contacts stay in the parent module.
 use super::*;
 mod lure;
+mod search;
 use crate::{
     Scene,
     desktop::{portal::Portal, pounce::Pounce},
@@ -168,7 +169,9 @@ pub(super) struct Behavior {
     pub(super) chase: Option<Chase>,
     pub(super) player: Option<Vec2>,
     gaze_yaw: Option<f32>,
+    scan: Option<search::Scan>,
     fixated: f32,
+    alert: f32,
     last_pose: Option<Pose>,
     rise: f32,
     turn_speed: f32,
@@ -187,6 +190,7 @@ pub(super) struct Behavior {
 
 impl Behavior {
     pub(super) fn reassess(&mut self) {
+        self.scan = None;
         self.chase = None;
         self.speed = 0.;
         self.fixated = 0.;
@@ -307,6 +311,15 @@ impl World {
         if self.portal.is_none() {
             b.walk_pose(p);
         }
+        // Hold a low, attentive stance during the observation beat.
+        // Release the load into the first stride instead of resetting.
+        if b.alert > 0.001 {
+            p.chest.y -= 5.5 * b.alert;
+            p.head.y -= 4.3 * b.alert;
+            p.head.z += 2. * b.alert;
+            p.pelvis.y -= 3. * b.alert;
+            p.tail_curl_up += 0.12 * b.alert * (scene.time as f32 * 4.).sin();
+        }
         self.solo.pose(p);
         self.waiting.apply(scene, p);
         if let Some(jump) = &b.flight {
@@ -332,21 +345,35 @@ impl World {
         board: Board,
         mouse: Vec2,
     ) -> bool {
-        let request = self.pending.take();
-        if request.is_none() && (self.mood.rest > 0. || self.age < self.delay.max(cfg.toy_idle_s)) {
+        let searching = self.phase == Phase::Search;
+        let request = self.pending;
+        if !searching
+            && request.is_none()
+            && (self.mood.rest > 0. || self.age < self.delay.max(cfg.toy_idle_s))
+        {
             return false;
         }
-        let next_wait = cfg.toy_idle_s * (1. + 0.55 * self.next());
-        if request.is_none() && self.next() * 100. >= cfg.toy_interest {
+        let next_wait = if searching {
+            cfg.toy_idle_s
+        } else {
+            cfg.toy_idle_s * (1. + 0.55 * self.next())
+        };
+        if !searching && request.is_none() && self.next() * 100. >= cfg.toy_interest {
             self.rest(next_wait);
             return false;
         }
-        // Prefer a ball in the current field of view. A glance and tiny
-        // steps can bring one behind the cat into view before any chase.
-        let facing = self.behavior.gaze_yaw.unwrap_or(yaw);
+        if !searching {
+            self.yaw = yaw;
+        }
+        let facing = self.behavior.gaze_yaw.unwrap_or(self.yaw);
+        let mut any = false;
         let mut best = f32::NEG_INFINITY;
         for j in 0..self.balls.len() {
             if !board.inside(self.balls[j].pos) {
+                continue;
+            }
+            any = true;
+            if !self.behavior.sees(&self.balls[j], ground, self.yaw) {
                 continue;
             }
             let d = self.balls[j].pos - ground;
@@ -357,6 +384,18 @@ impl World {
                 self.which = j;
             }
         }
+        if !best.is_finite()
+            && any
+            && [Chase::Run, Chase::Jump, Chase::Portal]
+                .into_iter()
+                .any(|c| c.allowed(cfg))
+        {
+            if !searching {
+                self.enter(Phase::Search);
+            }
+            return true;
+        }
+        self.pending = None;
         if !best.is_finite() {
             self.rest(next_wait);
             return false;
@@ -367,7 +406,6 @@ impl World {
             self.rest(next_wait);
             return false;
         }
-        self.yaw = yaw;
         self.enter(Phase::Notice);
         true
     }
@@ -383,7 +421,9 @@ impl World {
         cfg: &Settings,
     ) {
         self.age += dt;
-        if self.phase == Phase::Rest && !self.decide(cfg, ground, prev_yaw, points, board, mouse) {
+        if matches!(self.phase, Phase::Rest | Phase::Search)
+            && !self.decide(cfg, ground, prev_yaw, points, board, mouse)
+        {
             return;
         }
         // Only the push back to the player samples a new return point.
@@ -393,7 +433,7 @@ impl World {
             let more = if self.solo.game.is_none() && self.pending.is_none() {
                 self.start_solo(cfg, board, mouse, points, None)
             } else {
-                self.another_contact(board)
+                self.another_contact(board, ground)
             };
             if more {
                 self.behavior.reassess();
@@ -401,6 +441,24 @@ impl World {
             } else {
                 self.enter(Phase::Finish);
             }
+        }
+        // Tidy can choose a new toy after each delivery. Recheck before
+        // every independent approach, also when a rolling ball left view.
+        if self.phase == Phase::Search
+            || matches!(self.phase, Phase::Notice | Phase::Turn | Phase::Track)
+                && !self
+                    .behavior
+                    .sees(&self.balls[self.which], ground, self.yaw)
+        {
+            if self.phase == Phase::Turn {
+                self.enter(Phase::Notice);
+            }
+            self.scan_step(dt, ground, points, board, cfg);
+            return;
+        }
+        if self.behavior.searching() {
+            self.behavior.found();
+            self.age = 0.27;
         }
         self.consider_play(cfg, board, mouse, points);
         self.behavior.rise += dt;
@@ -544,7 +602,7 @@ impl World {
                 } else {
                     self.yaw
                 };
-                let seen = !cfg.toy_watch || wrap(angle - gaze).abs() < 0.78;
+                let seen = wrap(angle - gaze).abs() < 0.78;
                 let ready = aim.length() < 1. || (wrap(angle - self.yaw).abs() < 0.27 && seen);
                 brain.fixated = if ready { brain.fixated + dt } else { 0. };
                 // Count only continuous fixation, never the time spent
@@ -1032,7 +1090,7 @@ impl World {
                     next = Some(Phase::Rest);
                 }
             }
-            Phase::Rest | Phase::Next => return,
+            Phase::Rest | Phase::Search | Phase::Next => return,
         }
         if phase == Phase::Catch
             || (phase == Phase::Spring && self.solo.landed && !self.solo.escaped)
@@ -1057,6 +1115,12 @@ impl World {
         } * cfg.turn_rate.sqrt();
         let before = self.yaw;
         self.yaw = brain.turn(before, aim, rate, dt);
+        let watch = if matches!(phase, Phase::Turn | Phase::Watch) {
+            smooth(age / 0.24) * (1. - smooth(brain.turn_speed.abs() / 2.))
+        } else {
+            0.
+        };
+        brain.alert += (watch - brain.alert) * (1. - (-dt * 14.).exp());
         let travel = if matches!(phase, Phase::Catch | Phase::Flight)
             || phase == Phase::Spring && self.solo.airborne
         {

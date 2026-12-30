@@ -44,6 +44,9 @@ impl Roam {
         self.trip.as_ref().map(|t| t.look)
     }
 
+    pub(in crate::desktop) fn paused(&self) -> bool {
+        self.trip.as_ref().is_some_and(|t| t.pause > 0.)
+    }
     pub(in crate::desktop) fn animate(&mut self, p: &mut Pose) {
         let Some(t) = &self.trip else {
             self.previous = Some(*p);

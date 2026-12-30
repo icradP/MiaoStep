@@ -58,6 +58,14 @@ impl Waiting {
             }
             2 if cfg.sit => pose::sit(1.),
             3 if cfg.lie => pose::loaf(1.),
+            1 if cfg.sit => {
+                let mut watch = pose::sit(1.);
+                watch.head_roll = 0.12 * (1.9 * t).sin();
+                watch.head_pitch -= 0.09;
+                watch.chest.z += 1.8;
+                watch
+            }
+            _ if cfg.lie => pose::loaf(1.),
             _ => *p,
         };
         pose.eye_open = p.eye_open;

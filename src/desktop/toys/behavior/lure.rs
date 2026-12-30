@@ -215,6 +215,15 @@ impl World {
             self.lure.time += dt;
             return;
         }
+        // Interest is already decided. Search without spending the
+        // player's attempts or the chase budget on an unseen ball.
+        if self.lure.stage == Stage::Look {
+            if !self.behavior.sees(&self.balls[index], ground, self.yaw) {
+                self.scan_step(dt, ground, n, board, cfg);
+                return;
+            }
+            self.behavior.found();
+        }
         let distance = (point - ground).length() / n;
         if !self.lure.committed()
             && !self.lure.sitting()
@@ -252,9 +261,7 @@ impl World {
                     aim = Vec2::ZERO;
                 }
                 let heading = bearing(focus);
-                let seen = !cfg.toy_watch
-                    || !cfg.gaze_enabled
-                    || wrap(heading - brain.gaze_yaw.unwrap_or(self.yaw)).abs() < 1.0;
+                let seen = wrap(heading - brain.gaze_yaw.unwrap_or(self.yaw)).abs() < 1.0;
                 let aligned = wrap(heading - self.yaw).abs() < 0.72;
                 // Brief changes of bearing decay attention, they don't
                 // restart a full observation interval on every mouse event.
@@ -266,6 +273,8 @@ impl World {
                     0.05
                 };
                 if t > 0.39
+                    && seen
+                    && aligned
                     && (brain.fixated >= watch || t > 0.65 + watch || close || game.quiet > 0.25)
                 {
                     game.from = ground;

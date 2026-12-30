@@ -553,6 +553,56 @@ pub fn sit(side: f32) -> Pose {
     }
 }
 
+/// Gather the paws under a stationary body before lowering the hips.
+/// The forward feet never slide across the floor to make room for the sit.
+pub(crate) fn settle_at_rest(p: &mut Pose, age: f32, sit: bool, lie: bool) {
+    let ease = |t: f32| {
+        let u = t.clamp(0., 1.);
+        u * u * (3. - 2. * u)
+    };
+    let gather = ease((age - 0.075) / 0.38);
+    let fold = ease((age - 0.27) / 0.58);
+    let mut rest = if sit {
+        self::sit(1.)
+    } else if lie {
+        loaf(1.)
+    } else {
+        // Both rest gestures can be explicitly disabled.
+        let mut watch = stand();
+        watch.pelvis.y -= 5.;
+        watch.chest.y -= 4.;
+        watch.head.y -= 3.;
+        watch.head_roll = 0.065;
+        watch.tail_lift -= 0.33;
+        watch
+    };
+    rest.eye_open = p.eye_open;
+    rest.look = p.look;
+    rest.ear_pitch = p.ear_pitch;
+    let source = *p;
+    *p = source.lerp(&rest, fold);
+    let shift = (std::f32::consts::PI * gather).sin();
+    p.chest.z += 1.3 * shift;
+    p.head.y -= 1.8 * shift;
+    p.head_pitch += 0.045 * shift;
+    p.tail_lift =
+        source.tail_lift + (rest.tail_lift - source.tail_lift) * ease((age - 0.18) / 0.72);
+    for i in 0..2 {
+        let back = i + 2;
+        let t = ease((age - 0.09 - i as f32 * 0.145) / 0.35);
+        let lift = 4. * t * (1. - t);
+        let side = if i == 0 { 1. } else { -1. };
+        p.paws[back] = source.paws[back].lerp(rest.paws[back], t);
+        p.paws[back].y += 3.2 * lift;
+        p.pelvis.x -= side * 0.95 * lift;
+        p.pelvis_roll += side * 0.04 * lift;
+    }
+    let land = (age - 0.71).max(0.);
+    let give = (land * 14.).sin() * (-land * 8.).exp() * ease(land / 0.07);
+    p.pelvis.y -= 1.25 * give;
+    p.chest.y -= 0.55 * give;
+}
+
 /// Lying down (loaf) pose, transitioning from sit toward sleep.
 pub fn loaf(side: f32) -> Pose {
     Pose {

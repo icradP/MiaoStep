@@ -175,6 +175,7 @@ impl Motion {
                 && self.guide_age() >= -cfg.edge_fold_s * 0.7 - 0.05
                 && self.guide_age() < cfg.edge_swing_s
             || (approach > 0. && approach < 1.)
+            || self.desktop_overlay && !cfg.follow_enabled && self.rest < 1.1
             || cfg.sit && due(self.sit_at(), 0.55)
             || cfg.lie && due(self.lie_at(), 0.72)
             || cfg.sleep

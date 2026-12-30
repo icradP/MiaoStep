@@ -124,3 +124,81 @@ impl Handoff {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::desktop::{Input, Pet};
+    use crate::{motion::wrap, pose::vec2};
+
+    #[test]
+    fn parked_rest_gathers_each_foot_before_sitting_without_a_heading_reset() {
+        for hz in [30, 60, 120] {
+            for skin in 0..3 {
+                let mut pet = Pet::new();
+                let cfg = &mut pet.scene.motion.settings;
+                cfg.follow_enabled = false;
+                cfg.roam_enabled = false;
+                cfg.toys_enabled = false;
+                cfg.custom_rest_schedule = true;
+                cfg.sit_after = 18.;
+                cfg.stretch = false;
+                cfg.sleep = false;
+                cfg.lie = false;
+                cfg.idle_fx = false;
+                cfg.signature = false;
+                pet.sync_tracking();
+                let input = Input {
+                    skin,
+                    x: 420.,
+                    y: 340.,
+                    left: 420.,
+                    top: 340.,
+                    right: 480.,
+                    bottom: 300.,
+                    paint: 1,
+                    points: 92.,
+                    scale: 1.,
+                    dt: 1. / hz as f32,
+                    ..Default::default()
+                };
+                pet.sample(input);
+                let ground = pet.last_ground.unwrap();
+                let yaw = 2.5;
+                pet.scene.motion.step_around_heel(yaw, yaw);
+                let mut lifted = [None; 2];
+                let mut last = pet.handoff.previous.unwrap().pose;
+                let mut halfway = false;
+                for tick in 1..=hz * 2 {
+                    let f = pet.sample(input);
+                    let frame = pet.handoff.previous.unwrap();
+                    let p = frame.pose;
+                    assert!(wrap(frame.yaw - yaw).abs() < 0.01);
+                    assert!(
+                        (vec2(input.x + f.x, input.y + f.y)
+                            + vec2(95., 126.) * (input.points / 190.)
+                            - ground)
+                            .length()
+                            < 0.05
+                    );
+                    assert!((p.pelvis.y - last.pelvis.y).abs() < 2.);
+                    if tick < hz / 5 {
+                        assert!(p.pelvis.y > 24.);
+                    }
+                    halfway |= (17.0..23.0).contains(&p.pelvis.y);
+                    for j in 0..2 {
+                        if p.paws[2 + j].y > 1. && lifted[j].is_none() {
+                            lifted[j] = Some(tick);
+                        }
+                    }
+                    last = p;
+                }
+                assert!(
+                    lifted[0].unwrap() < lifted[1].unwrap(),
+                    "skin={skin} hz={hz} lifted={lifted:?}"
+                );
+                assert!(halfway && last.pelvis.y < 16. && last.chest.y > 28.);
+                assert_eq!(pet.scene.motion.settings.sit_after, 18.);
+            }
+        }
+    }
+}

@@ -227,7 +227,7 @@
     ['停步与待机', '停下鼠标，观察四爪收步、呼吸、眨眼与耳尖微动'],
     ['走路', '小幅慢移，朝移动方向转身，四肢交替迈步'],
     ['奔跑', '快速横扫，前后爪交替蹬地起伏，减速转回走路'],
-    ['坐下', '静止约 6 秒后坐下，随后抬爪洗脸理毛'],
+    ['坐下', '跟随时按设定时间坐下。暂停跟随后，停稳会先收腿再坐好。'],
     ['加载忙碌', '头部轻轻摆动，头顶显示加载转轮，移动和拍击照常进行'],
     ['趴下', '伸懒腰后前爪收拢，胸腹贴地并逐渐眯眼打盹'],
     ['睡觉', '长时间静止后闭眼蜷缩，头顶飘起 Zzz'],
@@ -259,7 +259,7 @@
   // --- Global App State ---
   const state = {
     platform: 'macos',
-    version: '0.7.2',
+    version: '0.8.0',
     page: 'pointer',
     search: '',
     settings: null,
@@ -1809,7 +1809,7 @@
         '静止休息时间轴（从最后一次鼠标活动起算）',
         [
           sliderRow('sit_after', '静止后坐下', 1, 60, 0.1, '秒', {
-            toggleKey: 'sit',
+            toggleKey: 'sit', hint: '跟随时按此时间坐下。暂停跟随后，小猫停稳会先收腿再坐好。',
             onCommit: (_, commit) => { if (commit) onStageEdit('sit_after'); else state.settings.custom_rest_schedule = true; },
             onToggle: () => onStageEdit('sit_after'),
           }),
@@ -3839,7 +3839,7 @@
       toggleRow('toy_play_dozing','打盹时可以邀玩','趴着打盹时可以晃球、抛球，也可以主动开始玩耍。'),
       toggleRow('toy_no_wake','睡觉时不追球','入睡后暂停邀玩，直到醒来。球仍能滚动。'),
       sliderRow('toy_watch_s','追之前先看球',0.15,2,0.05,'秒',{
-        toggleKey:'toy_watch',hint:'自己玩时从看见球开始计时。抛球巡回时直接追。'
+        toggleKey:'toy_watch',hint:'自己玩时先找球，看清后才开始计时。关闭只省去观察等待。'
       })
     ];
     if (s.toy_autoplay) {
@@ -3908,7 +3908,7 @@
         invitation.push(row);
       }
       invitation.push(
-        selectRow('toy_wait_pose','等你接球时',[['随机换姿势',0],['站着待机',1],['坐下',2],['趴下',3]],
+        selectRow('toy_wait_pose','等你接球时',[['随机换姿势',0],['歪头坐等',1],['坐下',2],['趴下',3]],
           '沿用坐下和趴下的动作开关。等待时会继续观察鼠标。'),
         sliderRow('toy_wait_s','每次等你多久',1,30,0.5,'秒'),
         sliderRow('toy_tries','最多邀请几次',1,5,1,'次',{integer:true}),

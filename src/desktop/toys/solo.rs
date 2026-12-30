@@ -124,16 +124,36 @@ impl Rack {
         })
     }
 
-    fn next(&mut self, balls: &[Toy], board: Board) -> Option<usize> {
+    fn next(
+        &mut self,
+        balls: &[Toy],
+        board: Board,
+        visible: impl Fn(&Toy) -> bool,
+    ) -> Option<usize> {
         while let Some(slot) = self.slots.get(self.done.count_ones() as usize) {
             let (idx, b) = balls
                 .iter()
                 .enumerate()
                 .filter(|(i, ball)| self.done & (1 << i) == 0 && board.inside(ball.pos))
                 .min_by(|(_, a), (_, b)| {
-                    (a.pos - *slot)
-                        .length_squared()
-                        .total_cmp(&(b.pos - *slot).length_squared())
+                    // Already occupied slots come first. For a free slot
+                    // prefer an actual sighting before ranking by distance.
+                    let rank = |ball: &Toy| {
+                        if (ball.pos - *slot).length_squared() <= 0.25
+                            && ball.velocity == Vec2::ZERO
+                        {
+                            0
+                        } else if visible(ball) {
+                            1
+                        } else {
+                            2
+                        }
+                    };
+                    rank(a).cmp(&rank(b)).then_with(|| {
+                        (a.pos - *slot)
+                            .length_squared()
+                            .total_cmp(&(b.pos - *slot).length_squared())
+                    })
                 })?;
             if (b.pos - *slot).length() > 0.5 || b.velocity != Vec2::ZERO {
                 return Some(idx);
@@ -360,7 +380,10 @@ impl World {
                 ) else {
                     return false;
                 };
-                let Some(index) = rack.next(&self.balls, board) else {
+                let feet = self.previous.map_or(mouse, |p| p.0);
+                let Some(index) = rack.next(&self.balls, board, |b| {
+                    self.behavior.sees(b, feet, self.yaw)
+                }) else {
                     return false;
                 };
                 self.which = index;
@@ -374,12 +397,14 @@ impl World {
         true
     }
 
-    pub(super) fn another_contact(&mut self, board: Board) -> bool {
+    pub(super) fn another_contact(&mut self, board: Board, feet: Vec2) -> bool {
         if self.pending.is_some() {
             return false;
         }
         if let Some(rack) = &mut self.solo.rack {
-            let Some(index) = rack.next(&self.balls, board) else {
+            let Some(index) = rack.next(&self.balls, board, |b| {
+                self.behavior.sees(b, feet, self.yaw)
+            }) else {
                 return false;
             };
             self.which = index;

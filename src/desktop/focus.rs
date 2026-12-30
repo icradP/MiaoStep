@@ -444,6 +444,8 @@ mod tests {
         s.custom_rest_schedule = true;
         s.sit_after = 1.;
         s.groom = false;
+        // The final sample targets the middle of a one-second stretch.
+        s.parked_idle_variation = 0.;
         s.stretch_after = 6.;
         s.stretch_s = 1.;
         s.lie_after = 8.;
@@ -491,7 +493,12 @@ mod tests {
         for _ in 0..83 {
             p.sample(input(800., 340.));
         }
-        assert!(p.focus.wanted().is_none());
+        assert!(
+            p.focus.wanted().is_none(),
+            "rest={} attention={}",
+            p.scene.motion.rest_seconds(),
+            p.scene.motion.parked_attention()
+        );
     }
 
     #[test]
