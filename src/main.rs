@@ -447,7 +447,7 @@ fn alert(s: &str) {
 fn run() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        #[cfg(windows)]
+        #[cfg(any(windows, all(target_os = "macos", feature = "macos-app")))]
         Some("--apply-update") if args.len() == 1 => updates::install::helper(),
         #[cfg(windows)]
         Some("--guard") => {

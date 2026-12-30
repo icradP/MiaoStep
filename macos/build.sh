@@ -52,6 +52,12 @@ else
 fi
 cp cats/*.json "$app/Contents/Resources/cats/"
 cp macos/Info.plist "$app/Contents/"
+# A Windows-only release may have changed the crate version since the last
+# Mac package. The updater expects both bundle versions to match the tag.
+version="$(cargo metadata --locked --no-deps --format-version 1 | /usr/bin/plutil -extract packages.0.version raw -o - -)"
+for key in CFBundleVersion CFBundleShortVersionString; do
+    /usr/bin/plutil -replace "$key" -string "$version" "$app/Contents/Info.plist"
+done
 sips -s format icns cat.ico --out "$app/Contents/Resources/MiaoStep.icns" >/dev/null
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"

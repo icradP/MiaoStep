@@ -20,6 +20,11 @@ use ureq::{
 
 #[cfg(windows)]
 pub(crate) mod install;
+#[cfg(all(target_os = "macos", feature = "macos-app"))]
+#[path = "updates/macos_install.rs"]
+pub(crate) mod install;
+
+const CAN_INSTALL: bool = cfg!(any(windows, all(target_os = "macos", feature = "macos-app")));
 
 const API: &str = "https://api.github.com/repos/icradP/MiaoStep/releases/latest";
 pub(crate) const RELEASES: &str = "https://github.com/icradP/MiaoStep/releases";
@@ -338,7 +343,7 @@ pub(crate) fn status() -> Value {
     let mut s = state();
     let open = std::mem::take(&mut s.open_page);
     let pkg = s.latest.as_ref();
-    json!({"phase":s.phase(),"version":VERSION,"latest":pkg.map(|p|&p.tag),
+    json!({"phase":s.phase(),"can_install":CAN_INSTALL,"version":VERSION,"latest":pkg.map(|p|&p.tag),
         "file":pkg.map(|p|&p.name),"total":pkg.map_or(0,|p|p.size),
         "received":s.received,"error":s.error,"saved":s.saved.is_some(),"open":open})
 }
@@ -365,7 +370,7 @@ pub(crate) fn check(automatic: bool) {
         .name("miaostep-release".into())
         .spawn(move || {
             let result = latest(VERSION, PLATFORM);
-            #[cfg(windows)]
+            #[cfg(any(windows, all(target_os = "macos", feature = "macos-app")))]
             let cached = result
                 .as_ref()
                 .ok()
@@ -374,7 +379,7 @@ pub(crate) fn check(automatic: bool) {
             let notice = {
                 let mut s = state();
                 let notice = s.checked(result);
-                #[cfg(windows)]
+                #[cfg(any(windows, all(target_os = "macos", feature = "macos-app")))]
                 if let Some(pkg) = &s.latest
                     && pkg.digest.is_some()
                 {
@@ -428,9 +433,9 @@ pub(crate) fn download(install: bool) -> Result<(), String> {
 fn acquire(mut package: Package, install: bool) -> Result<(), String> {
     let dir = settings::data_dir().join("updates");
     package.digest = Some(expected_hash(&package)?);
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "macos", feature = "macos-app")))]
     let cached = install::cached(&package, &dir);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, all(target_os = "macos", feature = "macos-app"))))]
     let cached: Option<PathBuf> = None;
     let path = if let Some(path) = cached {
         path
@@ -449,9 +454,9 @@ fn acquire(mut package: Package, install: bool) -> Result<(), String> {
         s.saved = Some(path.clone());
         s.received = package.size;
         s.downloading = false;
-        s.installing = install && cfg!(windows);
+        s.installing = install && CAN_INSTALL;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "macos", feature = "macos-app")))]
     if install {
         install::launch(&package, &path)?;
     }

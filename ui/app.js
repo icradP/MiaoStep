@@ -257,7 +257,7 @@
   // --- Global App State ---
   const state = {
     platform: 'macos',
-    version: '0.7.1',
+    version: '0.7.2',
     page: 'pointer',
     search: '',
     settings: null,
@@ -3016,7 +3016,7 @@
     if (!card) return;
     const { phase, latest, total, received, error } = update;
     const progress = total ? Math.min(100, Math.floor(100 * received / total)) : 0;
-    const windows = state.platform === 'windows';
+    const canInstall = update.can_install;
     const platform = state.platform === 'macos' ? 'macOS 通用版' : 'Windows x64 便携版';
     const current = '当前版本 v' + state.version + ' · ' + platform;
     const size = (bytes) => (bytes / 1048576).toFixed(1) + ' MB';
@@ -3040,9 +3040,12 @@
     const actions = [];
     const busy = ['downloading','checking','installing'].includes(phase);
     if (!busy) {
-      if (windows && latest) {
+      if (canInstall && latest) {
         const label = update.saved ? '安装并重启' : (phase === 'error' ? '重试更新' : '下载并安装');
         actions.push(control(label, 'install_update', true));
+        if (state.platform === 'macos' && !update.saved) {
+          actions.push(control('仅下载', 'download_update'));
+        }
       } else if (latest && ['available','error'].includes(phase)) {
         actions.push(control(phase === 'error' ? '重试下载' : '下载更新', 'download_update', true));
       }
@@ -3053,7 +3056,7 @@
       h('h2', {}, titles[phase]),
       h('p', {class:'update-desc'}, detail[phase]),
       ...(phase === 'downloading' ? [h('progress', { value:progress, max:100, 'aria-label':'下载进度' })] : []),
-      ...(phase === 'ready' && !windows ? [h('p', {class:'update-hint'},
+      ...(phase === 'ready' && !canInstall ? [h('p', {class:'update-hint'},
         '退出喵步，解压后将新版应用拖到“应用程序”替换旧版。')] : []),
       ...(actions.length ? [h('div', {class:'update-buttons'}, ...actions)] : [])
     );
@@ -3100,9 +3103,9 @@
       makeSection('更新设置', [
         toggleRow('auto_check_updates', '自动检查更新', '启动时检查，保持运行时每 24 小时检查一次。发现新版时提醒。'),
         source,
-      ], state.platform === 'windows'
-        ? '点击“下载并安装”后，喵步会校验更新包，自动退出并重启新版。设置和自定义角色会保留。'
-        : '只有点击下载后才会获取安装包。校验通过后可以打开文件夹手动安装。')
+      ], state.platform === 'macos'
+        ? '选择“下载并安装”后，喵步会校验新版，在原位置替换应用并重启。设置和自定义角色会保留。也可以先仅下载，稍后再安装。'
+        : '点击“下载并安装”后，喵步会校验更新包，自动退出并重启新版。设置和自定义角色会保留。')
     );
   }
 

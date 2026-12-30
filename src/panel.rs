@@ -990,7 +990,7 @@ impl PanelService {
                 crate::updates::download(false)?;
                 Ok(crate::updates::status())
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, all(target_os = "macos", feature = "macos-app")))]
             "install_update" => {
                 crate::updates::download(true)?;
                 Ok(crate::updates::status())

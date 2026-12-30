@@ -1,4 +1,4 @@
-Third-party notices for the Windows portable installer
+Third-party notices for the Windows and macOS installers
 
 - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 

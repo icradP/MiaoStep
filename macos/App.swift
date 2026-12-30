@@ -22,6 +22,24 @@ public func miaostepUpdateAvailable(_ tag: UnsafePointer<CChar>) {
     DispatchQueue.main.async { sharedDelegate?.offerUpdate(version) }
 }
 
+// The separate updater has verified the bundle and is waiting for normal
+// AppKit termination, including the cursor and screen capture cleanup.
+@_cdecl("miaostep_quit_for_update")
+public func miaostepQuitForUpdate() {
+    DispatchQueue.main.async { NSApp.terminate(nil) }
+}
+
+// Last resort when neither version could reopen. The helper has no panel.
+@_cdecl("miaostep_update_error")
+public func miaostepUpdateError(_ text: UnsafePointer<CChar>) {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let alert = NSAlert()
+    alert.messageText = "喵步更新未完成"
+    alert.informativeText = String(cString: text)
+    alert.runModal()
+}
+
 @_cdecl("miaostep_notify_settings_changed")
 public func miaostepNotifySettingsChanged() {
     DispatchQueue.main.async {
@@ -276,6 +294,19 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
         syncControls()
         if CommandLine.arguments.contains("--settings") || CommandLine.arguments.contains("--panel") {
             showSettings()
+        }
+        if CommandLine.arguments.contains("--update-relaunch") {
+            // Acknowledge only after the first turn of the AppKit run loop.
+            DispatchQueue.main.async {
+                FileHandle.standardOutput.write(Data("ready\n".utf8))
+            }
+        } else if CommandLine.arguments.contains("--update-rollback") {
+            DispatchQueue.main.async {
+                let alert = NSAlert()
+                alert.messageText = "喵步更新未完成"
+                alert.informativeText = "已重新启动原版本。请在软件更新中重试，或打开下载目录手动安装。"
+                alert.runModal()
+            }
         }
     }
 
