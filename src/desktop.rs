@@ -9,6 +9,7 @@ mod grab;
 mod handoff;
 mod hit;
 pub(crate) mod layout;
+pub(crate) mod light;
 pub(crate) mod options;
 mod pickup;
 mod pivot;
@@ -368,6 +369,7 @@ impl Placement {
 }
 
 pub(crate) struct Pet {
+    pub(crate) lighting: light::Field,
     pub(crate) pointer: crate::yarn::Pointer,
     pivot: pivot::Pivot,
     ball_approach: grab::Approach,
@@ -425,6 +427,7 @@ impl Pet {
             ..crate::settings::Settings::desktop()
         };
         let mut pet = Self {
+            lighting: Default::default(),
             pointer: Default::default(),
             pivot: Default::default(),
             ball_approach: Default::default(),
@@ -926,6 +929,9 @@ impl Pet {
                     .render
                     .toy_floor(&mut self.pixels, frame.pixels as usize);
             }
+            // Resolve light before compositing so the same toy has identical
+            // shading in its own window and where it overlaps the coat.
+            let pointer_light = self.illuminate(input, &frame, accept_desktop_commands);
             // Fading cannot affect the measured silhouette or grip.
             appearance::fade(&mut self.pixels, self.scene.motion.settings.pet_opacity);
             self.toys.depth(
@@ -947,10 +953,11 @@ impl Pet {
             self.pointer.compose(
                 cfg,
                 &frame,
-                input.points.clamp(16., 512.),
+                input,
                 &mut self.pixels,
                 &self.scene.render,
                 grasp,
+                pointer_light,
             );
         }
         frame

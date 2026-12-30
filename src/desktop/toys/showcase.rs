@@ -182,9 +182,12 @@ pub(crate) fn frame(
         0.55 / (1. + height / radius),
     );
     art.raster_on_floor(&model, radius * density, Some(0.));
+    let light = crate::desktop::light::Light::preview(cfg);
+    light.paint(&mut out, n, |_, _| Vec2::ZERO);
+    art.illuminate(light, 1., radius * density);
     let ball_origin =
         origin + (center - vec2(0., height)) * density - Vec2::splat(art.side as f32 * 0.5);
-    place(&mut out, n, &art.pixels, art.side, ball_origin);
+    place(&mut out, n, art.displayed(), art.side, ball_origin);
     let grip = Action {
         ground: feet,
         look: center,
@@ -220,6 +223,7 @@ pub(crate) fn frame(
     if attack {
         renderer.toy_floor(&mut pixels, side);
     }
+    renderer.illuminate(&mut pixels, side, light);
     depth::Layer {
         art: &art,
         model: &model,

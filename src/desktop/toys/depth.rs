@@ -226,7 +226,7 @@ impl Layer<'_> {
                         .fold(f32::INFINITY, f32::min);
                     amount = amount.max(smooth(0.5 + (nearest - pad) / 1.25));
                 }
-                let ball = self.art.pixels[y as usize * side + x as usize];
+                let ball = self.art.displayed()[y as usize * side + x as usize];
                 pixels[at] = contact.composite(at, cat, ball, q, amount);
             }
         }

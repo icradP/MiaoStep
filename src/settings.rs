@@ -64,6 +64,11 @@ pub struct Settings {
     #[serde(deserialize_with = "whole_number")]
     pub pet_opacity: u8,
     pub shadow_strength: f32,
+    pub ambient_enabled: bool,
+    pub ambient_auto: bool,
+    #[serde(deserialize_with = "whole_number")]
+    pub ambient_strength: u8,
+    pub ambient_color: crate::cat::Ink,
     pub cursor: String,
     pub cursor_mode: bool,
     pub cursor_collision: bool,
@@ -363,6 +368,10 @@ impl Default for Settings {
             auto_size: false,
             pet_opacity: 100,
             shadow_strength: 1.,
+            ambient_enabled: false,
+            ambient_auto: true,
+            ambient_strength: 60,
+            ambient_color: crate::cat::Ink(0xffc386),
             cursor: "ring".into(),
             cursor_mode: false,
             cursor_collision: false,
@@ -765,6 +774,7 @@ impl Settings {
         }
         self.pet_opacity = self.pet_opacity.min(100);
         self.shadow_strength = self.shadow_strength.clamp(0., 1.5);
+        self.ambient_strength = self.ambient_strength.min(100);
         self.follow_ms = self.follow_ms.min(140);
         self.follow_speed = self.follow_speed.clamp(0.4, 2.);
         self.follow_gap = self.follow_gap.clamp(0., 160.);

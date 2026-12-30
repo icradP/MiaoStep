@@ -111,7 +111,7 @@ impl Trial {
                     y + ball.center.y - size * 0.5,
                     size,
                     ball.side,
-                    ball.pixels.as_slice(),
+                    ball.displayed(),
                 ));
             }
         }

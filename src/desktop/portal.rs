@@ -248,6 +248,13 @@ impl Portal {
             .then_some((self.other.pos, &self.other.pixels))
     }
 
+    pub(super) fn illuminate_entry(&mut self, light: super::light::Light) {
+        let n = self.other.pixels.len().isqrt();
+        light.paint(&mut self.other.pixels, n, |x, y| {
+            super::light::radial(x, y, n, n as f32 * 0.3)
+        });
+    }
+
     fn aperture(&self, exit: bool) -> f32 {
         let t = self.elapsed;
         if exit {
@@ -710,6 +717,32 @@ mod tests {
                 }
             }
             assert!(concurrent && hit && landing == 0. && pet.portal.is_none());
+        }
+    }
+
+    #[test]
+    fn ambient_light_reaches_both_portal_layers_without_affecting_transit() {
+        let mut base = pet();
+        let mut lit = pet();
+        lit.scene.motion.settings.ambient_enabled = true;
+        lit.scene.motion.settings.ambient_auto = false;
+        let a = at(vec2(460., 510.));
+        let b = at(vec2(1300., 510.));
+        base.sample(a);
+        lit.sample(a);
+        for _ in 0..14 {
+            base.sample(b);
+            lit.sample(b);
+        }
+        let (p, back) = base.portal_layer().unwrap();
+        let (q, colored) = lit.portal_layer().unwrap();
+        assert_eq!(p, q);
+        for (original, tinted) in [
+            (base.pixels.as_slice(), lit.pixels.as_slice()),
+            (back, colored),
+        ] {
+            assert!(original != tinted);
+            assert!(original.iter().zip(tinted).all(|(a, b)| a >> 24 == b >> 24));
         }
     }
 

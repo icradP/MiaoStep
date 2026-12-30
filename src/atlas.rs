@@ -99,7 +99,7 @@ fn sample(
     let (x, y) = cursor.unwrap_or((144, 144));
     // Only clip 22 has a real edge. Other clips are desktop crops.
     let border = if id == 21 { 0. } else { 1000. };
-    let frame = pet.sample(Input {
+    let frame = pet.preview_input(Input {
         dt: 1. / 60.,
         x: position.x,
         y: position.y,
@@ -253,6 +253,10 @@ impl ClipPlayer {
         let (count, _) = clip_info(id, cfg);
         let mut position = Vec2::ZERO;
         let mut pet = Pet::from_cats(vec![c.clone()]);
+        pet.scene.motion.settings.ambient_enabled = cfg.ambient_enabled;
+        pet.scene.motion.settings.ambient_auto = cfg.ambient_auto;
+        pet.scene.motion.settings.ambient_color = cfg.ambient_color;
+        pet.scene.motion.settings.ambient_strength = cfg.ambient_strength;
         pet.scene.motion.settings.signature = id == 22;
         if id == 17 {
             pet.scene.motion.settings.hold_delay = cfg.hold_delay;
@@ -261,7 +265,7 @@ impl ClipPlayer {
             apply_wheel_settings(cfg, &mut pet.scene.motion.settings);
             for _ in 0..20 {
                 position += vec2(5., 1.3);
-                pet.sample(Input {
+                pet.preview_input(Input {
                     x: position.x,
                     y: position.y,
                     dt: 1. / 60.,

@@ -154,6 +154,7 @@
 
   // --- Metadata Constants ---
   const PAGE_META = {
+    lighting: ['环境光', '为小猫、鼠标球和桌面玩具设置环境色。'],
     yarn: ['球体涂装', '选择球款并绘制贴图。'],
     pointer: ['鼠标与指针', '选择跟随方式、碰撞范围和鼠标外观。'],
     toys: ['玩具库', '切换球款、管理桌面玩具，或安排小猫自己玩球。'],
@@ -1066,7 +1067,8 @@
     appearanceRows.push(h('div',{class:'setting-row','data-search':'全局透明层绘制 鼠标绘制 毛线球 指针 碰撞'},
       h('span',{class:'row-title'},'鼠标与指针'),
       h('button',{class:'link-btn',type:'button',onClick:()=>document.querySelector('[data-page="pointer"]').click()},'指针设置与涂装 ›')));
-    out.push(makeSection('外观与显示', appearanceRows));
+    const lighting = h('button',{type:'button',class:'link-btn',onClick:()=>switchPage('lighting')},'环境光 ›');
+    out.push(makeSection('外观与显示', appearanceRows, '',lighting));
 
     out.push(
       makeSection(
@@ -1220,6 +1222,125 @@
     ];
   }
 
+  function screenAccessButton() {
+    return state.platform === 'macos' ? h('button', {
+      type: 'button', class: 'btn btn-quiet btn-sm',
+      onClick: async () => {
+        try {
+          const allowed = await rpc('screen_access');
+          toast(allowed ? '已允许读取屏幕' : '授权后请按系统提示重新打开喵步。');
+        } catch (e) { toast(e.message); }
+      },
+    }, '屏幕录制权限') : null;
+  }
+
+  // The lighting sample uses the same model and ball shaders as the desktop.
+  // Coalesce drag changes, never run an animation loop on other settings pages.
+  function buildLightingPage() {
+    const enabled = toggleRow('ambient_enabled', '启用环境光',
+      '小猫、球形鼠标、桌面玩具和动作特效一起受光。', renderCurrentPage);
+    const source = segmentedRow('ambient_auto', '光色来源',
+      [['跟随屏幕', true], ['固定光色', false]],
+      '自动取色时，每个物体都按自己周围的颜色受光。', renderCurrentPage);
+    const power = sliderRow('ambient_strength', '环境光强度', 0, 100, 1, '%',
+      {integer:true, onCommit:() => draw()});
+    const automatic = state.settings.ambient_auto;
+    const colors = [
+      ['暖阳','#ffc386'],['玫瑰','#ff88a0'],['薰衣草','#b097ff'],
+      ['冰蓝','#73baff'],['薄荷','#69e3c3'],['月白','#e3edff'],
+    ];
+    const picker = h('input',{type:'color',value:state.settings.ambient_color,
+      'aria-label':'自定义光色',title:'自定义光色'});
+    const colorValue = h('output',{class:'light-hex'});
+    const palette = h('div',{class:'light-palette',role:'group','aria-label':'选择光色'});
+    function syncChips() {
+      const hex=state.settings.ambient_color;
+      picker.value=hex;
+      colorValue.textContent=hex.toUpperCase();
+      for (const chip of palette.querySelectorAll('button')) {
+        chip.setAttribute('aria-pressed',String(chip.dataset.hex===hex.toLowerCase()));
+      }
+    }
+    function choose(hex, commit) {
+      state.settings.ambient_color=hex;
+      syncChips();
+      draw();
+      scheduleSave(commit);
+    }
+    for (const [name,hex] of colors) {
+      palette.append(h('button',{type:'button',class:'light-chip',title:name,
+        'aria-label':name,'data-hex':hex,style:'--chip:'+hex,onClick:()=>choose(hex,true)}));
+    }
+    picker.addEventListener('input',()=>choose(picker.value,false));
+    picker.addEventListener('change',()=>choose(picker.value,true));
+    palette.append(h('label',{class:'light-custom'},picker,colorValue));
+    syncChips();
+    const tint=h('div',{class:'setting-row light-row','data-search':'环境光 光色 暖阳 冷色 暖色 自定义 备用 固定 打光'},
+      h('div',{class:'row-label'}, h('span',{class:'row-title'},automatic?'备用光色':'固定光色'),
+        h('span',{class:'row-hint'},automatic?'屏幕不可用时自动使用这个颜色。':'选择预设或点色块自定义。')),palette);
+    const rows=[enabled,source,power,tint];
+    for (const row of rows) row.dataset.search+=' 环境色打光 环境光 光照';
+    const settings = makeSection('光照设置',rows);
+    if (state.search.trim()) return [settings].filter(Boolean);
+
+    const canvas=h('canvas',{width:800,height:200,'aria-label':'当前角色、毛线球、网球、足球和星扣球的光照预览'});
+    const badge=h('span',{class:'light-badge'});
+    const compare=h('button',{class:'light-compare',type:'button','aria-pressed':'false',
+      onClick:()=>{original=!original;draw();}},'对比原色');
+    const preview=h('div',{class:'light-preview'},canvas,badge,compare);
+    const note=h('span',{class:'row-hint'});
+    const permission=automatic && state.platform==='macos' ? screenAccessButton() : null;
+    const info=h('div',{class:'light-info'},
+      h('div',{class:'row-label'},h('strong',{},automatic?'屏幕取色':'固定光色'),note),permission);
+    let original=false, busy=false, pending=false, previous='', status='';
+    async function draw() {
+      if (state.search || !canvas.isConnected || trial) return;
+      if (busy) { pending=true;return; }
+      busy=true;
+      const s=state.settings;
+      const live=s.ambient_enabled && automatic && s.ambient_strength>0;
+      try {
+        if(live) status=await rpc('lighting_status');
+        if(!canvas.isConnected) return;
+        const sampled=live && status==='active';
+        const usingColor=!original && s.ambient_strength>0;
+        preview.style.setProperty('--light-color',sampled?'#c2cbe3':s.ambient_color);
+        preview.style.setProperty('--light-gain',usingColor ? String(s.ambient_strength/100) : '0');
+        compare.textContent=original?'查看光照':'对比原色';
+        compare.setAttribute('aria-pressed',String(original));
+        badge.textContent=!usingColor?'原色':!s.ambient_enabled?'仅预览':sampled?'实时取色':automatic?'备用光色':'固定光色';
+        const why=!s.ambient_enabled?'当前只在这里预览。':!s.ambient_strength?'强度为零，当前显示原色。':
+          !s.pet_visible?'小猫已隐藏，屏幕取色暂停。':sampled?'正在按物体位置取色。':
+          status==='permission'?'未获屏幕录制权限，正在使用备用光色。':
+          status==='unavailable'?'屏幕暂不可用，正在使用备用光色。':'等待桌面取色，暂用备用光色。';
+        note.textContent=automatic
+          ? why+'开启后在本机低分辨率取色，不保存、不上传画面。'
+          : '使用同一种光色照亮所有角色和球，不需要为打光读取屏幕。';
+        const query=new URLSearchParams({index:activeSkinIndex(),color:s.ambient_color.slice(1),
+          power:original?0:s.ambient_strength,live:sampled?1:0,rev:state.skinRev});
+        if (!sampled && previous===String(query)) return;
+        const data=await fetchRgba('/api/lighting?'+query);
+        if(canvas.isConnected && !pending) {
+          canvas.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(data),800,200),0,0);
+          previous=String(query);
+        }
+      } catch {
+        if(canvas.isConnected) badge.textContent='预览暂不可用';
+      } finally {
+        busy=false;
+        if(pending) {pending=false;requestAnimationFrame(draw);}
+      }
+    }
+    // Pause while closed, off-screen, or unchanged in fixed-light mode.
+    const refresh=()=>{
+      if(!canvas.isConnected) return;
+      if (!document.hidden && !trial) draw();
+      if (!previous || (automatic && state.settings.ambient_enabled)) setTimeout(refresh,850);
+    };
+    setTimeout(refresh,0);
+    return [preview,settings,info];
+  }
+
   function buildFollowPage() {
     const out = [];
     out.push(
@@ -1258,15 +1379,7 @@
       ],'选「看画面变化」会优先走近变化处。「随兴趣」只会偶尔过去。',renderCurrentPage),
       sliderRow('roam_interval','散步间隔',4,90,1,'秒',{integer:true,hint:'大致的等待时间，偶尔也会多睡一会儿。'})
     ]));
-    const access = state.platform === 'macos' ? h('button', {
-      type: 'button', class: 'btn btn-quiet btn-sm',
-      onClick: async () => {
-        try {
-          const allowed = await rpc('screen_access');
-          toast(allowed ? '已允许观察画面' : '授权后按系统提示重新打开喵步，也可继续使用球和鼠标');
-        } catch (e) { toast(e.message); }
-      },
-    }, '屏幕录制权限') : null;
+    const access = screenAccessButton();
     const cfg = state.settings;
     const approachHint = !cfg.roam_enabled ? '开启上方的「自由活动」后可以走过去。'
       : !cfg.screen_gaze ? '需要开启「停稳后观察画面变化」。'
@@ -4093,7 +4206,7 @@
   $('gearBtn').addEventListener('click',()=>setTrial(!trial));
   $('closeBtn').addEventListener('click',()=>setTrial(true));
 
-  const tabGroup = {pointer:'pointer',follow:'pointer',click:'pointer',yarn:'pointer',toys:'actions',
+  const tabGroup = {lighting:'general',pointer:'pointer',follow:'pointer',click:'pointer',yarn:'pointer',toys:'actions',
     actions:'actions',motion:'actions',rest:'actions',bubbles:'actions',playground:'actions',
     general:'general',workshop:'general',updates:'general',shortcuts:'general'};
   let lastSettingsPage='pointer';
@@ -4310,7 +4423,7 @@
       const found = new Set();
       blocks = [
         ...buildMotionPage(), ...buildFollowPage(), ...buildClickPage(),
-        ...buildRestPage(), ...buildGeneralPage(), ...buildBubblePage(),
+        ...buildRestPage(), ...buildGeneralPage(), ...buildLightingPage(), ...buildBubblePage(),
         ...buildPointerPage(true), ...buildToyOptions(state.settings),
         ...buildActionsPage(), ...buildShortcutPage(),
       ].filter((block) => {
@@ -4338,8 +4451,10 @@
 
     if (state.page === 'general') {
       blocks = buildGeneralPage();
-      blocks.splice(2,0,jumpLinks(['shortcuts','updates']));
+      blocks.splice(2,0,jumpLinks(['shortcuts','updates','lighting']));
       container.append(h('div', { class: 'content-column' }, ...blocks));
+    } else if (state.page === 'lighting') {
+      container.append(h('div', {class:'content-column light-page'}, ...buildLightingPage()));
     } else if (state.page === 'pointer') {
       container.append(h('div', {class:'content-column pointer-page'}, ...buildPointerPage()));
     } else if (state.page === 'toys') {

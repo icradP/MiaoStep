@@ -83,6 +83,9 @@ impl Contact<'_> {
                     vec3(xy.x, xy.y, z),
                     r,
                 );
+            if self.art.ambient.active() {
+                c = self.art.ambient.shader().shade(c, xy);
+            }
             fade(std::slice::from_mut(&mut c), self.model.opacity);
             c
         } else {

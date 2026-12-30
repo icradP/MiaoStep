@@ -218,6 +218,38 @@ impl Raster {
         let sample = &self.pixels[row as usize * self.n + col as usize];
         (sample.d <= 0.7).then_some(sample.z)
     }
+
+    /// Project the normal from the visible depth buffer, in screen axes.
+    /// Discontinuities between limbs are not slopes of the current surface.
+    pub(crate) fn light_normal(&self, x: usize, y: usize, out: usize) -> crate::pose::Vec2 {
+        use crate::pose::vec2;
+        let aa = self.n / out;
+        let col = x * aa + aa / 2;
+        let row = y * aa + aa / 2;
+        let fallback = || crate::desktop::light::radial(x, y, out, out as f32 * 0.29);
+        if aa == 0 || col < aa || row < aa || col + aa >= self.n || row + aa >= self.n {
+            return fallback();
+        }
+        let i = row * self.n + col;
+        let p = self.pixels[i];
+        if p.d > 0. || !p.z.is_finite() {
+            return fallback();
+        }
+        let gradient = |j: usize| {
+            let q = self.pixels[j];
+            let slope = (q.z - p.z) * self.scale / aa as f32;
+            if q.d <= 0. && slope.abs() < 4. {
+                slope
+            } else {
+                0.
+            }
+        };
+        let v = vec2(
+            gradient(i - aa) - gradient(i + aa),
+            gradient(i - aa * self.n) - gradient(i + aa * self.n),
+        ) * 0.5;
+        v / (1. + v.length_squared()).sqrt()
+    }
     pub fn sample_pick(&self, out: usize, ox_px: usize, oy_px: usize) -> Option<(u8, V)> {
         if out == 0 || self.pick_tags.len() != self.n * self.n {
             return None;

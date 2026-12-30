@@ -1795,3 +1795,44 @@ input[type=range]::-moz-range-thumb {border-color:#d8a331;background:#fffcf4;}
 @media(prefers-reduced-motion:reduce) {
   *,*::before,*::after {transition-duration:0s!important;scroll-behavior:auto!important;}
 }
+
+/* Ambient light preview. Only the sample surface reflects the selected colour. */
+.light-preview {
+  --light-color:#ffc386;--light-gain:0;
+  position:relative;overflow:hidden;margin-bottom:20px;border-radius:21px;
+  background:var(--surface-soft);
+}
+.light-preview::before {
+  content:"";position:absolute;inset:0;
+  background:radial-gradient(ellipse at 18% -8%,var(--light-color),transparent 90%);
+  opacity:calc(var(--light-gain) * 0.76);
+}
+.light-preview canvas {display:block;position:relative;width:100%;height:auto;}
+.light-badge,.light-compare {
+  position:absolute;top:12px;font-weight:580;font-size:12px;border-radius:16px;
+  padding:5px 11px;background:var(--bg-pane);color:var(--text-body);
+}
+.light-badge {left:12px;}
+.light-compare {right:12px;cursor:pointer;border:1px solid var(--line-hairline);}
+.light-compare[aria-pressed=true] {color:#211f1a;background:var(--gold);}
+.light-row,.light-info,.light-palette,.light-custom {display:flex;align-items:center;gap:10px;flex-wrap:wrap;}
+.light-row .row-label {min-width:145px!important;}
+.light-palette {justify-content:flex-end;}
+.light-chip {
+  border:2px solid var(--bg-pane);border-radius:50%;width:26px;height:26px;
+  cursor:pointer;background:var(--chip);box-shadow:0 0 0 1px var(--line-hairline);
+}
+.light-chip[aria-pressed=true],.light-chip:hover {box-shadow:0 0 0 2px var(--text-primary);}
+.light-custom {
+  padding:4px 8px;gap:7px;background:var(--tile);border:1px solid var(--line-hairline);
+  border-radius:12px;cursor:pointer;
+}
+.light-custom input {width:25px;height:24px;cursor:pointer;border:0;padding:0;background:transparent;}
+.light-hex {font:12px ui-monospace,monospace;}
+.light-info {padding-inline:3px;font-size:13px;}
+.light-info .btn {white-space:nowrap;}
+@container (max-width:620px) {
+  .light-page .light-row {align-items:flex-start;flex-direction:column;}
+  .light-palette {gap:8px;justify-content:flex-start;}
+  .light-preview {padding-top:20px;}
+}

@@ -122,8 +122,14 @@ impl CursorFrames {
             if let Some(art) = self.attached.stock.get(&id) {
                 art.place(&mut engine.pixels, n, hot);
             } else {
+                let mut pixels = glyph::pixels_at(side, id, mode, phase);
+                if !native {
+                    engine.lighting.marker.paint(&mut pixels, side, |x, y| {
+                        crate::desktop::light::radial(x, y, side, side as f32 * 0.24)
+                    });
+                }
                 let glyph = Glyph {
-                    pixels: glyph::pixels_at(side, id, mode, phase),
+                    pixels,
                     n: side,
                     hot: ((side / 2) as i32, (side / 2) as i32),
                 };

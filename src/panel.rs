@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Unified cross-platform control panel, 3D multi-layer brush workshop, and
 //! on-demand action player shared by macOS WKWebView and Windows WebView2.
+mod lighting;
 mod trial;
 
 use crate::{
@@ -422,6 +423,13 @@ pub fn handle_binary_get(raw_path: &str) -> Option<(&'static str, Vec<u8>)> {
             let mut guard = service.lock().ok()?;
             Some(("application/octet-stream", guard.workshop_rgba()))
         }
+        "/api/lighting" => {
+            let service = SERVICE.get_or_init(|| Mutex::new(PanelService::new()));
+            let guard = service.lock().ok()?;
+            let idx = query_param(query, "index")?.parse::<usize>().ok()?;
+            let rgba = lighting::preview(guard.cats.get(idx)?, &guard.settings, query)?;
+            Some(("application/octet-stream", rgba))
+        }
         "/api/skin/thumb" => {
             let idx = query_param(query, "index")?.parse::<usize>().ok()?;
             let service = SERVICE.get_or_init(|| Mutex::new(PanelService::new()));
@@ -432,6 +440,11 @@ pub fn handle_binary_get(raw_path: &str) -> Option<(&'static str, Vec<u8>)> {
                 renderer.shadow_amount = guard.settings.shadow_strength;
                 let mut pix = renderer.draw(cat, &pose::stand(), -0.95, 0., 1., 384, true, false);
                 renderer.shade(&mut pix, (0, 0), |_, _| true);
+                renderer.illuminate(
+                    &mut pix,
+                    384,
+                    crate::desktop::light::Light::preview(&guard.settings),
+                );
                 let mut rgba = vec![0; 384 * 384 * 4];
                 premul_bgra_to_straight_rgba(&pix, &mut rgba);
                 rgba
@@ -1029,6 +1042,7 @@ impl PanelService {
             }
             "update_status" => Ok(crate::updates::status()),
             "screen_status" => Ok(json!(crate::desktop::focus::status())),
+            "lighting_status" => Ok(json!(crate::desktop::light::status())),
             "check_update" => {
                 crate::updates::check(false);
                 Ok(crate::updates::status())

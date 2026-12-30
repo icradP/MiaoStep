@@ -1246,7 +1246,7 @@ impl Overlays {
                 // A stationary toy can miss a foreground change. Its next
                 // repaint must stay under the cat's per-pixel depth pass.
                 let below = self.main.as_ref().filter(|p| p.visible).map(|p| p.h);
-                panel.draw_layer(point, &toy.art.pixels, toy.art.side, true, below)?;
+                panel.draw_layer(point, toy.art.displayed(), toy.art.side, true, below)?;
                 *revision = toy.art.revision;
             }
         }
@@ -1304,7 +1304,7 @@ impl Overlays {
             x: pt.x + (ball.center.x * scale).round() as i32 - half,
             y: pt.y + (ball.center.y * scale).round() as i32 - half,
         };
-        marker.draw(pos, &ball.pixels, ball.side, true)
+        marker.draw(pos, ball.displayed(), ball.side, true)
     }
 }
 
@@ -1490,6 +1490,8 @@ struct CursorFrames {
     bitmap: Option<Surface>,
     clock: BusyClock,
     installed: [Option<(usize, u8)>; ROLES.len()],
+    marker_light: crate::desktop::light::Light,
+    last_light: Option<Instant>,
 }
 impl CursorFrames {
     fn refresh(&mut self) {
@@ -1501,6 +1503,20 @@ impl CursorFrames {
             self.bitmap = Some(Surface::new(n)?);
         }
         self.bitmap.as_ref().unwrap().cursor(pixels, hot)
+    }
+    fn light_marker(&mut self, light: crate::desktop::light::Light, now: Instant) {
+        // A system cursor replacement is more expensive than an overlay
+        // redraw. Refresh custom marks at the display sampler's cadence.
+        if light != self.marker_light
+            && (!light.active()
+                || self
+                    .last_light
+                    .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(200)))
+        {
+            self.marker_light = light;
+            self.last_light = Some(now);
+            self.installed.fill(None);
+        }
     }
     fn present_at(
         &mut self,
@@ -1537,7 +1553,10 @@ impl CursorFrames {
             if target != id && !(prepare_hover && common.contains(&target)) {
                 continue;
             }
-            let pixels = glyph::pixels_at(side, target, mode, phase);
+            let mut pixels = glyph::pixels_at(side, target, mode, phase);
+            self.marker_light.paint(&mut pixels, side, |x, y| {
+                crate::desktop::light::radial(x, y, side, side as f32 * 0.24)
+            });
             let half = (side / 2) as u32;
             let mark = self.make(&pixels, side, (half, half))?;
             arrow.set(mark, target)?;
@@ -2459,6 +2478,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
                     paused || fullscreen || trial || GetWindowLongPtrW(h, GWLP_USERDATA) != 0;
                 let sample = (!suspended).then(cursor_sample).flatten();
                 let Some(info) = sample.filter(visible_cursor) else {
+                    engine.lighting.clear();
                     pet.hide();
                     if suspended {
                         arrow.restore()?;
@@ -2511,6 +2531,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
                     displays.sync_desktop(&mut engine, dpi);
                     coordinate_dpi = dpi;
                 }
+                frames.light_marker(engine.lighting.marker, now);
                 if !engine.scene.motion.settings.follow_enabled {
                     arrow.restore()?;
                     frames = CursorFrames::default();
@@ -2581,9 +2602,12 @@ pub fn run(smoke: bool) -> Result<(), String> {
                 if engine.check_screen_access() {
                     engine.focus.access(true);
                 }
-                if frame.pixels != 0 && now >= next_glance && engine.focus.wanted().is_some() {
+                if frame.pixels != 0
+                    && now >= next_glance
+                    && (engine.focus.wanted().is_some() || !engine.lighting.targets.is_empty())
+                {
                     next_glance = now + Duration::from_millis(200);
-                    focus::observe(&mut engine.focus, input.scale);
+                    focus::observe(&mut engine, input.scale);
                 }
                 engine.focus.report();
                 if frame.pixels != 0

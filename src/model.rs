@@ -247,6 +247,7 @@ pub(crate) struct ToyGrip {
 }
 
 pub struct Renderer {
+    pub(crate) ambient: crate::desktop::light::Light,
     // The large live panel canvas already has enough pixels for the
     // distance-field edge filter. Keep supersampling for icons and exports.
     live_preview: bool,
@@ -286,6 +287,7 @@ impl Renderer {
     pub fn new() -> Self {
         Self {
             live_preview: false,
+            ambient: Default::default(),
             passage: None,
             sleep_flick: None,
             shadow: shadow::Shadow::default(),
@@ -317,7 +319,25 @@ impl Renderer {
     }
 
     pub(crate) fn contact_fill(&self, index: usize, size: usize) -> Option<u32> {
-        self.buf.contact_fill(index, size)
+        let pixel = self.buf.contact_fill(index, size)?;
+        Some(if self.ambient.active() {
+            self.ambient.shader().shade(
+                pixel,
+                self.buf.light_normal(index % size, index / size, size),
+            )
+        } else {
+            pixel
+        })
+    }
+
+    pub(crate) fn illuminate(
+        &mut self,
+        pixels: &mut [u32],
+        side: usize,
+        light: crate::desktop::light::Light,
+    ) {
+        self.ambient = light;
+        light.paint(pixels, side, |x, y| self.buf.light_normal(x, y, side));
     }
 
     pub(crate) fn toy_depth(&self, x: usize, y: usize, n: usize, hug: f32) -> f32 {

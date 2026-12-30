@@ -393,6 +393,39 @@ pub(crate) unsafe extern "C" fn miaostep_screen_grid(
 }
 
 #[unsafe(no_mangle)]
+pub(crate) extern "C" fn miaostep_light_wanted(display: DisplayRect) -> u8 {
+    STATE.with_borrow(|st| st.pet.lighting.wants(display) as u8)
+}
+
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn miaostep_light_grid(
+    display: DisplayRect,
+    rgb: *const u32,
+    count: usize,
+) {
+    if rgb.is_null() || count != crate::desktop::focus::CELLS {
+        return;
+    }
+    let _ = catch_unwind(|| {
+        // SAFETY: ScreenCaptureKit's delegate lends exactly one coarse RGB grid.
+        let grid = unsafe { std::slice::from_raw_parts(rgb, count) };
+        STATE.with_borrow_mut(|st| st.pet.lighting.update(display, grid));
+    });
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn miaostep_light_remove(display: DisplayRect, unavailable: u8) {
+    let _ = catch_unwind(|| {
+        STATE.with_borrow_mut(|st| st.pet.lighting.remove(display, unavailable != 0))
+    });
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn miaostep_light_stop() {
+    let _ = catch_unwind(|| STATE.with_borrow_mut(|st| st.pet.lighting.clear()));
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn miaostep_reset_tracking() {
     let _ = catch_unwind(|| {
         STATE.with_borrow_mut(|st| st.pet.reset_tracking());
@@ -434,7 +467,7 @@ pub extern "C" fn miaostep_frame(mut input: Input, short_edge: f32, keep_arrow: 
                 for toy in &st.pet.toys.balls {
                     let at = toy.origin(pointer);
                     st.toys.push(ToyFrame {
-                        data: toy.art.pixels.as_ptr(),
+                        data: toy.art.displayed().as_ptr(),
                         x: at.x,
                         y: at.y,
                         points: toy.size,
@@ -465,7 +498,7 @@ pub extern "C" fn miaostep_frame(mut input: Input, short_edge: f32, keep_arrow: 
                 entry_x,
                 entry_y,
                 marker_data: if ball.extra && f.pixels != 0 {
-                    ball.pixels.as_ptr()
+                    ball.displayed().as_ptr()
                 } else {
                     std::ptr::null()
                 },

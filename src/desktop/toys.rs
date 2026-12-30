@@ -1023,6 +1023,79 @@ impl World {
 mod tests {
     use super::*;
     use crate::desktop::Pet;
+    #[test]
+    fn actual_scene_lights_cat_cursor_and_multiple_toys_without_changing_geometry() {
+        // The two simulations must place their balls at identical positions.
+        // Otherwise a random occlusion can change a cat pixel's alpha.
+        for seed in [37, 8137, 0x1995327] {
+            compare_lighting(seed);
+        }
+    }
+
+    fn compare_lighting(seed: u64) {
+        let mut plain = Pet::new();
+        let mut light = Pet::new();
+        for (p, on) in [(&mut plain, false), (&mut light, true)] {
+            let cfg = &mut p.scene.motion.settings;
+            cfg.toys_enabled = true;
+            cfg.toy_count = 4;
+            cfg.toy_mixed = true;
+            cfg.follow_gap = 155.;
+            cfg.follow_position = 3;
+            cfg.cursor = "yarn".into();
+            cfg.ambient_enabled = on;
+            cfg.ambient_auto = false;
+            p.sync_tracking();
+            p.toys.random = seed;
+        }
+        let input = Input {
+            dt: 1. / 60.,
+            points: 120.,
+            scale: 1.,
+            x: 610.,
+            y: 440.,
+            left: 610.,
+            top: 440.,
+            right: 590.,
+            bottom: 460.,
+            paint: 1,
+            ..Default::default()
+        };
+        let mut separated = false;
+        for i in 0..30 {
+            let d = i as f32 * 5.;
+            let sample = Input {
+                x: 610. + d,
+                left: 610. + d,
+                right: 590. - d,
+                ..input
+            };
+            let a = plain.sample(sample);
+            let b = light.sample(sample);
+            assert_eq!((a.x, a.y, a.pixels), (b.x, b.y, b.pixels));
+            assert!(plain.pixels != light.pixels);
+            assert!(
+                plain
+                    .pixels
+                    .iter()
+                    .zip(&light.pixels)
+                    .all(|(a, b)| a >> 24 == b >> 24)
+            );
+            if light.pointer.extra {
+                separated = true;
+                assert!(light.pointer.displayed() != light.pointer.pixels);
+            }
+            assert_eq!(light.toys.balls.len(), 4);
+            for (toy, reference) in light.toys.balls.iter().zip(&plain.toys.balls) {
+                assert_eq!(toy.pos, reference.pos);
+                assert_eq!(toy.radius, reference.radius);
+                assert!(toy.art.displayed() != toy.art.pixels);
+            }
+            assert!(light.lighting.targets.is_empty());
+        }
+        assert!(separated);
+    }
+
     fn config() -> Settings {
         Settings {
             toy_random: false,

@@ -2,9 +2,49 @@
 import AppKit
 import ScreenCaptureKit
 
-/// Only the display under a stationary cat is sampled. The stream and Rust
-/// simulation meet on the main thread, never on a capture worker queue.
-final class ScreenFocus: NSObject, SCStreamOutput, SCStreamDelegate {
+/// Share each occupied display's small stream between gaze and lighting.
+/// Lighting never enables the gaze detector, nor does gaze enable colour sampling.
+final class ScreenFocus {
+    private var feeds: [CGDirectDisplayID: DisplayFeed] = [:]
+    private var nextScan: TimeInterval = 0
+
+    func stop() {
+        for feed in feeds.values { feed.stop() }
+        feeds.removeAll()
+        nextScan = 0
+        miaostep_light_stop()
+    }
+
+    func update(_ screens: [NSScreen], now: TimeInterval) {
+        guard now >= nextScan else { return }
+        nextScan = now + 0.10
+        var x: Float = 0, y: Float = 0
+        let mode = miaostep_screen_mode(&x, &y)
+        if mode == 1 { miaostep_screen_access(CGPreflightScreenCaptureAccess() ? 1 : 0) }
+        let gaze = mode == 2 ? screenContaining(NSPoint(x: CGFloat(x), y: -CGFloat(y)), in: screens) : nil
+        var live = Set<CGDirectDisplayID>()
+        for screen in screens {
+            let r = screen.frame
+            let bounds = MiaoDisplay(left: Float(r.minX), top: -Float(r.maxY),
+                                     right: Float(r.maxX), bottom: -Float(r.minY))
+            let observe = screen === gaze
+            let light = miaostep_light_wanted(bounds) != 0
+            guard observe || light,
+                  let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+            else { continue }
+            let id = number.uint32Value
+            live.insert(id)
+            let feed = feeds[id] ?? DisplayFeed()
+            feeds[id] = feed
+            feed.update(id, bounds: bounds, observe: observe, light: light, now: now)
+        }
+        for id in feeds.keys.filter({ !live.contains($0) }) { feeds.removeValue(forKey: id)?.stop() }
+    }
+}
+
+private final class DisplayFeed: NSObject, SCStreamOutput, SCStreamDelegate {
+    private var observe = false
+    private var light = false
     private let width = 96, height = 54
     private var stream: SCStream?
     private var display: CGDirectDisplayID?
@@ -14,7 +54,7 @@ final class ScreenFocus: NSObject, SCStreamOutput, SCStreamDelegate {
     private var firstFrameDue: TimeInterval?
 
     func stop() {
-        guard display != nil else { return }
+        if light { miaostep_light_remove(bounds, 0) }
         generation &+= 1
         display = nil
         firstFrameDue = nil
@@ -25,36 +65,31 @@ final class ScreenFocus: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func unavailable() {
         stop()
-        miaostep_screen_access(0)
+        if observe { miaostep_screen_access(0) }
+        if light { miaostep_light_remove(bounds, 1) }
         retryAt = ProcessInfo.processInfo.systemUptime + 4
     }
 
-    func update(_ screens: [NSScreen], now: TimeInterval) {
-        var x: Float = 0, y: Float = 0
-        let mode = miaostep_screen_mode(&x, &y)
-        if mode == 1 { miaostep_screen_access(CGPreflightScreenCaptureAccess() ? 1 : 0) }
-        guard mode == 2,
-              let screen = screenContaining(NSPoint(x: CGFloat(x), y: -CGFloat(y)), in: screens),
-              let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
-        else {
+    func update(_ id: CGDirectDisplayID, bounds next: MiaoDisplay, observe: Bool,
+                light: Bool, now: TimeInterval) {
+        if bounds.left != next.left || bounds.top != next.top ||
+            bounds.right != next.right || bounds.bottom != next.bottom {
             stop()
-            return
+            bounds = next
         }
-        let id = number.uint32Value
+        if self.light && !light { miaostep_light_remove(bounds, 0) }
+        self.light = light
+        self.observe = observe
         if let deadline = firstFrameDue, now > deadline {
             unavailable()
             return
         }
         guard display != id, now >= retryAt else { return }
-        stop()
-        // Never prompt on startup, on idle or after a denial.
+        // Only an explicit click in Settings may request screen access.
         guard CGPreflightScreenCaptureAccess() else { unavailable(); return }
-        miaostep_screen_access(1)
+        if observe { miaostep_screen_access(1) }
         display = id
         firstFrameDue = now + 3
-        let rect = screen.frame
-        bounds = MiaoDisplay(left: Float(rect.minX), top: -Float(rect.maxY),
-                             right: Float(rect.maxX), bottom: -Float(rect.minY))
         let ticket = generation
         SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { [weak self] content, _ in
             DispatchQueue.main.async {
@@ -112,22 +147,28 @@ final class ScreenFocus: NSObject, SCStreamOutput, SCStreamDelegate {
         let stride = CVPixelBufferGetBytesPerRow(image)
         // The window server can align output dimensions. Map the buffer
         // actually delivered to the grid instead of dropping padded frames.
-        func luma(_ x: Int, _ y: Int) -> Int {
-            let row = base.advanced(by: y * stride).assumingMemoryBound(to: UInt8.self)
-            let i = 4 * x
-            return Int(row[i]) * 29 + Int(row[i + 1]) * 150 + Int(row[i + 2]) * 77
-        }
-        var grid = [UInt8](repeating: 0, count: width * height)
+        var grid = observe ? [UInt8](repeating: 0, count: width * height) : []
+        var colors = light ? [UInt32](repeating: 0, count: width * height) : []
         for y in 0..<height {
-            let y0 = (4 * y + 1) * h / (4 * height)
-            let y1 = (4 * y + 3) * h / (4 * height)
+            let row0 = base.advanced(by: (4*y+1)*h/(4*height) * stride).assumingMemoryBound(to: UInt8.self)
+            let row1 = base.advanced(by: (4*y+3)*h/(4*height) * stride).assumingMemoryBound(to: UInt8.self)
             for x in 0..<width {
-                let x0 = (4 * x + 1) * w / (4 * width)
-                let x1 = (4 * x + 3) * w / (4 * width)
-                let sum = luma(x0, y0) + luma(x0, y1) + luma(x1, y0) + luma(x1, y1)
-                grid[y * width + x] = UInt8(sum >> 10)
+                let x0 = (4*x+1)*w/(4*width)*4
+                let x1 = (4*x+3)*w/(4*width)*4
+                func sum(_ k: Int) -> Int {
+                    Int(row0[x0+k]) + Int(row1[x0+k]) + Int(row0[x1+k]) + Int(row1[x1+k])
+                }
+                let b = sum(0), g = sum(1), r = sum(2)
+                let i = y * width + x
+                if observe { grid[i] = UInt8((b * 29 + g * 150 + r * 77) >> 10) }
+                if light { colors[i] = UInt32((r >> 2) << 16 | (g >> 2) << 8 | (b >> 2)) }
             }
         }
-        grid.withUnsafeBufferPointer { miaostep_screen_grid(bounds, $0.baseAddress, $0.count) }
+        if observe {
+            grid.withUnsafeBufferPointer { miaostep_screen_grid(bounds, $0.baseAddress, $0.count) }
+        }
+        if light {
+            colors.withUnsafeBufferPointer { miaostep_light_grid(bounds, $0.baseAddress, $0.count) }
+        }
     }
 }

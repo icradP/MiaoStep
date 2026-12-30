@@ -442,6 +442,11 @@ pub(crate) struct Pointer {
     pub center: Vec2,
     pub extra: bool,
     pub side: usize,
+    // Keep the unlit raster intact for texture caching, collision and
+    // opacity. The same frozen ball can move between light sources.
+    ambient: crate::desktop::light::Light,
+    lit_revision: u64,
+    lit: Vec<u32>,
     pub pixels: Vec<u32>,
     pub revision: u64,
 }
@@ -463,6 +468,9 @@ impl Default for Pointer {
             center: Vec2::ZERO,
             extra: false,
             side: 0,
+            ambient: Default::default(),
+            lit_revision: 0,
+            lit: Vec::new(),
             pixels: vec![],
             revision: 0,
         }
@@ -799,15 +807,45 @@ impl Pointer {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    pub(crate) fn illuminate(&mut self, goal: crate::desktop::light::Light, dt: f32, radius: f32) {
+        let next = self.ambient.ease(goal, dt);
+        if next == self.ambient && (!next.active() || self.lit_revision == self.revision) {
+            return;
+        }
+        self.ambient = next;
+        if next.active() {
+            let n = self.side;
+            self.lit.clone_from(&self.pixels);
+            next.paint(&mut self.lit, n, |x, y| {
+                crate::desktop::light::radial(x, y, n, radius)
+            });
+        } else {
+            self.lit = Vec::new();
+        }
+        // Updating only the light must invalidate the OS's cached surface too.
+        self.revision = self.revision.wrapping_add(1);
+        self.lit_revision = self.revision;
+    }
+
+    pub(crate) fn displayed(&self) -> &[u32] {
+        if self.ambient.active() && self.lit_revision == self.revision {
+            &self.lit
+        } else {
+            &self.pixels
+        }
+    }
+
     pub fn compose(
         &mut self,
         cfg: &Settings,
         frame: &crate::desktop::Frame,
-        points: f32,
+        input: crate::desktop::Input,
         cat: &mut [u32],
         render: &crate::model::Renderer,
         grasp: bool,
+        light: crate::desktop::light::Light,
     ) {
+        let points = input.points.clamp(16., 512.);
         if !cfg.yarn() || frame.pixels == 0 || self.held.is_some() && !cfg.attached() {
             self.extra = false;
             return;
@@ -824,6 +862,7 @@ impl Pointer {
             .min(n as f32 - center.y)
             >= pad;
         self.raster(&cfg.yarn_model, r);
+        self.illuminate(light, input.dt, r);
         let width = self.side;
         let mid = Vec2::splat(width as f32 / 2.);
         self.extra = !inside && !cfg.attached();
@@ -841,7 +880,7 @@ impl Pointer {
             model: &cfg.yarn_model,
             radius: r,
         };
-        for (k, &px) in self.pixels.iter().enumerate() {
+        for (k, &px) in self.displayed().iter().enumerate() {
             if px == 0 {
                 continue;
             }

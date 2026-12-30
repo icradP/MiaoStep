@@ -61,15 +61,24 @@ private final class MiaoRpcHandler: NSObject, WKScriptMessageHandlerWithReply {
         }
         if let data = payload.data(using: .utf8),
            let request = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           request["cmd"] as? String == "screen_access"
+           let cmd = request["cmd"] as? String, cmd == "screen_access" || cmd == "lighting_status"
         {
-            // Only a deliberate press in Settings can request permission.
-            let granted = CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()
-            if !granted, let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-                NSWorkspace.shared.open(url)
+            if cmd == "lighting_status" {
+                // A follower hides over the settings window. Its stream may
+                // be paused, but we can still report a missing permission.
+                if !CGPreflightScreenCaptureAccess() {
+                    replyHandler(#"{"ok":true,"data":"permission"}"#, nil)
+                    return
+                }
+            } else {
+                // Only a deliberate press in Settings can request permission.
+                let granted = CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()
+                if !granted, let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                    NSWorkspace.shared.open(url)
+                }
+                replyHandler(granted ? #"{"ok":true,"data":true}"# : #"{"ok":true,"data":false}"#, nil)
+                return
             }
-            replyHandler(granted ? #"{"ok":true,"data":true}"# : #"{"ok":true,"data":false}"#, nil)
-            return
         }
         let outPtr = payload.withCString { miaostep_panel_rpc($0) }
         guard let ptr = outPtr else {

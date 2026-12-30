@@ -1,43 +1,76 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Downsample only the seated cat's monitor, in the same logical units
-//! used by the desktop engine on both sides of a mixed-DPI boundary.
+//! A single 96×54 read per occupied monitor feeds both light and gaze.
+//! Coordinates already account for the desktop's active DPI scale.
 use super::*;
 use crate::desktop::{
-    focus::{CELLS, Focus, HEIGHT, WIDTH},
+    Pet as DesktopPet,
+    focus::{CELLS, HEIGHT, WIDTH},
     layout::DisplayRect,
 };
 
-pub(super) fn observe(focus: &mut Focus, scale: f32) {
-    let Some(p) = focus.wanted() else {
-        return;
+pub(super) fn observe(pet: &mut DesktopPet, scale: f32) {
+    let monitor = |p: crate::pose::Vec2| {
+        let pt = POINT {
+            x: (p.x * scale).round() as i32,
+            y: (p.y * scale).round() as i32,
+        };
+        unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) }
     };
-    let pt = POINT {
-        x: (p.x * scale).round() as i32,
-        y: (p.y * scale).round() as i32,
-    };
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    let ok = unsafe { GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut info) };
-    let rect = info.rcMonitor;
-    let mut grid = [0u8; CELLS];
-    if ok == 0 || !read_grid(rect, &mut grid) {
-        focus.access(false);
-        return;
+    let gaze = pet.focus.wanted().map(monitor);
+    let mut displays = Vec::new();
+    for id in gaze
+        .into_iter()
+        .chain(pet.lighting.targets.iter().copied().map(monitor))
+    {
+        if !displays.contains(&id) {
+            displays.push(id);
+        }
     }
-    focus.sample(
-        DisplayRect {
-            left: rect.left as f32 / scale,
-            top: rect.top as f32 / scale,
-            right: rect.right as f32 / scale,
-            bottom: rect.bottom as f32 / scale,
-        },
-        &grid,
-    );
+    pet.lighting.retain_occupied();
+    for id in displays {
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(id, &mut info) } == 0 {
+            if Some(id) == gaze {
+                pet.focus.access(false);
+            }
+            continue;
+        }
+        let r = info.rcMonitor;
+        let rect = DisplayRect {
+            left: r.left as f32 / scale,
+            top: r.top as f32 / scale,
+            right: r.right as f32 / scale,
+            bottom: r.bottom as f32 / scale,
+        };
+        let light = pet.lighting.wants(rect);
+        let mut colors = [0u32; CELLS];
+        if !read_grid(r, &mut colors) {
+            if Some(id) == gaze {
+                pet.focus.access(false);
+            }
+            if light {
+                pet.lighting.remove(rect, true);
+            }
+            continue;
+        }
+        if Some(id) == gaze {
+            let mut grid = [0u8; CELLS];
+            for (dst, &pixel) in grid.iter_mut().zip(&colors) {
+                let [b, g, r, _] = pixel.to_le_bytes();
+                *dst = ((29 * b as u32 + 150 * g as u32 + 77 * r as u32) >> 8) as u8;
+            }
+            pet.focus.sample(rect, &grid);
+        }
+        if light {
+            pet.lighting.update(rect, &colors);
+        }
+    }
 }
 
-fn read_grid(rect: RECT, grid: &mut [u8; CELLS]) -> bool {
+fn read_grid(rect: RECT, colors: &mut [u32; CELLS]) -> bool {
     let (w, h) = (WIDTH as i32, HEIGHT as i32);
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -86,11 +119,8 @@ fn read_grid(rect: RECT, grid: &mut [u8; CELLS]) -> bool {
                     ) != 0
                     && GdiFlush() != 0;
                 if ok {
-                    let data = std::slice::from_raw_parts(pixels.cast::<u8>(), CELLS * 4);
-                    for (dst, p) in grid.iter_mut().zip(data.chunks_exact(4)) {
-                        *dst =
-                            ((29 * p[0] as u32 + 150 * p[1] as u32 + 77 * p[2] as u32) >> 8) as u8;
-                    }
+                    let data = std::slice::from_raw_parts(pixels.cast::<u32>(), CELLS);
+                    colors.copy_from_slice(data);
                 }
                 SelectObject(dc, old);
             }
