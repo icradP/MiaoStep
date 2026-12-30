@@ -28,15 +28,15 @@ final class ScreenFocus {
             let bounds = MiaoDisplay(left: Float(r.minX), top: -Float(r.maxY),
                                      right: Float(r.maxX), bottom: -Float(r.minY))
             let observe = screen === gaze
-            let light = miaostep_light_wanted(bounds) != 0
-            guard observe || light,
+            let rate = miaostep_light_rate(bounds)
+            guard observe || rate != 0,
                   let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
             else { continue }
             let id = number.uint32Value
             live.insert(id)
             let feed = feeds[id] ?? DisplayFeed()
             feeds[id] = feed
-            feed.update(id, bounds: bounds, observe: observe, light: light, now: now)
+            feed.update(id, bounds: bounds, observe: observe, lightRate: rate, now: now)
         }
         for id in feeds.keys.filter({ !live.contains($0) }) { feeds.removeValue(forKey: id)?.stop() }
     }
@@ -45,7 +45,14 @@ final class ScreenFocus {
 private final class DisplayFeed: NSObject, SCStreamOutput, SCStreamDelegate {
     private var observe = false
     private var light = false
-    private let width = 96, height = 54
+    private var lightRate: UInt8 = 0
+    private var compatibilitySize = false
+    private var applied: CaptureFormat?
+    private var configuring = false
+    private let queue = DispatchQueue(label: "app.miaostep.display-grid", qos: .utility)
+    private let gridLock = NSLock()
+    private var sampling = GridRequest(observe: false, light: false)
+    private let pending = DispatchSemaphore(value: 1)
     private var stream: SCStream?
     private var display: CGDirectDisplayID?
     private var bounds = MiaoDisplay()
@@ -56,11 +63,32 @@ private final class DisplayFeed: NSObject, SCStreamOutput, SCStreamDelegate {
     func stop() {
         if light { miaostep_light_remove(bounds, 0) }
         generation &+= 1
+        gridLock.withLock { sampling = GridRequest(observe: false, light: false) }
+        applied = nil
+        configuring = false
         display = nil
         firstFrameDue = nil
         let old = stream
         stream = nil
         old?.stopCapture { _ in }
+    }
+
+    private var format: CaptureFormat {
+        // Motion recognition needs the original luminance resolution. No
+        // second stream is opened for lighting when gaze is already active.
+        CaptureFormat(detailed: observe || compatibilitySize,
+                      hz: observe || compatibilitySize ? 5 : max(1, lightRate))
+    }
+
+    private func failedCapture() {
+        if !observe && !compatibilitySize && CGPreflightScreenCaptureAccess() {
+            // Some displays or OS versions can decline a very small surface.
+            // Try the previously supported format once before using fallback colour.
+            compatibilitySize = true
+            stop()
+        } else {
+            unavailable()
+        }
     }
 
     private func unavailable() {
@@ -71,7 +99,8 @@ private final class DisplayFeed: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func update(_ id: CGDirectDisplayID, bounds next: MiaoDisplay, observe: Bool,
-                light: Bool, now: TimeInterval) {
+                lightRate: UInt8, now: TimeInterval) {
+        let light = lightRate != 0
         if bounds.left != next.left || bounds.top != next.top ||
             bounds.right != next.right || bounds.bottom != next.bottom {
             stop()
@@ -80,11 +109,17 @@ private final class DisplayFeed: NSObject, SCStreamOutput, SCStreamDelegate {
         if self.light && !light { miaostep_light_remove(bounds, 0) }
         self.light = light
         self.observe = observe
+        self.lightRate = lightRate
+        gridLock.withLock { sampling = GridRequest(observe: observe, light: light) }
         if let deadline = firstFrameDue, now > deadline {
-            unavailable()
+            failedCapture()
             return
         }
-        guard display != id, now >= retryAt else { return }
+        if display == id {
+            updateFormat()
+            return
+        }
+        guard now >= retryAt else { return }
         // Only an explicit click in Settings may request screen access.
         guard CGPreflightScreenCaptureAccess() else { unavailable(); return }
         if observe { miaostep_screen_access(1) }
@@ -101,29 +136,40 @@ private final class DisplayFeed: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    private func updateFormat() {
+        let desired = format
+        guard !configuring, applied != desired, let stream else { return }
+        configuring = true
+        stream.updateConfiguration(desired.configuration()) { [weak self, weak stream] error in
+            DispatchQueue.main.async {
+                guard let self, let stream, self.stream === stream else { return }
+                self.configuring = false
+                if error != nil { self.failedCapture(); return }
+                self.applied = desired
+                self.updateFormat()
+            }
+        }
+    }
+
     private func start(_ source: SCDisplay, excluding apps: [SCRunningApplication]) {
         let filter = SCContentFilter(display: source, excludingApplications: apps, exceptingWindows: [])
-        let cfg = SCStreamConfiguration()
-        cfg.width = width * 2
-        cfg.height = height * 2
-        cfg.preservesAspectRatio = false
-        cfg.minimumFrameInterval = CMTime(value: 1, timescale: 5)
-        cfg.queueDepth = 3
-        cfg.pixelFormat = kCVPixelFormatType_32BGRA
-        cfg.showsCursor = false
-        cfg.capturesAudio = false
-        let capture = SCStream(filter: filter, configuration: cfg, delegate: self)
+        let initial = format
+        let capture = SCStream(filter: filter, configuration: initial.configuration(), delegate: self)
         do {
-            try capture.addStreamOutput(self, type: .screen, sampleHandlerQueue: .main)
+            try capture.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         } catch {
             unavailable()
             return
         }
         stream = capture
+        configuring = true
         capture.startCapture { [weak self, weak capture] error in
             DispatchQueue.main.async {
                 guard let self, let capture, self.stream === capture else { return }
-                if error != nil { self.unavailable() }
+                self.configuring = false
+                if error != nil { self.failedCapture(); return }
+                self.applied = initial
+                self.updateFormat()
             }
         }
     }
@@ -135,20 +181,79 @@ private final class DisplayFeed: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard self.stream === stream, type == .screen,
-              let image = sampleBuffer.imageBuffer,
+        // Never queue video frames on the UI thread. Only one compact result
+        // may be in flight, even while the settings window is being resized.
+        guard type == .screen, pending.wait(timeout: .now()) == .success else { return }
+        let plan = gridLock.withLock { sampling }
+        guard let grid = plan.read(sampleBuffer) else { pending.signal(); return }
+        DispatchQueue.main.async { [weak self, weak stream, pending] in
+            defer { pending.signal() }
+            guard let self, let stream, self.stream === stream else { return }
+            self.firstFrameDue = nil
+            if self.observe && !grid.luma.isEmpty {
+                grid.luma.withUnsafeBufferPointer { miaostep_screen_grid(self.bounds, $0.baseAddress, $0.count) }
+            }
+            if self.light && !grid.colors.isEmpty {
+                grid.colors.withUnsafeBufferPointer { miaostep_light_grid(self.bounds, $0.baseAddress, $0.count) }
+            }
+        }
+    }
+}
+
+private struct CaptureFormat: Equatable {
+    let detailed: Bool
+    let hz: UInt8
+
+    func configuration() -> SCStreamConfiguration {
+        let cfg = SCStreamConfiguration()
+        cfg.width = detailed ? 192 : 32
+        cfg.height = detailed ? 108 : 18
+        cfg.preservesAspectRatio = false
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(hz))
+        cfg.queueDepth = 3
+        cfg.pixelFormat = kCVPixelFormatType_32BGRA
+        cfg.showsCursor = false
+        cfg.capturesAudio = false
+        return cfg
+    }
+}
+
+private struct GridRequest {
+    let observe: Bool
+    let light: Bool
+
+    func read(_ sample: CMSampleBuffer) -> (luma: [UInt8], colors: [UInt32])? {
+        guard observe || light, sample.isValid else { return nil }
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+            as? [[SCStreamFrameInfo: Any]],
+           let raw = attachments.first?[.status] as? Int, raw != SCFrameStatus.complete.rawValue {
+            return nil
+        }
+        guard let image = sample.imageBuffer,
               CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_32BGRA,
-              CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else { return }
+              CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(image) else { return }
+        guard let base = CVPixelBufferGetBaseAddress(image) else { return nil }
         let w = CVPixelBufferGetWidth(image), h = CVPixelBufferGetHeight(image)
-        guard w > 0 && h > 0 else { return }
-        firstFrameDue = nil
         let stride = CVPixelBufferGetBytesPerRow(image)
-        // The window server can align output dimensions. Map the buffer
-        // actually delivered to the grid instead of dropping padded frames.
-        var grid = observe ? [UInt8](repeating: 0, count: width * height) : []
+        guard w > 0, h > 0, stride >= w * 4 else { return nil }
+        // A pending resize may finish after gaze turned on. Do not feed a
+        // magnified colour palette to the motion detector as a new screen.
+        let detailed = observe && w >= 96 && h >= 54
+        guard light || detailed else { return nil }
+        let width = detailed ? 96 : 32, height = detailed ? 54 : 18
+        var grid = detailed ? [UInt8](repeating: 0, count: width * height) : []
         var colors = light ? [UInt32](repeating: 0, count: width * height) : []
+        if !detailed && w == width && h == height {
+            // BGRA on little-endian Macs is already 0xAARRGGBB. Skip padding.
+            colors.withUnsafeMutableBytes { dst in
+                for y in 0..<height {
+                    dst.baseAddress!.advanced(by: y*width*4).copyMemory(
+                        from: base.advanced(by: y*stride), byteCount: width*4)
+                }
+            }
+            return (grid, colors)
+        }
         for y in 0..<height {
             let row0 = base.advanced(by: (4*y+1)*h/(4*height) * stride).assumingMemoryBound(to: UInt8.self)
             let row1 = base.advanced(by: (4*y+3)*h/(4*height) * stride).assumingMemoryBound(to: UInt8.self)
@@ -160,15 +265,10 @@ private final class DisplayFeed: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
                 let b = sum(0), g = sum(1), r = sum(2)
                 let i = y * width + x
-                if observe { grid[i] = UInt8((b * 29 + g * 150 + r * 77) >> 10) }
+                if detailed { grid[i] = UInt8((b * 29 + g * 150 + r * 77) >> 10) }
                 if light { colors[i] = UInt32((r >> 2) << 16 | (g >> 2) << 8 | (b >> 2)) }
             }
         }
-        if observe {
-            grid.withUnsafeBufferPointer { miaostep_screen_grid(bounds, $0.baseAddress, $0.count) }
-        }
-        if light {
-            colors.withUnsafeBufferPointer { miaostep_light_grid(bounds, $0.baseAddress, $0.count) }
-        }
+        return (grid, colors)
     }
 }

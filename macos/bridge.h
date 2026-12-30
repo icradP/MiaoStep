@@ -44,7 +44,7 @@ size_t miaostep_hit_boxes(MiaoDisplay *boxes, size_t capacity);
 uint8_t miaostep_screen_mode(float *x, float *y);
 void miaostep_screen_access(uint8_t available);
 void miaostep_screen_grid(MiaoDisplay display, const uint8_t *luma, size_t count);
-uint8_t miaostep_light_wanted(MiaoDisplay display);
+uint8_t miaostep_light_rate(MiaoDisplay display);
 void miaostep_light_grid(MiaoDisplay display, const uint32_t *rgb, size_t count);
 void miaostep_light_remove(MiaoDisplay display, uint8_t unavailable);
 void miaostep_light_stop(void);

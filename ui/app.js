@@ -1241,7 +1241,7 @@
       '小猫、球形鼠标、桌面玩具和动作特效一起受光。', renderCurrentPage);
     const source = segmentedRow('ambient_auto', '光色来源',
       [['跟随屏幕', true], ['固定光色', false]],
-      '自动取色时，每个物体都按自己周围的颜色受光。', renderCurrentPage);
+      '小猫和每个球各自取色，画面静止时会降低采样频率。', renderCurrentPage);
     const power = sliderRow('ambient_strength', '环境光强度', 0, 100, 1, '%',
       {integer:true, onCommit:() => draw()});
     const automatic = state.settings.ambient_auto;
@@ -1300,7 +1300,8 @@
       const s=state.settings;
       const live=s.ambient_enabled && automatic && s.ambient_strength>0;
       try {
-        if(live) status=await rpc('lighting_status');
+        const reading = live ? await rpc('lighting_status') : null;
+        status = reading?.phase ?? reading;
         if(!canvas.isConnected) return;
         const sampled=live && status==='active';
         const usingColor=!original && s.ambient_strength>0;
@@ -1310,7 +1311,7 @@
         compare.setAttribute('aria-pressed',String(original));
         badge.textContent=!usingColor?'原色':!s.ambient_enabled?'仅预览':sampled?'实时取色':automatic?'备用光色':'固定光色';
         const why=!s.ambient_enabled?'当前只在这里预览。':!s.ambient_strength?'强度为零，当前显示原色。':
-          !s.pet_visible?'小猫已隐藏，屏幕取色暂停。':sampled?'正在按物体位置取色。':
+          !s.pet_visible?'小猫已隐藏，屏幕取色暂停。':sampled?'正在按位置取色，同一显示器共享采样。':
           status==='permission'?'未获屏幕录制权限，正在使用备用光色。':
           status==='unavailable'?'屏幕暂不可用，正在使用备用光色。':'等待桌面取色，暂用备用光色。';
         note.textContent=automatic
@@ -1318,7 +1319,8 @@
           : '使用同一种光色照亮所有角色和球，不需要为打光读取屏幕。';
         const query=new URLSearchParams({index:activeSkinIndex(),color:s.ambient_color.slice(1),
           power:original?0:s.ambient_strength,live:sampled?1:0,rev:state.skinRev});
-        if (!sampled && previous===String(query)) return;
+        if (sampled && !original) query.set('light', reading.revision);
+        if (previous===String(query)) return;
         const data=await fetchRgba('/api/lighting?'+query);
         if(canvas.isConnected && !pending) {
           canvas.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(data),800,200),0,0);

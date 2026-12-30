@@ -6,19 +6,36 @@ use crate::{
     pose::{Vec2, Vec3, vec2, vec3},
     settings::Settings,
 };
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::{
+    sync::atomic::{AtomicU8, AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
 
-const W: usize = focus::WIDTH / 3;
-const H: usize = focus::HEIGHT / 3;
+pub(crate) const W: usize = focus::WIDTH / 3;
+pub(crate) const H: usize = focus::HEIGHT / 3;
+pub(crate) const CELLS: usize = W * H;
+const NORMAL_HZ: u8 = 5;
+const ACTIVE_HZ: u8 = 15;
+const QUIET_HZ: u8 = 1;
+const SMOOTH_SECONDS: f32 = 0.14;
+
+static REVISION: AtomicU64 = AtomicU64::new(0);
 static STATUS: AtomicU8 = AtomicU8::new(0);
 // The panel may reuse the four incident colours at the cat, never the
 // underlying grid. No sample is retained after the display feed stops.
 static LAST: std::sync::Mutex<Option<[u32; 4]>> = std::sync::Mutex::new(None);
 
 fn publish(colors: Option<[u32; 4]>) {
-    if let Ok(mut last) = LAST.lock() {
+    if let Ok(mut last) = LAST.lock()
+        && *last != colors
+    {
         *last = colors;
+        REVISION.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+pub(crate) fn revision() -> u64 {
+    REVISION.load(Ordering::Relaxed)
 }
 
 pub(crate) fn status() -> &'static str {
@@ -50,12 +67,48 @@ fn contains(rect: DisplayRect, p: Vec2) -> bool {
     p.x >= rect.left && p.x < rect.right && p.y >= rect.top && p.y < rect.bottom
 }
 
+struct Probe {
+    point: Vec2,
+    radius: f32,
+    colors: [u32; 4],
+}
+
 struct Palette {
     rect: DisplayRect,
     colors: Box<[Vec3]>,
+    activity: Instant,
+    burst: Option<Instant>,
+    points: Vec<Vec2>,
+    probes: Vec<Option<Probe>>,
 }
 
 impl Palette {
+    // Cadence belongs to the occupied display, not to each toy. A moving
+    // object samples the cached palette at render speed even at 1 Hz.
+    fn hz(&mut self, targets: &[Vec2], now: Instant) -> u8 {
+        let points = targets.iter().copied().filter(|&p| contains(self.rect, p));
+        let moved = points.clone().count() != self.points.len()
+            || points
+                .clone()
+                .zip(&self.points)
+                .any(|(p, &old)| (p - old).length_squared() > 4.);
+        if moved {
+            self.points.clear();
+            self.points.extend(points);
+            self.activity = now;
+        }
+        if self
+            .burst
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(800))
+        {
+            ACTIVE_HZ
+        } else if now.saturating_duration_since(self.activity) >= Duration::from_secs(2) {
+            QUIET_HZ
+        } else {
+            NORMAL_HZ
+        }
+    }
+
     fn sample(&self, p: Vec2) -> Vec3 {
         let r = self.rect;
         let x = ((p.x - r.left) * W as f32 / (r.right - r.left) - 0.5).clamp(0., (W - 1) as f32);
@@ -96,10 +149,29 @@ impl Field {
         self.auto && self.targets.iter().any(|&p| contains(display, p))
     }
 
+    pub(crate) fn rate(&mut self, display: DisplayRect) -> u8 {
+        self.rate_at(display, Instant::now())
+    }
+
+    fn rate_at(&mut self, display: DisplayRect, now: Instant) -> u8 {
+        if !self.wants(display) {
+            return 0;
+        }
+        let Some(map) = self.palettes.iter_mut().find(|m| m.rect == display) else {
+            return NORMAL_HZ;
+        };
+        map.hz(&self.targets, now)
+    }
+
     #[cfg(windows)]
     pub(crate) fn retain_occupied(&mut self) {
+        let previous = self.palettes.len();
         self.palettes
             .retain(|map| self.targets.iter().any(|&p| contains(map.rect, p)));
+        if previous > 0 && self.palettes.is_empty() {
+            publish(None);
+            STATUS.store(1, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn clear(&mut self) {
@@ -122,37 +194,68 @@ impl Field {
         }
     }
 
-    /// Both platform samplers supply the same 96×54 RGB grid. Reduce each
-    /// 3×3 block before retaining it so small text and moving edges average out.
+    /// Light-only frames are already 32×18. If gaze needs more detail we
+    /// use its existing grid and pool each 3×3 block. Never read twice.
     pub(crate) fn update(&mut self, display: DisplayRect, pixels: &[u32]) {
-        if pixels.len() != focus::CELLS || !self.wants(display) {
+        self.update_at(display, pixels, Instant::now());
+    }
+
+    fn update_at(&mut self, display: DisplayRect, pixels: &[u32], now: Instant) {
+        if !matches!(pixels.len(), CELLS | focus::CELLS) || !self.wants(display) {
             return;
         }
-        let idx = self
-            .palettes
-            .iter()
-            .position(|m| m.rect == display)
-            .unwrap_or_else(|| {
-                if self.palettes.len() >= 16 {
-                    self.palettes.remove(0);
-                }
-                self.palettes.push(Palette {
-                    rect: display,
-                    colors: vec![Vec3::ZERO; W * H].into_boxed_slice(),
-                });
-                self.palettes.len() - 1
-            });
-        let palette = &mut self.palettes[idx];
-        for (i, color) in palette.colors.iter_mut().enumerate() {
-            let start = (i / W) * 3 * focus::WIDTH + (i % W) * 3;
-            let mut sum = Vec3::ZERO;
-            for y in 0..3 {
-                let base = start + y * focus::WIDTH;
-                for &pixel in &pixels[base..base + 3] {
-                    sum += rgb(pixel);
-                }
+        let existing = self.palettes.iter().position(|m| m.rect == display);
+        let idx = existing.unwrap_or_else(|| {
+            if self.palettes.len() >= 16 {
+                self.palettes.remove(0);
             }
-            *color = sum / 9.;
+            self.palettes.push(Palette {
+                rect: display,
+                colors: vec![Vec3::ZERO; CELLS].into_boxed_slice(),
+                activity: now,
+                burst: None,
+                probes: Vec::new(),
+                points: self
+                    .targets
+                    .iter()
+                    .copied()
+                    .filter(|&p| contains(display, p))
+                    .collect(),
+            });
+            self.palettes.len() - 1
+        });
+        let map = &mut self.palettes[idx];
+        let mut moving = 0;
+        let mut changed = false;
+        for (i, old) in map.colors.iter_mut().enumerate() {
+            let next = if pixels.len() == CELLS {
+                rgb(pixels[i])
+            } else {
+                let start = (i / W) * 3 * focus::WIDTH + (i % W) * 3;
+                let mut sum = Vec3::ZERO;
+                for y in 0..3 {
+                    let base = start + y * focus::WIDTH;
+                    for &p in &pixels[base..base + 3] {
+                        sum += rgb(p);
+                    }
+                }
+                sum / 9.
+            };
+            // Ignore rounding noise without losing slow fades. Compare to
+            // the retained sample, not to an already rounded screen delta.
+            let delta = (next - *old).length_squared();
+            if existing.is_none() || delta > 0.00015 {
+                *old = next;
+                changed = true;
+                moving += usize::from(delta > 0.006);
+            }
+        }
+        if changed {
+            map.probes.clear();
+            map.activity = now;
+        }
+        if existing.is_some() && moving >= CELLS / 32 {
+            map.burst = Some(now);
         }
         STATUS.store(2, Ordering::Relaxed);
     }
@@ -162,11 +265,23 @@ impl Field {
         if !self.auto {
             return fallback;
         }
+        let slot = self.targets.len();
         self.targets.push(p);
-        let Some(map) = self.palettes.iter().find(|m| contains(m.rect, p)) else {
+        let Some(map) = self.palettes.iter_mut().find(|m| contains(m.rect, p)) else {
             return fallback;
         };
         let r = spread.clamp(36., 150.);
+        // Static objects can reuse their directional samples. A slot may
+        // change owner, so neither a position nor a radius is implicit.
+        if let Some(Some(probe)) = map.probes.get(slot)
+            && p == probe.point
+            && r == probe.radius
+        {
+            return Light {
+                colors: probe.colors,
+                ..fallback
+            };
+        }
         // Four broad, world-aligned lobes. An object between two windows
         // receives a different reflection on either side as it turns.
         let center = map.sample(p);
@@ -175,6 +290,14 @@ impl Field {
             let local = map.sample(p + d) * 0.5
                 + (map.sample(p + d + cross) + map.sample(p + d - cross)) * 0.25;
             pack(center.lerp(local, 0.78))
+        });
+        if map.probes.len() <= slot {
+            map.probes.resize_with(slot + 1, || None);
+        }
+        map.probes[slot] = Some(Probe {
+            point: p,
+            radius: r,
+            colors,
         });
         Light { colors, ..fallback }
     }
@@ -213,6 +336,14 @@ impl Light {
         }
     }
 
+    // Live sliders can be ahead of a debounced settings write.
+    pub(crate) fn with_strength(self, power: u8) -> Self {
+        Self {
+            power: power.min(100),
+            ..self
+        }
+    }
+
     pub(crate) fn active(self) -> bool {
         self.power != 0
     }
@@ -221,7 +352,7 @@ impl Light {
         if !self.active() || !goal.active() || self == goal {
             return goal;
         }
-        let t = 1. - (-10. * dt.clamp(0.001, 0.25)).exp();
+        let t = 1. - (-dt.clamp(0.001, 0.25) / SMOOTH_SECONDS).exp();
         let colors = std::array::from_fn(|i| {
             let a = self.colors[i].to_be_bytes();
             let b = goal.colors[i].to_be_bytes();
@@ -388,6 +519,136 @@ mod tests {
             ambient_enabled: true,
             ambient_strength: 90,
             ..Settings::desktop()
+        }
+    }
+
+    #[test]
+    fn light_only_grid_and_shared_gaze_samples_agree_across_a_monitor_seam() {
+        let cfg = lit();
+        let mut field = Field::default();
+        let left = DisplayRect {
+            left: -960.,
+            top: 0.,
+            right: 0.,
+            bottom: 540.,
+        };
+        let right = DisplayRect {
+            left: 0.,
+            top: 0.,
+            right: 960.,
+            bottom: 540.,
+        };
+        field.begin(&cfg, true);
+        let a = vec2(-608., 245.);
+        let b = vec2(352., 245.);
+        field.at(&cfg, a, 75.);
+        field.at(&cfg, b, 75.);
+        let small: Vec<_> = (0..CELLS).map(|i| (i as u32 * 16491) & 0xffffff).collect();
+        let detailed: Vec<_> = (0..focus::CELLS)
+            .map(|i| small[(i / focus::WIDTH / 3) * W + (i % focus::WIDTH) / 3])
+            .collect();
+        field.update(left, &small);
+        field.update(right, &detailed);
+        assert_eq!(field.at(&cfg, a, 75.), field.at(&cfg, b, 75.));
+        let before = field.at(&cfg, b, 75.);
+        field.update(right, &small[..CELLS - 1]);
+        assert_eq!(field.at(&cfg, b, 75.), before);
+        // 24 objects must still share just the two occupied palettes.
+        for x in 0..24 {
+            field.at(&cfg, vec2(x as f32 * 31., 150.), 53.);
+        }
+        assert_eq!(field.palettes.len(), 2);
+    }
+
+    #[test]
+    fn a_stationary_ball_keeps_its_probe_until_light_or_position_changes() {
+        let display = DisplayRect {
+            left: 0.,
+            top: 0.,
+            right: 1600.,
+            bottom: 900.,
+        };
+        let mut cfg = lit();
+        let mut field = Field::default();
+        let p = vec2(100., 290.);
+        field.begin(&cfg, true);
+        field.at(&cfg, p, 60.);
+        let mut grid = vec![0x0033ffaa; CELLS];
+        field.update(display, &grid);
+        field.begin(&cfg, true);
+        let first = field.at(&cfg, p, 60.);
+        assert!(field.palettes[0].probes[0].is_some());
+        field.update(display, &grid);
+        assert!(field.palettes[0].probes[0].is_some());
+        field.begin(&cfg, true);
+        assert_eq!(first, field.at(&cfg, p, 60.));
+        for row in grid.chunks_mut(W) {
+            row[..W / 2].fill(0xe93010);
+        }
+        field.update(display, &grid);
+        assert!(field.palettes[0].probes.is_empty());
+        field.begin(&cfg, true);
+        assert_ne!(first, field.at(&cfg, p, 60.));
+        field.begin(&cfg, true);
+        assert_eq!(first, field.at(&cfg, vec2(1200., 290.), 60.));
+        cfg.ambient_strength = 10;
+        field.begin(&cfg, true);
+        assert_eq!(field.at(&cfg, vec2(1200., 290.), 60.).power, 10);
+    }
+
+    #[test]
+    fn sampling_only_speeds_up_on_the_display_with_activity() {
+        let cfg = lit();
+        let mut field = Field::default();
+        let t = Instant::now();
+        let main = DisplayRect {
+            left: 0.,
+            top: 0.,
+            right: 1024.,
+            bottom: 768.,
+        };
+        let other = DisplayRect {
+            left: -1600.,
+            top: -720.,
+            right: 0.,
+            bottom: 100.,
+        };
+        let t1 = t + Duration::from_secs(3);
+        let base = vec![0x00102030; CELLS];
+        field.begin(&cfg, true);
+        assert_eq!(field.rate_at(main, t), 0);
+        for point in [vec2(290., 420.), vec2(-480., -230.)] {
+            field.at(&cfg, point, 65.);
+        }
+        for area in [main, other] {
+            assert_eq!(field.rate_at(area, t), 5);
+            field.update_at(area, &base, t);
+            field.update_at(area, &vec![0xff102031; CELLS], t1);
+            assert_eq!(field.rate_at(area, t1), 1);
+        }
+        field.targets[0].x += 30.;
+        assert_eq!(field.rate_at(main, t1), 5);
+        assert_eq!(field.rate_at(other, t1), 1);
+        field.update_at(main, &vec![0xff9966; CELLS], t1);
+        assert_eq!(field.rate_at(main, t1), 15);
+        assert_eq!(field.rate_at(main, t1 + Duration::from_secs(1)), 5);
+        assert_eq!(field.rate_at(other, t1 + Duration::from_secs(1)), 1);
+        assert_eq!(field.rate_at(main, t1 + Duration::from_secs(3)), 1);
+        field.clear();
+        assert_eq!(field.rate_at(main, t1), 0);
+        assert!(field.palettes.is_empty());
+    }
+
+    #[test]
+    fn smoothing_uses_elapsed_time_instead_of_sample_or_render_count() {
+        let goal = Light::color(0xffffff, 90);
+        for fps in [30, 60, 120] {
+            let mut light = Light::color(0, 90);
+            for _ in 0..fps / 5 {
+                light = light.ease(goal, 1. / fps as f32);
+            }
+            let target = 255. * (1. - (-0.2 / SMOOTH_SECONDS).exp());
+            assert!(((light.colors[0] & 255) as f32 - target).abs() < 5.);
         }
     }
 

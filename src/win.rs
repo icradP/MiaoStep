@@ -2180,7 +2180,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
         }
         let result = (|| -> Result<(), String> {
             let mut engine = desktop::live();
-            let mut next_glance = Instant::now();
+            let mut sampler = focus::Sampler::default();
             crate::updates::start(|_| UPDATE_NOTICE.store(true, std::sync::atomic::Ordering::Release));
             let mut frames = CursorFrames::default();
             let mut coordinate_dpi = 0;
@@ -2478,6 +2478,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
                     paused || fullscreen || trial || GetWindowLongPtrW(h, GWLP_USERDATA) != 0;
                 let sample = (!suspended).then(cursor_sample).flatten();
                 let Some(info) = sample.filter(visible_cursor) else {
+                    sampler.pause();
                     engine.lighting.clear();
                     pet.hide();
                     if suspended {
@@ -2602,12 +2603,8 @@ pub fn run(smoke: bool) -> Result<(), String> {
                 if engine.check_screen_access() {
                     engine.focus.access(true);
                 }
-                if frame.pixels != 0
-                    && now >= next_glance
-                    && (engine.focus.wanted().is_some() || !engine.lighting.targets.is_empty())
-                {
-                    next_glance = now + Duration::from_millis(200);
-                    focus::observe(&mut engine, input.scale);
+                if frame.pixels != 0 {
+                    sampler.poll(&mut engine, input.scale, now);
                 }
                 engine.focus.report();
                 if frame.pixels != 0

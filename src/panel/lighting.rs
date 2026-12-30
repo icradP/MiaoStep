@@ -31,7 +31,7 @@ pub(super) fn preview(cat: &Cat, cfg: &Settings, query: &str) -> Option<Vec<u8>>
     let light = if strength == 0 {
         Light::default()
     } else if query_param(query, "live") == Some("1") && cfg.ambient_screen() {
-        Light::preview(cfg)
+        Light::preview(cfg).with_strength(strength)
     } else {
         Light::color(color, strength)
     };

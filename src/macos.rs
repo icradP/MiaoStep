@@ -393,8 +393,8 @@ pub(crate) unsafe extern "C" fn miaostep_screen_grid(
 }
 
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn miaostep_light_wanted(display: DisplayRect) -> u8 {
-    STATE.with_borrow(|st| st.pet.lighting.wants(display) as u8)
+pub(crate) extern "C" fn miaostep_light_rate(display: DisplayRect) -> u8 {
+    STATE.with_borrow_mut(|st| st.pet.lighting.rate(display))
 }
 
 #[unsafe(no_mangle)]
@@ -403,7 +403,7 @@ pub(crate) unsafe extern "C" fn miaostep_light_grid(
     rgb: *const u32,
     count: usize,
 ) {
-    if rgb.is_null() || count != crate::desktop::focus::CELLS {
+    if rgb.is_null() || !matches!(count, crate::desktop::light::CELLS | crate::desktop::focus::CELLS) {
         return;
     }
     let _ = catch_unwind(|| {
