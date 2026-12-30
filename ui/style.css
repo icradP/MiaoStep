@@ -122,7 +122,14 @@ button:focus-visible, [role=button]:focus-visible, input[type=range]:focus-visib
   border-radius:clamp(32px,4vw,54px);
   overflow:hidden;
 }
-.is-macos .shell { padding-top:16px; }
+/* AppKit clips the entire window. Keep the inset, without drawing a second
+   rounded frame underneath the traffic lights or along the bottom edge. */
+.is-macos body { background:var(--ground); }
+.is-macos .shell {
+  padding-top:16px;
+  border-color:transparent;
+  border-radius:0;
+}
 .app-head,.top-actions,.brand,.round-tool,.head-pill,.icon-btn,.main-tabs,.stage-actions button {
   display:flex;
   align-items:center;
