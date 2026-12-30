@@ -1831,6 +1831,8 @@ input[type=range]::-moz-range-thumb {border-color:#d8a331;background:#fffcf4;}
 .light-hex {font:12px ui-monospace,monospace;}
 .light-info {padding-inline:3px;font-size:13px;}
 .light-info .btn {white-space:nowrap;}
+.screen-access {display:flex;align-items:center;gap:12px;flex-wrap:wrap;justify-content:flex-end;}
+.screen-access button {white-space:nowrap;}
 @container (max-width:620px) {
   .light-page .light-row {align-items:flex-start;flex-direction:column;}
   .light-palette {gap:8px;justify-content:flex-start;}

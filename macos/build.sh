@@ -3,11 +3,49 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Opt in per checkout, never store an Apple ID or certificate in the tree.
+# A distribution build always uses a separate output and signing policy.
+universal=false
+mode=""
+for arg in "$@"; do
+    case "$arg" in
+        --universal) universal=true ;;
+        --development|--distribution)
+            if [[ -n "$mode" ]]; then echo "Choose one signing mode." >&2; exit 2; fi
+            mode="$arg" ;;
+        *) echo "usage: $0 [--universal] [--development|--distribution]" >&2; exit 2 ;;
+    esac
+done
+if [[ -z "$mode" && -e .git ]]; then
+    if [[ "$(git config --local --bool --get miaostep.developmentSigning || true)" == true ]]; then
+        mode=--development
+    fi
+fi
+
+output=dist
+identity=-
+if [[ "$mode" == --development ]]; then
+    # Fail closed when a renewal or an additional certificate makes the
+    # choice ambiguous. Falling back to ad hoc would lose the TCC identity.
+    identity="$(security find-identity -v -p codesigning |
+        awk -v key="${MIAOSTEP_DEVELOPMENT_IDENTITY:-}" '/"Apple Development:/ && (key=="" || toupper(key)==$2) {print $2}')"
+    if [[ ! "$identity" =~ ^[[:xdigit:]]{40}$ ]]; then
+        echo 'Select one valid Apple Development certificate with MIAOSTEP_DEVELOPMENT_IDENTITY.' >&2
+        exit 1
+    fi
+elif [[ "$mode" == --distribution ]]; then
+    output=dist/distribution
+    if [[ -n "${MIAOSTEP_DISTRIBUTION_IDENTITY:-}" ]]; then
+        identity="$(security find-identity -v -p codesigning |
+            awk -v key="$MIAOSTEP_DISTRIBUTION_IDENTITY" '/"Developer ID Application:/ && toupper(key)==$2 {print $2}')"
+        if [[ ! "$identity" =~ ^[[:xdigit:]]{40}$ ]]; then
+            echo 'MIAOSTEP_DISTRIBUTION_IDENTITY must identify a valid Developer ID Application certificate.' >&2
+            exit 1
+        fi
+    fi
+fi
+
 # Keep caches and both architecture builds isolated from the source tree.
-case "${1:-}" in
-    ""|--universal) ;;
-    *) echo "usage: $0 [--universal]" >&2; exit 2 ;;
-esac
 root="${MIAOSTEP_BUILD_ROOT:-${TMPDIR:-$(getconf DARWIN_USER_TEMP_DIR)}}"
 mkdir -p "$root"
 root="$(cd "$root" && pwd -P)"
@@ -40,7 +78,7 @@ export CARGO_ENCODED_RUSTFLAGS="$flags"
 app="$scratch/MiaoStep.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/cats"
 exe="$app/Contents/MacOS/MiaoStep"
-if [[ "${1:-}" == --universal ]]; then
+if [[ "$universal" == true ]]; then
     for triple in aarch64-apple-darwin x86_64-apple-darwin; do
         cargo build --release --locked --features macos-app --target "$triple"
     done
@@ -59,21 +97,30 @@ for key in CFBundleVersion CFBundleShortVersionString; do
     /usr/bin/plutil -replace "$key" -string "$version" "$app/Contents/Info.plist"
 done
 sips -s format icns cat.ico --out "$app/Contents/Resources/MiaoStep.icns" >/dev/null
-codesign --force --sign - "$app"
-codesign --verify --strict "$app"
+if [[ "$mode" == --distribution && "$identity" != - ]]; then
+    codesign --force --sign "$identity" --options runtime --timestamp "$app"
+else
+    codesign --force --sign "$identity" --timestamp=none "$app"
+fi
+codesign --verify --strict --all-architectures "$app"
+if [[ "$mode" == --development ]]; then
+    # This check also prevents a team-less local build on a misconfigured Mac.
+    codesign --verify --strict --all-architectures \
+        -R='identifier "app.miaostep.desktop" and anchor apple generic and certificate leaf[subject.OU] exists' "$app"
+fi
 
 # Stage the signed app beside the destination. Replacing it must not
 # discard existing Windows packages or any other files under dist.
-mkdir -p dist
-stage="$(mktemp -d dist/.package.XXXXXX)"
+mkdir -p "$output"
+stage="$(mktemp -d "$output/.package.XXXXXX")"
 ditto "$app" "$stage/MiaoStep.app"
 codesign --verify --strict "$stage/MiaoStep.app"
-if [[ -e dist/MiaoStep.app ]]; then
-    mv dist/MiaoStep.app "$stage/previous.app"
+if [[ -e "$output/MiaoStep.app" ]]; then
+    mv "$output/MiaoStep.app" "$stage/previous.app"
 fi
-if ! mv "$stage/MiaoStep.app" dist/MiaoStep.app; then
-    if [[ -d "$stage/previous.app" ]]; then mv "$stage/previous.app" dist/MiaoStep.app; fi
+if ! mv "$stage/MiaoStep.app" "$output/MiaoStep.app"; then
+    if [[ -d "$stage/previous.app" ]]; then mv "$stage/previous.app" "$output/MiaoStep.app"; fi
     exit 1
 fi
 rm -r "$stage"
-echo "$PWD/dist/MiaoStep.app"
+echo "$PWD/$output/MiaoStep.app"

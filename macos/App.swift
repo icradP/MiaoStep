@@ -331,6 +331,11 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
         previousCursor = nil
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        focus.retryUnavailable()
+        input.activity = true
+    }
+
     func applicationWillResignActive(_ notification: Notification) { releaseCursor() }
     func applicationWillTerminate(_ notification: Notification) {
         focus.stop()

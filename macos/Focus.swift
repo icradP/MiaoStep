@@ -15,6 +15,13 @@ final class ScreenFocus {
         miaostep_light_stop()
     }
 
+    // Returning from Privacy & Security should not keep a failed display
+    // in backoff. Leave any running capture and its colour history intact.
+    func retryUnavailable() {
+        nextScan = 0
+        for feed in feeds.values { feed.retryUnavailable() }
+    }
+
     func update(_ screens: [NSScreen], now: TimeInterval) {
         guard now >= nextScan else { return }
         nextScan = now + 0.10
@@ -59,6 +66,10 @@ private final class DisplayFeed: NSObject, SCStreamOutput, SCStreamDelegate {
     private var generation = 0
     private var retryAt: TimeInterval = 0
     private var firstFrameDue: TimeInterval?
+
+    func retryUnavailable() {
+        if display == nil { retryAt = 0 }
+    }
 
     func stop() {
         if light { miaostep_light_remove(bounds, 0) }

@@ -59,35 +59,41 @@ private final class MiaoRpcHandler: NSObject, WKScriptMessageHandlerWithReply {
             replyHandler(#"{"ok":false,"error":"请求格式错误"}"#, nil)
             return
         }
-        if let data = payload.data(using: .utf8),
+        if message.frameInfo.isMainFrame, let data = payload.data(using: .utf8),
            let request = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let cmd = request["cmd"] as? String,
-           cmd == "screen_access" || cmd == "lighting_status" || (cmd == "pick_fence" || cmd == "fence_screens") && message.frameInfo.isMainFrame
-        {
-            if cmd == "fence_screens" {
+           let cmd = request["cmd"] as? String {
+            switch cmd {
+            case "fence_screens":
                 let screens = NSScreen.screens.compactMap { $0.fencePart($0.frame) }
                 replyHandler(["ok": true, "data": screens] as [String: Any], nil)
                 return
-            }
-            if cmd == "pick_fence" {
+            case "pick_fence":
                 FencePicker.begin(from: message.webView?.window, reply: replyHandler)
                 return
-            }
-            if cmd == "lighting_status" {
-                // A follower hides over the settings window. Its stream may
-                // be paused, but we can still report a missing permission.
+            case "lighting_status", "screen_status":
+                // A stream timeout, a disconnected display and a denied
+                // privacy check all look like missing frames to Rust.
+                // Only the permission check in the running app can
+                // distinguish a missing grant from a temporary failure.
                 if !CGPreflightScreenCaptureAccess() {
                     replyHandler(#"{"ok":true,"data":"permission"}"#, nil)
                     return
                 }
-            } else {
-                // Only a deliberate press in Settings can request permission.
-                let granted = CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()
+            case "show_current_app":
+                NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+                replyHandler(#"{"ok":true,"data":true}"#, nil)
+                return
+            case "screen_access":
+                // Never request from a timer or when opening a settings page.
+                if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
+                let granted = CGPreflightScreenCaptureAccess()
                 if !granted, let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
                     NSWorkspace.shared.open(url)
                 }
                 replyHandler(granted ? #"{"ok":true,"data":true}"# : #"{"ok":true,"data":false}"#, nil)
                 return
+            default:
+                break
             }
         }
         let outPtr = payload.withCString { miaostep_panel_rpc($0) }

@@ -852,11 +852,14 @@
     } catch (e) { toast(e.message); }
   }
   window.addEventListener('miaostep-controls', syncDesktop);
+  const screenPermissionHint='macOS 尚未允许当前版本录屏。如果开关已打开，先退出并重开喵步。仍无效时，在系统设置中移除旧条目，再添加当前应用。';
   async function refreshScreenStatus() {
     const el=document.getElementById('screen-status');
     if (!el || document.hidden || !state.settings) return;
+    const reveal=el.closest('.section-block')?.querySelector('.reveal-app');
     const s=state.settings;
     if (!s.screen_gaze || !s.gaze_enabled || !s.actions_enabled || !s.pet_visible || s.follow_enabled) {
+      if(reveal) reveal.hidden=true;
       el.textContent = s.follow_enabled ? '暂停跟随后可以观察画面'
         : !s.pet_visible ? '先显示小猫，才能观察画面'
         : !s.actions_enabled ? '请在「动作开关」开启桌面动作'
@@ -866,8 +869,10 @@
     }
     try {
       const status=await rpc('screen_status');
+      if(reveal) reveal.hidden=status!=='permission';
       el.textContent = ({
-        unavailable: state.platform==='macos' ? '屏幕不可用，停稳后看球或鼠标。请检查屏幕录制权限。' : '屏幕不可用，停稳后看球或鼠标。',
+        permission:screenPermissionHint,
+        unavailable:state.platform==='macos'?'已获录屏权限，暂时读不到画面，正在重试。':'屏幕不可用，停稳后看球或鼠标。',
         starting:'正在读取画面变化',
         observing:'正在观察，等待画面变化',
         tracking:'正在追踪' + (s.focus_nearest ? '离猫最近的区域' : '变化最大的区域'),
@@ -875,7 +880,7 @@
     } catch { el.textContent='暂时无法获取观察状态'; }
   }
   setInterval(refreshScreenStatus, 900);
-  window.addEventListener('focus', () => { updateAppearance(); syncDesktop(); });
+  window.addEventListener('focus', () => { updateAppearance(); syncDesktop(); refreshScreenStatus(); });
   setInterval(() => {
     if (!document.hidden && document.hasFocus() && state.platform === 'windows') syncDesktop();
   }, 1200);
@@ -1224,15 +1229,25 @@
   }
 
   function screenAccessButton() {
-    return state.platform === 'macos' ? h('button', {
+    if(state.platform!=='macos') return null;
+    const reveal=h('button',{
+      type:'button',class:'link-btn reveal-app',hidden:true,
+      onClick:async()=>{
+        try { await rpc('show_current_app'); } catch(e) { toast(e.message); }
+      },
+    },'定位当前应用');
+    const permission=h('button', {
       type: 'button', class: 'btn btn-quiet btn-sm',
       onClick: async () => {
         try {
           const allowed = await rpc('screen_access');
-          toast(allowed ? '已允许读取屏幕' : '授权后请按系统提示重新打开喵步。');
+          reveal.hidden=allowed;
+          toast(allowed ? '当前版本已获录屏权限' : '请在系统设置中允许当前版本录屏，再重新打开喵步。');
+          refreshScreenStatus();
         } catch (e) { toast(e.message); }
       },
-    }, '屏幕录制权限') : null;
+    }, '屏幕录制权限');
+    return h('div',{class:'screen-access'},reveal,permission);
   }
 
   // The lighting sample uses the same model and ball shaders as the desktop.
@@ -1304,6 +1319,7 @@
         const reading = live ? await rpc('lighting_status') : null;
         status = reading?.phase ?? reading;
         if(!canvas.isConnected) return;
+        if(permission) permission.querySelector('.reveal-app').hidden=status!=='permission' || !s.pet_visible;
         const sampled=live && status==='active';
         const usingColor=!original && s.ambient_strength>0;
         preview.style.setProperty('--light-color',sampled?'#c2cbe3':s.ambient_color);
@@ -1313,8 +1329,8 @@
         badge.textContent=!usingColor?'原色':!s.ambient_enabled?'仅预览':sampled?'实时取色':automatic?'备用光色':'固定光色';
         const why=!s.ambient_enabled?'当前只在这里预览。':!s.ambient_strength?'强度为零，当前显示原色。':
           !s.pet_visible?'小猫已隐藏，屏幕取色暂停。':sampled?'正在按位置取色，同一显示器共享采样。':
-          status==='permission'?'未获屏幕录制权限，正在使用备用光色。':
-          status==='unavailable'?'屏幕暂不可用，正在使用备用光色。':'等待桌面取色，暂用备用光色。';
+          status==='permission'?'暂用备用光色。'+screenPermissionHint:
+          status==='unavailable'?(state.platform==='macos'?'已获录屏权限，暂时读不到画面，正在重试。':'屏幕暂不可用，正在使用备用光色。'):'等待桌面取色，暂用备用光色。';
         note.textContent=automatic
           ? why+'开启后在本机低分辨率取色，不保存、不上传画面。'
           : '使用同一种光色照亮所有角色和球，不需要为打光读取屏幕。';
