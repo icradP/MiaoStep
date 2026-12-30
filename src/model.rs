@@ -321,10 +321,17 @@ impl Renderer {
     pub(crate) fn contact_fill(&self, index: usize, size: usize) -> Option<u32> {
         let pixel = self.buf.contact_fill(index, size)?;
         Some(if self.ambient.active() {
-            self.ambient.shader().shade(
-                pixel,
-                self.buf.light_normal(index % size, index / size, size),
-            )
+            let shader = self.ambient.shader();
+            let x = index % size;
+            let y = index / size;
+            if let Some(pt) = self.buf.light_surface(x, y, size) {
+                shader.surface(pixel, pt)
+            } else {
+                shader.shade(
+                    pixel,
+                    crate::desktop::light::radial(x, y, size, size as f32 * 0.35),
+                )
+            }
         } else {
             pixel
         })
@@ -337,7 +344,20 @@ impl Renderer {
         light: crate::desktop::light::Light,
     ) {
         self.ambient = light;
-        light.paint(pixels, side, |x, y| self.buf.light_normal(x, y, side));
+        self.project_light(pixels, side, light);
+    }
+
+    pub(crate) fn project_light(
+        &self,
+        pixels: &mut [u32],
+        side: usize,
+        light: crate::desktop::light::Light,
+    ) {
+        light.project(pixels, side, |x, y| self.buf.light_surface(x, y, side));
+    }
+
+    pub(crate) fn floor_anchor(&self) -> crate::pose::Vec2 {
+        self.buf.floor_anchor()
     }
 
     pub(crate) fn toy_depth(&self, x: usize, y: usize, n: usize, hug: f32) -> f32 {
@@ -522,6 +542,7 @@ impl Renderer {
         // height above a line of text. Follow the chest down into a nap.
         let reduction = zoom.recip() - 1.;
         let shift = V::Y * scale_shift(p, zoom);
+        b.light_plane = (pitch_s, pitch_c, shift.y);
         let pivot = BODY_PIVOT + 3. * (0.5 * p.root_roll).sin().abs();
         let pivot = held.map_or(pivot, |t| t.radius - shift.y / pitch_c.max(0.1));
         // A tucked cat with a large head carries more mass ahead of the

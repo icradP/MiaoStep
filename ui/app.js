@@ -1257,7 +1257,7 @@
       '小猫、球形鼠标、桌面玩具和动作特效一起受光。', renderCurrentPage);
     const source = segmentedRow('ambient_auto', '光色来源',
       [['跟随屏幕', true], ['固定光色', false]],
-      '小猫和每个球各自取色，画面静止时会降低采样频率。', renderCurrentPage);
+      '屏幕像一块发光的地板。小猫和球分别从脚下取色，趴下时下巴更亮，跳起时反光减弱。', renderCurrentPage);
     const power = sliderRow('ambient_strength', '环境光强度', 0, 100, 1, '%',
       {integer:true, onCommit:() => draw()});
     const automatic = state.settings.ambient_auto;
@@ -1333,7 +1333,7 @@
           status==='unavailable'?(state.platform==='macos'?'已获录屏权限，暂时读不到画面，正在重试。':'屏幕暂不可用，正在使用备用光色。'):'等待桌面取色，暂用备用光色。';
         note.textContent=automatic
           ? why+'开启后在本机低分辨率取色，不保存、不上传画面。'
-          : '使用同一种光色照亮所有角色和球，不需要为打光读取屏幕。';
+          : '从地面用同一种光色照亮小猫和球，无需为打光读取屏幕。';
         const query=new URLSearchParams({index:activeSkinIndex(),color:s.ambient_color.slice(1),
           power:original?0:s.ambient_strength,live:sampled?1:0,rev:state.skinRev});
         if (sampled && !original) query.set('light', reading.revision);

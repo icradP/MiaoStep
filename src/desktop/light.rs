@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Local diffuse light for all sprites. Display coordinates and beam widths
+//! Area lighting from the desktop plane. Display coordinates and sample widths
 //! are logical points. Only a coarse palette, never a full screen, is retained.
 use super::{focus, layout::DisplayRect};
 use crate::{
@@ -21,11 +21,11 @@ const SMOOTH_SECONDS: f32 = 0.14;
 
 static REVISION: AtomicU64 = AtomicU64::new(0);
 static STATUS: AtomicU8 = AtomicU8::new(0);
-// The panel may reuse the four incident colours at the cat, never the
+// The panel may reuse the five incident colours at the cat, never the
 // underlying grid. No sample is retained after the display feed stops.
-static LAST: std::sync::Mutex<Option<[u32; 4]>> = std::sync::Mutex::new(None);
+static LAST: std::sync::Mutex<Option<[u32; 5]>> = std::sync::Mutex::new(None);
 
-fn publish(colors: Option<[u32; 4]>) {
+fn publish(colors: Option<[u32; 5]>) {
     if let Ok(mut last) = LAST.lock()
         && *last != colors
     {
@@ -70,7 +70,7 @@ fn contains(rect: DisplayRect, p: Vec2) -> bool {
 struct Probe {
     point: Vec2,
     radius: f32,
-    colors: [u32; 4],
+    colors: [u32; 5],
 }
 
 struct Palette {
@@ -125,7 +125,6 @@ pub(crate) struct Field {
     palettes: Vec<Palette>,
     pub(crate) targets: Vec<Vec2>,
     auto: bool,
-    pub(super) entry: Light,
     #[cfg(windows)]
     pub(crate) marker: Light,
 }
@@ -282,15 +281,20 @@ impl Field {
                 ..fallback
             };
         }
-        // Four broad, world-aligned lobes. An object between two windows
-        // receives a different reflection on either side as it turns.
-        let center = map.sample(p);
-        let colors = [vec2(-r, 0.), vec2(r, 0.), vec2(0., -r), vec2(0., r)].map(|d| {
+        // Integrate over four sectors of the emitting floor plus the
+        // contact patch. Project the desk depth along the shorter axis.
+        let mut colors = [0; 5];
+        let project = |d: Vec2| p + vec2(d.x, d.y * crate::motion::GROUND_Y);
+        for (i, d) in [vec2(-r, 0.), vec2(r, 0.), vec2(0., -r), vec2(0., r)]
+            .into_iter()
+            .enumerate()
+        {
             let cross = vec2(-d.y, d.x) * 0.58;
-            let local = map.sample(p + d) * 0.5
-                + (map.sample(p + d + cross) + map.sample(p + d - cross)) * 0.25;
-            pack(center.lerp(local, 0.78))
-        });
+            let incident = map.sample(project(d)) * 0.5
+                + (map.sample(project(d + cross)) + map.sample(project(d - cross))) * 0.25;
+            colors[i] = pack(incident);
+        }
+        colors[4] = pack(map.sample(p));
         if map.probes.len() <= slot {
             map.probes.resize_with(slot + 1, || None);
         }
@@ -306,7 +310,7 @@ impl Field {
 // Quantized samples let stationary toys skip a redraw after the light settles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Light {
-    colors: [u32; 4],
+    colors: [u32; 5],
     power: u8,
 }
 
@@ -331,7 +335,7 @@ impl Light {
 
     pub(crate) fn color(rgb: u32, power: u8) -> Self {
         Self {
-            colors: [rgb; 4],
+            colors: [rgb; 5],
             power: power.min(100),
         }
     }
@@ -369,20 +373,44 @@ impl Light {
     }
 
     pub(crate) fn shader(self) -> Shader {
-        let [l, r, t, b] = self.colors.map(rgb);
+        let [l, r, t, b, local] = self.colors.map(rgb);
         Shader {
             center: (l + r + t + b) * 0.25,
+            local,
             dx: (r - l) * 0.43,
             dy: (b - t) * 0.43,
             power: self.power as f32 * 0.01,
         }
     }
 
+    pub(crate) fn project(
+        self,
+        pixels: &mut [u32],
+        side: usize,
+        point: impl Fn(usize, usize) -> Option<Surface>,
+    ) {
+        self.apply(pixels, side, |shader, p, x, y| match point(x, y) {
+            Some(surface) => shader.surface(p, surface),
+            None => shader.shade(p, radial(x, y, side, side as f32 * 0.35)),
+        });
+    }
+
     pub(crate) fn paint(
         self,
         pixels: &mut [u32],
         side: usize,
-        normal: impl Fn(usize, usize) -> Vec2,
+        position: impl Fn(usize, usize) -> Vec2,
+    ) {
+        self.apply(pixels, side, |shader, p, x, y| {
+            shader.shade(p, position(x, y))
+        });
+    }
+
+    fn apply(
+        self,
+        pixels: &mut [u32],
+        side: usize,
+        shade: impl Fn(&Shader, u32, usize, usize) -> u32,
     ) {
         if !self.active() || side == 0 {
             return;
@@ -391,10 +419,40 @@ impl Light {
         for (y, row) in pixels.chunks_exact_mut(side).enumerate() {
             for (x, pixel) in row.iter_mut().enumerate() {
                 if *pixel >> 24 != 0 {
-                    *pixel = shader.shade(*pixel, normal(x, y));
+                    *pixel = shade(&shader, *pixel, x, y);
                 }
             }
         }
+    }
+}
+
+/// A point on a visible surface, expressed in the same ground frame as
+/// the feet. Y points up, Z points toward the viewer along the desktop.
+/// Distances use the local size of the rig or the radius of the ball.
+#[derive(Clone, Copy)]
+pub(crate) struct Surface {
+    pub normal: Vec3,
+    pub foot: Vec2,
+    pub height: f32,
+    pub visibility: f32,
+}
+
+impl Surface {
+    pub(crate) fn sphere(xy: Vec2, lift: f32) -> Option<Self> {
+        let d = xy.length_squared();
+        if d > 1.000001 {
+            return None;
+        }
+        let z = (1. - d).max(0.).sqrt();
+        let s = crate::motion::GROUND_Y;
+        let c = crate::motion::GROUND_HEIGHT;
+        let normal = vec3(xy.x, z * s - xy.y * c, z * c + xy.y * s);
+        Some(Self {
+            normal,
+            foot: vec2(normal.x, normal.z),
+            height: 1. + normal.y + lift,
+            visibility: 1.,
+        })
     }
 }
 
@@ -402,42 +460,65 @@ pub(crate) struct Shader {
     center: Vec3,
     dx: Vec3,
     dy: Vec3,
+    local: Vec3,
     power: f32,
 }
 
 impl Shader {
-    /// Diffuse reflection preserves painted markings. A softer grazing
-    /// reflection picks up light on dark fur and at the rim of the sphere.
-    /// Work directly in premultiplied RGB so transparency and hit tests stay exact.
-    pub(crate) fn shade(&self, pixel: u32, normal: Vec2) -> u32 {
+    // A diffuse emitter filling the lower hemisphere contributes
+    // (1 - N.up) / 2 of a cosine-weighted hemisphere. The finite nearby
+    // patch loses influence with height. Its footprint broadens as a paw
+    // rises; the more distant sectors then carry more of the colour.
+    pub(crate) fn surface(&self, pixel: u32, point: Surface) -> u32 {
+        let Surface {
+            normal: n,
+            foot,
+            height,
+            visibility,
+        } = point;
+        let h = height.max(0.);
+        let near = 1. / (1. + h * (0.72 + 0.85 * h));
+        let face = 0.5 * (1. - n.y);
+        let spread = 0.41 + 0.59 * near;
+        let x = (foot.x * 0.64 * spread + n.x * 0.86).clamp(-1., 1.);
+        let z = (foot.y * 0.54 * spread + n.z * 0.76).clamp(-1., 1.);
+        let beam = self.center.lerp(self.local, near * 0.42) + self.dx * x + self.dy * z;
+        let amount = (0.11 + 1.09 * face) * (0.09 + 0.91 * near) * visibility;
+        let reflection = (0.415 + 0.095 * face) * amount;
+        self.tint(pixel, beam, amount, reflection, visibility)
+    }
+
+    // Flat effects, outlines and soft shadows have no surface normal.
+    // Give it some spill, without turning the whole overlay into a sphere.
+    pub(crate) fn shade(&self, pixel: u32, p: Vec2) -> u32 {
+        let v = p / p.length().max(1.);
+        self.tint(
+            pixel,
+            self.center + self.dx * v.x + self.dy * v.y,
+            0.31,
+            0.08,
+            1.,
+        )
+    }
+
+    // Keep premultiplied alpha and every hit-test pixel unchanged.
+    #[inline]
+    fn tint(&self, pixel: u32, beam: Vec3, amount: f32, reflection: f32, visibility: f32) -> u32 {
         let [a, r, g, b] = pixel.to_be_bytes();
-        if a == 0 {
-            return 0;
-        }
-        let norm = normal.length_squared();
-        let n = if norm > 1. {
-            normal / norm.sqrt()
-        } else {
-            normal
-        };
-        let light = self.center + self.dx * n.x + self.dy * n.y;
-        let key = (-0.6 * n.x - 0.8 * n.y).max(0.);
-        let rim = n.length_squared();
-        let bounce = 0.085 + 0.105 * key + 0.155 * rim;
         let channel = |c: u8, l: f32| {
             let l = l.clamp(0., 1.);
             let c = c as f32;
-            let diffuse = c * (0.57 + 0.51 * l + 0.075 * key);
-            let reflected = (a as f32 - c) * l * bounce;
-            (c + self.power * (diffuse + reflected - c))
+            let diffuse = c * (amount * (0.72 * l - 0.61) - 0.13 * (1. - visibility));
+            let reflected = (a as f32 - c) * l * reflection;
+            (c + self.power * (diffuse + reflected))
                 .round()
                 .clamp(0., a as f32) as u8
         };
         u32::from_be_bytes([
             a,
-            channel(r, light.x),
-            channel(g, light.y),
-            channel(b, light.z),
+            channel(r, beam.x),
+            channel(g, beam.y),
+            channel(b, beam.z),
         ])
     }
 }
@@ -455,11 +536,11 @@ impl super::Pet {
         desktop: bool,
     ) -> Light {
         let cfg = &self.scene.motion.settings;
-        self.lighting.begin(cfg, desktop);
         let cursor = vec2(input.x, input.y);
-        let center = cursor + vec2(frame.x, frame.y) + Vec2::splat(input.points * 0.5);
+        let floor =
+            cursor + vec2(frame.x, frame.y) + self.scene.render.floor_anchor() * input.points;
         let goal = if desktop {
-            self.lighting.at(cfg, center, input.points * 0.56)
+            self.lighting.at(cfg, floor, input.points * 0.56)
         } else {
             Light::preview(cfg)
         };
@@ -471,23 +552,12 @@ impl super::Pet {
             .render
             .illuminate(&mut self.pixels, frame.pixels as usize, coat);
         for ball in &mut self.toys.balls {
-            let (position, radius) = ball.circle();
+            let radius = ball.radius;
+            // The visible circle rises on a throw. The point on the
+            // floor that emits light stays directly below the ball.
+            let position = ball.pos + vec2(0., radius * crate::motion::GROUND_HEIGHT);
             let goal = self.lighting.at(cfg, position, radius * 2.5);
             ball.art.illuminate(goal, input.dt, radius * input.scale);
-        }
-        if let Some(portal) = self
-            .portal
-            .as_mut()
-            .or(self.toys.portal.as_mut())
-            .or(self.fence.portal_mut())
-            && let Some((pos, _)) = portal.layer()
-        {
-            let point = cursor + pos + Vec2::splat(input.points * 0.5);
-            let goal = self.lighting.at(cfg, point, input.points * 0.56);
-            self.lighting.entry = self.lighting.entry.ease(goal, input.dt);
-            portal.illuminate_entry(self.lighting.entry);
-        } else {
-            self.lighting.entry = Light::default();
         }
         #[cfg(windows)]
         if desktop {
@@ -502,10 +572,11 @@ impl super::Pet {
             return goal;
         }
         if cfg.yarn() {
+            let radius = cfg.radius(input.points);
             self.lighting.at(
                 cfg,
-                cursor + self.pointer.center,
-                cfg.radius(input.points) * 2.5,
+                cursor + self.pointer.center + vec2(0., radius * crate::motion::GROUND_HEIGHT),
+                radius * 2.5,
             )
         } else {
             Light::default()
@@ -745,5 +816,141 @@ mod tests {
             pointer.illuminate(Light::default(), 1. / 60., r);
             assert!(pointer.displayed() == raw);
         }
+    }
+    #[test]
+    fn light_from_a_flat_floor_favours_low_downward_surfaces_and_falls_off_in_air() {
+        let shader = Light::color(0xffa449, 100).shader();
+        let sample = |up: f32, h: f32, visible: f32| {
+            let surface = Surface {
+                normal: vec3(0., up, (1. - up * up).sqrt()),
+                height: h,
+                foot: Vec2::ZERO,
+                visibility: visible,
+            };
+            shader.surface(0xff101010, surface).to_be_bytes()[1] as i32
+        };
+        let foot = sample(-0.85, 0.12, 1.);
+        assert!(foot > sample(0.85, 0.12, 1.) + 60);
+        assert!(foot > sample(-0.85, 1.3, 1.) + 55);
+        assert!(foot > sample(-0.85, 0.12, 0.6) + 25);
+        assert!(sample(-0.85, 1.3, 1.) > sample(-0.85, 2.1, 1.));
+    }
+
+    #[test]
+    fn a_pose_change_reprojects_the_visible_model_above_the_same_floor() {
+        use crate::{model::Renderer, pose};
+        let cat = crate::cat::parse(include_str!("../../cats/01-Black.json")).unwrap();
+        let n = 190;
+        let draw = |p: pose::Pose, lift: f32| {
+            let mut r = Renderer::new();
+            r.lift = lift;
+            let mut pixels = r.draw(&cat, &p, 0.4, 0., 0., n, true, false);
+            let original = pixels.clone();
+            r.illuminate(&mut pixels, n, Light::color(0x62cfff, 100));
+            let mut gain = 0.;
+            let mut area = 0.;
+            // Compare the same lower face area across poses. The legs
+            // are visible in a sit but largely hidden when loafing.
+            let (hx, hy) = r.head_pos;
+            let mut chin = 0.;
+            let mut count = 0.;
+            for (i, (before, after)) in original.iter().zip(pixels).enumerate() {
+                assert_eq!(*before >> 24, after >> 24);
+                if before >> 24 == 255 && before & 255 < 65 {
+                    let reflected = (after & 255) as f32 - (before & 255) as f32;
+                    gain += reflected;
+                    area += 1.;
+                    if ((i % n) as f32 - hx).abs() < 12.
+                        && (6.0..16.0).contains(&((i / n) as f32 - hy))
+                    {
+                        chin += reflected;
+                        count += 1.;
+                    }
+                }
+            }
+            assert!(area > 600. && count > 45.);
+            (r.floor_anchor(), gain / area, chin / count)
+        };
+        let (foot, stand, _) = draw(pose::stand(), 0.);
+        let (same, lifted, _) = draw(pose::stand(), 29.);
+        assert_eq!(foot, same);
+        let (_, _, sit) = draw(pose::sit(-1.), 0.);
+        let (_, _, loaf) = draw(pose::loaf(-1.), 0.);
+        assert!(stand > lifted * 1.5, "stand {stand}, lifted {lifted}");
+        assert!(loaf > sit * 1.25, "loaf {loaf}, sit {sit}");
+    }
+
+    #[test]
+    fn rolling_changes_the_texture_but_ball_light_follows_the_floor_and_height() {
+        let mut ball = Pointer::default();
+        let model = Design::default().preset(Style::Soccer);
+        ball.set_model(&model);
+        let r = 32.;
+        let light = Light::color(0x38bfff, 100);
+        let draw = |ball: &mut Pointer, lift: f32| {
+            ball.simulate_thread(
+                &model,
+                1. / 60.,
+                vec2(120., 120.),
+                r,
+                lift,
+                Vec2::ZERO,
+                Vec2::splat(300.),
+                &[],
+            );
+            ball.raster_on_floor(&model, r, Some(0.));
+            ball.illuminate(light, 1. / 60., r);
+            let n = ball.side;
+            let mut upper = 0i64;
+            let mut lower = 0i64;
+            for (i, (&a, &b)) in ball.pixels.iter().zip(ball.displayed()).enumerate() {
+                assert_eq!(a >> 24, b >> 24);
+                let normal = radial(i % n, i / n, n, r);
+                if normal.length_squared() < 0.86 && normal.y.abs() > 0.35 {
+                    let diff = a
+                        .to_be_bytes()
+                        .iter()
+                        .zip(b.to_be_bytes())
+                        .map(|(&a, b)| i64::from(a.abs_diff(b)))
+                        .sum::<i64>();
+                    if normal.y < 0. {
+                        upper += diff;
+                    } else {
+                        lower += diff;
+                    }
+                }
+            }
+            assert!(lower > 2 * upper, "{lower} vs {upper}");
+            lower
+        };
+        draw(&mut ball, 0.);
+        ball.roll(vec2(67., -15.), r);
+        let grounded = draw(&mut ball, 0.);
+        let airborne = draw(&mut ball, 72.);
+        assert!(grounded > airborne * 2);
+    }
+
+    #[test]
+    fn opposite_floor_colours_light_opposite_hemispheres() {
+        let sample = |light: Light, x: f32| {
+            let point = Surface::sphere(vec2(x, 0.61), 0.).unwrap();
+            light.shader().surface(0xff222222, point).to_be_bytes()
+        };
+        let warm = 0xff2020;
+        let cool = 0x2020ff;
+        let neutral = 0x585858;
+        let l = Light {
+            colors: [warm, cool, neutral, neutral, neutral],
+            power: 100,
+        };
+        let r = Light {
+            colors: [cool, warm, neutral, neutral, neutral],
+            power: 100,
+        };
+        let left = sample(l, -0.6);
+        let right = sample(l, 0.6);
+        assert_eq!(left, sample(r, 0.6));
+        assert_eq!(right, sample(r, -0.6));
+        assert!(left[1] > left[3] + 25 && right[3] > right[1] + 25);
     }
 }

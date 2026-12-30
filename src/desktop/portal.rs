@@ -90,6 +90,7 @@ impl Gate {
 
 #[derive(Default)]
 struct Layer {
+    light: super::light::Light,
     pos: Vec2,
     pixels: Vec<u32>,
     placement: Placement,
@@ -248,13 +249,6 @@ impl Portal {
             .then_some((self.other.pos, &self.other.pixels))
     }
 
-    pub(super) fn illuminate_entry(&mut self, light: super::light::Light) {
-        let n = self.other.pixels.len().isqrt();
-        light.paint(&mut self.other.pixels, n, |x, y| {
-            super::light::radial(x, y, n, n as f32 * 0.3)
-        });
-    }
-
     fn aperture(&self, exit: bool) -> f32 {
         let t = self.elapsed;
         if exit {
@@ -394,6 +388,7 @@ impl Portal {
         spin: f32,
         input: Input,
         displays: &Layout,
+        lighting: &mut super::light::Field,
         n: usize,
     ) {
         let t = self.elapsed;
@@ -459,6 +454,12 @@ impl Portal {
                 amount,
                 ease(0.18, 0.218, t),
             );
+            // The exit will overwrite the depth buffer. Light the entry
+            // while its own inverted pose and camera are still available.
+            let at = vec2(input.x, input.y) + pos + render.floor_anchor() * input.points;
+            let goal = lighting.at(&scene.motion.settings, at, input.points * 0.56);
+            self.other.light = self.other.light.ease(goal, input.dt);
+            render.project_light(&mut self.other.pixels, n, self.other.light);
             super::appearance::fade(&mut self.other.pixels, scene.motion.settings.pet_opacity);
         }
         render.subpixel = subpixel;

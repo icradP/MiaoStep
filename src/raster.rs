@@ -127,6 +127,8 @@ pub struct Raster {
     pub line: Option<(u32, f32)>,
     pub seam_width: f32,
     pub current_tag: u8,
+    // Camera pitch (sine, cosine) and the skin’s vertical framing offset.
+    pub(crate) light_plane: (f32, f32, f32),
     pub n: usize,
     pub scale: f32,
     ox: f32,
@@ -144,6 +146,7 @@ impl Raster {
             line: None,
             seam_width: 0.90,
             current_tag: 255,
+            light_plane: (crate::motion::GROUND_Y, crate::motion::GROUND_HEIGHT, 0.),
             scale: n as f32 / span,
             ox: n as f32 * 0.5 - 0.5,
             oy: n as f32 * ground / span - 0.5,
@@ -219,36 +222,82 @@ impl Raster {
         (sample.d <= 0.7).then_some(sample.z)
     }
 
-    /// Project the normal from the visible depth buffer, in screen axes.
-    /// Discontinuities between limbs are not slopes of the current surface.
-    pub(crate) fn light_normal(&self, x: usize, y: usize, out: usize) -> crate::pose::Vec2 {
-        use crate::pose::vec2;
+    // Ground position is independent of the head, tail and the current
+    // lift. The same camera compensation that projects the shadow also
+    // maps every visible surface back to its distance from the desk.
+    pub(crate) fn floor_anchor(&self) -> crate::pose::Vec2 {
+        let inv = 1. / (self.n.max(1) as f32);
+        crate::pose::vec2(
+            self.ox + 0.5,
+            self.oy + 0.5 - self.light_plane.2 * self.scale,
+        ) * inv
+    }
+
+    /// Recover the actual front surface of this frame after depth testing,
+    /// including poses where the cat, its head or the camera has rotated.
+    pub(crate) fn light_surface(
+        &self,
+        x: usize,
+        y: usize,
+        out: usize,
+    ) -> Option<crate::desktop::light::Surface> {
         let aa = self.n / out;
         let col = x * aa + aa / 2;
         let row = y * aa + aa / 2;
-        let fallback = || crate::desktop::light::radial(x, y, out, out as f32 * 0.29);
         if aa == 0 || col < aa || row < aa || col + aa >= self.n || row + aa >= self.n {
-            return fallback();
+            return None;
         }
         let i = row * self.n + col;
         let p = self.pixels[i];
-        if p.d > 0. || !p.z.is_finite() {
-            return fallback();
+        if p.d > 0. || p.z <= -999. {
+            return None;
         }
-        let gradient = |j: usize| {
-            let q = self.pixels[j];
-            let slope = (q.z - p.z) * self.scale / aa as f32;
-            if q.d <= 0. && slope.abs() < 4. {
-                slope
-            } else {
-                0.
+        let (s, c, shift) = self.light_plane;
+        let up = (self.oy - row as f32) / self.scale - shift;
+        let h = up * c + s * p.z;
+        // Difference inside the same piece only. At a depth discontinuity
+        // prefer the one-sided derivative to mixing a limb with the chest.
+        let inv_step = self.scale / aa as f32;
+        let slope = |before: usize, after: usize| {
+            let a = self.pixels[before];
+            let b = self.pixels[after];
+            let da = (a.z - p.z) * inv_step;
+            let db = (p.z - b.z) * inv_step;
+            match (a.d <= 0. && da.abs() < 3.7, b.d <= 0. && db.abs() < 3.7) {
+                (true, true) => (da + db) * 0.5,
+                (true, false) => da,
+                (false, true) => db,
+                _ => 0.,
             }
         };
-        let v = vec2(
-            gradient(i - aa) - gradient(i + aa),
-            gradient(i - aa * self.n) - gradient(i + aa * self.n),
-        ) * 0.5;
-        v / (1. + v.length_squared()).sqrt()
+        let nx = slope(i - aa, i + aa);
+        let ny = slope(i - aa * self.n, i + aa * self.n);
+        let inv = (1. + nx * nx + ny * ny).sqrt().recip();
+        let normal = v(nx, s - c * ny, c + s * ny) * inv;
+        let foot = crate::pose::vec2((col as f32 - self.ox) / self.scale, p.z * c - up * s);
+        // A closer surface between this point and the ground screens off
+        // part of the emitter, e.g. a paw tucked under the chin.
+        let reach = (self.scale * 6.).round().max(1.) as usize;
+        let visibility = if row + reach < self.n && col >= reach && col + reach < self.n {
+            let j = i + reach * self.n;
+            let blocked = |at: usize| {
+                let q = self.pixels[at];
+                if q.d > 0. {
+                    0.
+                } else {
+                    smooth((q.z - p.z - 2.) / 13.)
+                }
+            };
+            1. - (0.18 * blocked(j) + 0.11 * (blocked(j - reach) + blocked(j + reach)))
+        } else {
+            1.
+        };
+        Some(crate::desktop::light::Surface {
+            normal,
+            foot: foot * (1. / 43.),
+            height: h / 39.,
+            visibility,
+        })
     }
     pub fn sample_pick(&self, out: usize, ox_px: usize, oy_px: usize) -> Option<(u8, V)> {
         if out == 0 || self.pick_tags.len() != self.n * self.n {

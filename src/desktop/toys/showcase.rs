@@ -181,6 +181,16 @@ pub(crate) fn frame(
         radius * density,
         0.55 / (1. + height / radius),
     );
+    art.simulate_thread(
+        &model,
+        0.,
+        center,
+        radius,
+        height,
+        Vec2::ZERO,
+        Vec2::splat(n as f32),
+        &[],
+    );
     art.raster_on_floor(&model, radius * density, Some(0.));
     let light = crate::desktop::light::Light::preview(cfg);
     light.paint(&mut out, n, |_, _| Vec2::ZERO);

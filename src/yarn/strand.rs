@@ -204,6 +204,33 @@ impl Strand {
         changed
     }
 
+    // Only visible loose wool outside the ball needs a lookup. Keep the
+    // normal perpendicular to the moving strand and use its simulated height.
+    pub(super) fn light_surface(&self, p: Vec2, r: f32) -> Option<crate::desktop::light::Surface> {
+        let w = THICKNESS.max(0.76 / r.max(1.));
+        let mut best = w * w;
+        let mut result = None;
+        let mut a = projected(self.nodes[0], self.lift);
+        for pair in self.nodes.windows(2) {
+            let b = projected(pair[1], self.lift);
+            let d = b - a;
+            let t = ((p - a).dot(d) / d.length_squared().max(1e-6)).clamp(0., 1.);
+            let nearest = p - (a + d * t);
+            let dist = nearest.length_squared();
+            if dist < best {
+                best = dist;
+                let q = pair[0].lerp(pair[1], t);
+                if let Some(mut sample) = crate::desktop::light::Surface::sphere(nearest / w, 0.) {
+                    sample.foot = vec2(q.x, q.y);
+                    sample.height = q.z + w * sample.normal.y;
+                    result = Some(sample);
+                }
+            }
+            a = b;
+        }
+        result
+    }
+
     pub(super) fn paint(&self, buf: &mut [u32], side: usize, center: Vec2, r: f32, model: &Design) {
         let radius = (THICKNESS * r).max(0.76);
         let body = mix(model.base.0, model.thread.0, 0.27);

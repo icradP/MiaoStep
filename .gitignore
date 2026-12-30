@@ -18,6 +18,7 @@
 /*.bmp
 *.mp4
 !/docs/media/miaostep.mp4
+!/docs/media/floor-light.mp4
 *.rgb
 *.bgra
 *.rgba

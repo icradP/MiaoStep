@@ -848,6 +848,10 @@ impl Pet {
         if let Some((target, _)) = held {
             self.pointer.center = target - pointer;
         }
+        if input.paint != 0 {
+            self.lighting
+                .begin(&self.scene.motion.settings, accept_desktop_commands);
+        }
         let mut frame = if pinned || play.is_some() {
             // Run the idle timeline at a stationary virtual cursor. Real
             // pointer travel, wheel and button history stay outside it.
@@ -1583,6 +1587,7 @@ impl Pet {
                 state.2,
                 input,
                 &self.displays,
+                &mut self.lighting,
                 n as usize,
             );
         }

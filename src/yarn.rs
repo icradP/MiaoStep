@@ -442,6 +442,7 @@ pub(crate) struct Pointer {
     pub center: Vec2,
     pub extra: bool,
     pub side: usize,
+    has_strand: bool,
     // Keep the unlit raster intact for texture caching, collision and
     // opacity. The same frozen ball can move between light sources.
     ambient: crate::desktop::light::Light,
@@ -468,6 +469,7 @@ impl Default for Pointer {
             center: Vec2::ZERO,
             extra: false,
             side: 0,
+            has_strand: false,
             ambient: Default::default(),
             lit_revision: 0,
             lit: Vec::new(),
@@ -762,6 +764,7 @@ impl Pointer {
     }
     pub(crate) fn raster_on_floor(&mut self, model: &Design, r: f32, shadow: Option<f32>) {
         let has_tail = model.tail && model.style == Style::Yarn;
+        self.has_strand = has_tail;
         let width = 2 * ((if has_tail { r * 3.65 } else { r * 1.58 }) + 2.).ceil() as usize;
         let mid = Vec2::splat(width as f32 / 2.);
         let key = (r, self.tail_angle, shadow.unwrap_or(-1.));
@@ -816,8 +819,16 @@ impl Pointer {
         if next.active() {
             let n = self.side;
             self.lit.clone_from(&self.pixels);
-            next.paint(&mut self.lit, n, |x, y| {
-                crate::desktop::light::radial(x, y, n, radius)
+            let lift = self.lift;
+            next.project(&mut self.lit, n, |x, y| {
+                let uv = crate::desktop::light::radial(x, y, n, radius);
+                crate::desktop::light::Surface::sphere(uv, lift).or_else(|| {
+                    if self.has_strand && self.pixels[y * n + x] >> 24 > 38 {
+                        self.strand.light_surface(uv, radius)
+                    } else {
+                        None
+                    }
+                })
             });
         } else {
             self.lit = Vec::new();

@@ -84,7 +84,10 @@ impl Contact<'_> {
                     r,
                 );
             if self.art.ambient.active() {
-                c = self.art.ambient.shader().shade(c, xy);
+                let shader = self.art.ambient.shader();
+                if let Some(pt) = crate::desktop::light::Surface::sphere(xy, self.art.lift) {
+                    c = shader.surface(c, pt);
+                }
             }
             fade(std::slice::from_mut(&mut c), self.model.opacity);
             c
