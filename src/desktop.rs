@@ -659,6 +659,16 @@ impl Pet {
     }
 
     pub(crate) fn sample(&mut self, input: Input) -> Frame {
+        self.sample_input(input, true)
+    }
+
+    /// An in-window mouse sample must never consume a game requested for
+    /// the actual desktop cat, even when both share one process.
+    pub(crate) fn preview_input(&mut self, input: Input) -> Frame {
+        self.sample_input(input, false)
+    }
+
+    fn sample_input(&mut self, input: Input, accept_desktop_commands: bool) -> Frame {
         let pinned = !self.scene.motion.settings.follow_enabled;
         let attached = self.scene.motion.settings.attached();
         if self.attached != attached {
@@ -701,7 +711,8 @@ impl Pet {
         self.pickup_input(input, on_cat);
         self.nap_input(input, on_cat);
         self.toys.perceive(&self.scene, self.pickup.active());
-        if input.paint != 0
+        if accept_desktop_commands
+            && input.paint != 0
             && let Some(request) = crate::panel::take_toy_request()
         {
             self.toys.request(request);

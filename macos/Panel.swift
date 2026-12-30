@@ -140,7 +140,7 @@ final class PanelWindow: NSWindow, WKUIDelegate, WKNavigationDelegate, WKDownloa
         )
         dragStrip.autoresizingMask = [.width, .minYMargin]
         let headerDrag = TitlebarDragView(
-            frame: NSRect(x: 288, y: rect.height - 76, width: rect.width - 708, height: 51)
+            frame: NSRect(x: 266, y: rect.height - 76, width: rect.width - 820, height: 51)
         )
         headerDrag.autoresizingMask = [.width, .minYMargin]
 
@@ -153,6 +153,10 @@ final class PanelWindow: NSWindow, WKUIDelegate, WKNavigationDelegate, WKDownloa
         wv.navigationDelegate = self
         center()
         wv.load(URLRequest(url: URL(string: "miaostep://app/index.html")!))
+    }
+
+    func expandSettings() {
+        webView.evaluateJavaScript("window.dispatchEvent(new Event('miaostep-expand-settings'))")
     }
 
     func syncDesktopControls() {

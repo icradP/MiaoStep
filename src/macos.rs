@@ -223,6 +223,11 @@ pub extern "C" fn miaostep_pet_visible() -> u8 {
     STATE.with_borrow(|st| u8::from(st.pet.scene.motion.settings.pet_visible))
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn miaostep_binding_capacity() -> usize {
+    controls::MAX_BINDINGS
+}
+
 /// AppKit lends an array of the stated capacity for this call only.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn miaostep_bindings(out: *mut controls::Binding, capacity: usize) -> usize {
@@ -244,7 +249,7 @@ pub unsafe extern "C" fn miaostep_report_keys(ids: *const u32, count: usize) {
         Vec::new()
     } else {
         // SAFETY: Swift keeps the entire contiguous buffer alive for this call.
-        unsafe { std::slice::from_raw_parts(ids, count.min(68)) }.to_vec()
+        unsafe { std::slice::from_raw_parts(ids, count.min(controls::MAX_BINDINGS)) }.to_vec()
     };
     controls::report(failed);
 }
@@ -254,6 +259,13 @@ pub extern "C" fn miaostep_command(action: u32) -> u8 {
     catch_unwind(|| {
         STATE.with_borrow_mut(|st| {
             let mut next = Settings::load_or_desktop();
+            if let Some(game) = controls::game(action) {
+                let Ok(round) = panel::requested_game(&next, Some(game)) else {
+                    return 0;
+                };
+                st.pet.toys.request(round);
+                return 1;
+            }
             if !controls::apply(&mut next, &st.pet.scene.cats, action) || next.save().is_err() {
                 return 0;
             }

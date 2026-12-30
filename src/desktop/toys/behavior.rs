@@ -21,6 +21,28 @@ pub(super) enum Chase {
 }
 
 impl Chase {
+    // The run-up covers long distances. Only the final stride is a jump.
+    // A portal is deliberately exempt from the stride limit.
+    fn can_launch(self, cfg: &Settings, distance: f32, n: f32) -> bool {
+        match self {
+            Self::Run => false,
+            Self::Jump => distance <= cfg.dash_stride * n / 190. || !Self::Run.allowed(cfg),
+            Self::Portal => distance >= cfg.portal_min * n / 190. || !Self::Run.allowed(cfg),
+        }
+    }
+
+    fn landing(self, cfg: &Settings, from: Vec2, goal: Vec2, n: f32) -> Vec2 {
+        if self != Self::Jump {
+            return goal;
+        }
+        let delta = goal - from;
+        from + delta.normalize_or_zero() * delta.length().min(cfg.dash_stride * n / 190.)
+    }
+
+    fn jump_duration(cfg: &Settings, distance: f32, n: f32) -> f32 {
+        (distance / n / 6.).clamp(0.23, 0.63) / cfg.dash_speed
+    }
+
     fn allowed(self, cfg: &Settings) -> bool {
         match self {
             Self::Run => cfg.run && cfg.toy_run_weight > 0.,
@@ -44,7 +66,13 @@ impl Chase {
                 cfg.toy_portal_weight * smooth((distance - 2.25) / 1.4),
             ),
         ];
-        let weights = options.map(|(kind, w)| if kind.allowed(cfg) { w } else { 0. });
+        let weights = options.map(|(kind, w)| {
+            if kind.allowed(cfg) && (kind != Self::Portal || distance >= cfg.portal_min / 190.) {
+                w
+            } else {
+                0.
+            }
+        });
         let mut pick = roll * weights.iter().sum::<f32>();
         for ((kind, _), weight) in options.into_iter().zip(weights) {
             pick -= weight;
@@ -83,6 +111,27 @@ fn lead(ball: &Toy, board: Board, cfg: &Settings, seconds: f32) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distant_toys_use_a_run_up_or_several_strides_never_one_screen_wide_leap() {
+        let mut cfg = Settings::desktop();
+        cfg.dash_stride = 240.;
+        cfg.portal_min = 1500.;
+        cfg.dash = true;
+        cfg.portal = true;
+        let start = vec2(80., 150.);
+        let mark = vec2(1520., 670.);
+        let n = 95.;
+        assert!(!Chase::Jump.can_launch(&cfg, 1400., n));
+        assert!(Chase::Jump.can_launch(&cfg, 115., n));
+        assert!(!Chase::Portal.can_launch(&cfg, 650., n));
+        assert!(Chase::Portal.can_launch(&cfg, 800., n));
+        cfg.run = false;
+        assert!(Chase::Jump.can_launch(&cfg, 1400., n));
+        let end = Chase::Jump.landing(&cfg, start, mark, n);
+        assert!(((end - start).length() - 120.).abs() < 0.01);
+        assert_eq!(Chase::Portal.landing(&cfg, start, mark, n), mark);
+    }
 
     #[test]
     fn short_chases_run_and_long_chases_can_also_jump_or_use_portals() {
@@ -139,6 +188,7 @@ pub(super) struct Behavior {
 impl Behavior {
     pub(super) fn reassess(&mut self) {
         self.chase = None;
+        self.speed = 0.;
         self.fixated = 0.;
         self.from = Vec2::ZERO;
         self.landing = Vec2::ZERO;
@@ -329,8 +379,8 @@ impl World {
         if self.phase == Phase::Rest && !self.decide(cfg, ground, prev_yaw, points, board, mouse) {
             return;
         }
-        // Keep the return point for this round. Editing text or clicking
-        // elsewhere cannot redirect a fetch, its last glance or an offer.
+        // Only the push back to the player samples a new return point.
+        // A committed landing, solo game and the final offer stay fixed.
         let mouse = *self.behavior.player.get_or_insert(mouse);
         if self.phase == Phase::Next {
             let more = if self.solo.game.is_none() && self.pending.is_none() {
@@ -402,6 +452,9 @@ impl World {
         }
         let brain = &mut self.behavior;
         let age = self.age;
+        // Advance only ground travel at the configured rate. Invitations,
+        // gaze, physical ball motion and airborne gestures have their own clocks.
+        let travel_dt = dt * cfg.follow_speed;
         let b = &mut self.balls[self.which];
         let r = b.radius;
         let mut at = ground;
@@ -512,8 +565,7 @@ impl World {
                     done = pos.is_none();
                 } else {
                     let duration =
-                        ((brain.landing - brain.from).length() / points / 6. / cfg.dash_speed)
-                            .clamp(0.23, 0.63);
+                        Chase::jump_duration(cfg, (brain.landing - brain.from).length(), points);
                     let (jump, pos, landed) =
                         Pounce::for_toy(brain.from, brain.landing, age, duration, cfg.dash_brake);
                     at = pos;
@@ -589,7 +641,7 @@ impl World {
                 };
                 let yaw_error = wrap(bearing(aim) - self.yaw).abs();
                 let style = brain.chase.unwrap_or_default();
-                let airborne = matches!(style, Chase::Jump | Chase::Portal);
+                let airborne = style.can_launch(cfg, d, points);
                 if airborne && brain.landing == brain.from && d > points * 0.85 {
                     if yaw_error < 0.16 {
                         brain.from = ground;
@@ -597,7 +649,8 @@ impl World {
                         // cannot pass straight through it on the way round.
                         let near =
                             future + (ground - future).normalize_or_zero() * (r + points * 0.26);
-                        brain.landing = board.stance(near, points);
+                        brain.landing =
+                            style.landing(cfg, ground, board.stance(near, points), points);
                         if style == Chase::Portal {
                             self.portal = Some(Portal::for_toy(ground, brain.landing));
                         }
@@ -622,7 +675,7 @@ impl World {
                     let desired = (pace * points).min(0.31 * points + d * 4.6) * alignment;
                     brain.speed +=
                         (desired - brain.speed).clamp(-dt * points * 12., dt * points * 7.);
-                    at = approach(ground, aim_at, brain.speed * dt);
+                    at = approach(ground, aim_at, brain.speed * travel_dt);
                 }
                 if d < 2.5
                     && yaw_error < 0.22
@@ -659,7 +712,11 @@ impl World {
                 let space = CROUCH_ROOM * (paw * points);
                 let local = board.local(b.pos);
                 let area = Board::rect(local.min - space, local.max + vec2(space.x, 0.));
-                at = approach(ground, stand(area, b.pos, -inward), dt * points * 1.65);
+                at = approach(
+                    ground,
+                    stand(area, b.pos, -inward),
+                    travel_dt * points * 1.65,
+                );
                 if age > 0.84 {
                     b.lift = 0.;
                     if self.solo.practicing() {
@@ -814,10 +871,14 @@ impl World {
                 let endless = remaining.is_infinite() && self.pending.is_none();
                 let fade = if endless { 1. } else { smooth(remaining / 0.4) };
                 paw = 1.;
-                self.dir = self.solo.rally.step(b, self.yaw, dt, points, fade);
+                self.dir = self.solo.rally.step(b, self.yaw, travel_dt, points, fade);
                 aim = self.dir;
                 let facing = vec2(self.yaw.sin(), self.yaw.cos() * GROUND_Y).normalize_or_zero();
-                at = approach(ground, stand(board, b.pos, facing), dt * points * 2.1);
+                at = approach(
+                    ground,
+                    stand(board, b.pos, facing),
+                    travel_dt * points * 2.1,
+                );
                 if !rally || (!endless && remaining <= 0.) || self.pending.is_some() {
                     b.velocity = Vec2::ZERO;
                     self.release_point = b.pos;
@@ -827,8 +888,9 @@ impl World {
             Phase::Carry => {
                 paw = 1.;
                 if deliver {
-                    let desired = handoff(b.pos);
-                    self.destination = approach(self.destination, desired, points * 3. * dt);
+                    // Steer toward the real destination. A smoothed target
+                    // crossing the ball on a reversal must not trigger release.
+                    self.destination = handoff(b.pos);
                 }
                 let to_goal = board.push(b.pos, self.destination, r) - b.pos;
                 let dist = (self.destination - b.pos).length();
@@ -842,7 +904,12 @@ impl World {
                 let effort = smooth(age / 0.21);
                 let settle = smooth(dist / (points * 0.35));
                 let pace = (0.47 + 1.38 * settle) * points;
-                let step = (dt * pace * effort).min(to_goal.length());
+                let alignment = if deliver {
+                    smooth(self.dir.dot(to_goal.normalize_or_zero()) / 0.90)
+                } else {
+                    1.
+                };
+                let step = (travel_dt * pace * effort * alignment).min(to_goal.length());
                 self.fly_time += step / r;
                 b.pos = board.limit(b.pos + self.dir * step, r + 2.);
                 b.lift = effort
@@ -853,7 +920,11 @@ impl World {
                             .min(std::f32::consts::PI)
                             .sin()
                             .max(0.));
-                at = approach(ground, stand(board, b.pos, self.dir), dt * points * 2.4);
+                at = approach(
+                    ground,
+                    stand(board, b.pos, self.dir),
+                    travel_dt * points * 2.4,
+                );
                 aim = self.dir;
                 // A moving cursor may outrun a delivery. A corner slot is
                 // stationary, even across a very wide screen. Never mark a

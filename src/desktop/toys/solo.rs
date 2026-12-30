@@ -246,7 +246,8 @@ impl Solo {
         } else {
             1.
         };
-        self.duration = (0.32 + 0.58 * (self.retreat - ground).length() / n) / tempo;
+        self.duration =
+            (0.32 + 0.58 * (self.retreat - ground).length() / n) / (tempo * cfg.follow_speed);
     }
     pub fn pose(&self, p: &mut Pose) {
         let k = self.crouch;

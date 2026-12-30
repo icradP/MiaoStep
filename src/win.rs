@@ -71,6 +71,7 @@ const CURSOR_REFRESH: u32 = WM_APP + 18;
 const RECORD_SHORTCUT: u32 = WM_APP + 19;
 const SHORTCUT_FAILURE: u32 = WM_APP + 20;
 const TOY_ROUND: u32 = WM_APP + 21;
+const PANEL_TRIAL: u32 = WM_APP + 22;
 const CAT: usize = 100;
 pub(crate) const CLASS: *const u16 = w!("MiaoStep_NativeCursor_2");
 const PET_CLASS: *const u16 = w!("MiaoStep_TransparentPet");
@@ -309,6 +310,17 @@ pub(crate) fn tray_running() -> bool {
     unsafe { !FindWindowW(CLASS, null()).is_null() }
 }
 
+// The WebView can live in a separate --panel process. Only a short-lived
+// hover signal crosses to the tray, never the playground's coordinates.
+pub(crate) fn tray_trial(hover: bool) {
+    unsafe {
+        let tray = FindWindowW(CLASS, null());
+        if !tray.is_null() {
+            PostMessageW(tray, PANEL_TRIAL, usize::from(hover), 0);
+        }
+    }
+}
+
 // A separately launched --panel has a different address space. The
 // tray keeps ownership of all hotkeys. Only scalar status codes cross.
 pub(crate) fn tray_recording(active: bool) {
@@ -345,7 +357,7 @@ pub(crate) fn tray_key_failures() -> Vec<u32> {
         if h.is_null() {
             return result;
         }
-        for i in 0..68 {
+        for i in 0..crate::controls::MAX_BINDINGS {
             let mut id = 0;
             if SendMessageTimeoutW(h, SHORTCUT_FAILURE, i, 0, SMTO_ABORTIFHUNG, 60, &mut id) == 0
                 || id == 0
@@ -2168,6 +2180,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
             let mut shortcuts = hotkeys::Hotkeys::new(h);
             shortcuts.refresh(&engine.scene);
             let mut paused = !engine.scene.motion.settings.pet_visible;
+            let mut preview_until = last;
             let mut auto = engine.scene.motion.settings.auto_pause;
             let mut fullscreen = false;
             let mut next_scan = last;
@@ -2213,6 +2226,15 @@ pub fn run(smoke: bool) -> Result<(), String> {
                             PANEL_DIRTY.store(true, std::sync::atomic::Ordering::Release);
                             engine.toys.request(game);
                         }
+                        PANEL_TRIAL => {
+                            let now = Instant::now();
+                            preview_until = if msg.wParam != 0 {
+                                now + Duration::from_millis(700)
+                            } else {
+                                now
+                            };
+                            next = now;
+                        }
                         RECORD_SHORTCUT => {
                             crate::panel::set_recording(msg.wParam != 0);
                             shortcuts.refresh(&engine.scene);
@@ -2229,6 +2251,20 @@ pub fn run(smoke: bool) -> Result<(), String> {
                                 let Some(id) = shortcuts.action(msg.wParam) else {
                                     continue;
                                 };
+                                if id == crate::controls::SETTINGS {
+                                    PostMessageW(h, CMD, 10, 0);
+                                    continue;
+                                }
+                                if let Some(game) = crate::controls::game(id) {
+                                    if let Ok(round) = crate::panel::requested_game(
+                                        &engine.scene.motion.settings,
+                                        Some(game),
+                                    ) {
+                                        engine.toys.request(round);
+                                        next = Instant::now();
+                                    }
+                                    continue;
+                                }
                                 Some(id)
                             } else {
                                 None
@@ -2418,7 +2454,9 @@ pub fn run(smoke: bool) -> Result<(), String> {
                         return Err("恢复助手已退出，已停用猫咪光标。".into());
                     }
                 }
-                let suspended = paused || fullscreen || GetWindowLongPtrW(h, GWLP_USERDATA) != 0;
+                let trial = now < preview_until && engine.scene.motion.settings.follow_enabled;
+                let suspended =
+                    paused || fullscreen || trial || GetWindowLongPtrW(h, GWLP_USERDATA) != 0;
                 let sample = (!suspended).then(cursor_sample).flatten();
                 let Some(info) = sample.filter(visible_cursor) else {
                     pet.hide();

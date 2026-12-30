@@ -293,7 +293,7 @@ impl World {
                     brain.chase = Some(mode);
                 }
                 let goal = game.approach(point, ground, board, n, radius);
-                let goal = if matches!(mode, Chase::Jump | Chase::Portal) {
+                let goal = if mode.can_launch(cfg, (goal - ground).length(), n) {
                     goal
                 } else {
                     board.chase(ground, goal, n)
@@ -313,17 +313,19 @@ impl World {
                     next = Some(Stage::Ready);
                 } else if game.attempts > 0 && game.quit_after.is_some_and(|delay| t >= delay) {
                     next = Some(Stage::Sit);
-                } else if matches!(mode, Chase::Jump | Chase::Portal) && span > n * 0.34 {
+                } else if mode.can_launch(cfg, span, n) && span > n * 0.34 {
                     if turn < 0.32 || t > 0.85 {
                         game.from = ground;
+                        game.landing = mode.landing(cfg, ground, game.landing, n);
                         if mode == Chase::Portal {
                             self.portal = Some(Portal::for_toy(ground, game.landing));
                         }
-                        game.duration = (span / n / 6. / cfg.dash_speed).clamp(0.23, 0.63);
+                        game.duration =
+                            Chase::jump_duration(cfg, (game.landing - ground).length(), n);
                         next = Some(Stage::Flight);
                     }
                 } else {
-                    run = mode == Chase::Run;
+                    run = mode == Chase::Run || Chase::Run.allowed(cfg);
                     let pace = if run {
                         3.1 + smooth((distance - 2.) / 5.) * 1.45
                     } else {
@@ -332,7 +334,8 @@ impl World {
                     let alignment = smooth(1. - turn / 1.48);
                     let speed = (pace * n).min(0.55 * n + span * 5.) * alignment;
                     brain.speed += (speed - brain.speed).clamp(-dt * n * 11., dt * n * 7.);
-                    pos += remaining.normalize_or_zero() * (brain.speed * dt).min(span);
+                    pos += remaining.normalize_or_zero()
+                        * (brain.speed * dt * cfg.follow_speed).min(span);
                 }
             }
             Stage::Flight => {

@@ -26,6 +26,7 @@ struct Trip {
     pause: f32,
     running: bool,
     watching: bool,
+    screen_target: bool,
     gait: Behavior,
 }
 
@@ -73,32 +74,48 @@ impl World {
         n: f32,
         cfg: &Settings,
     ) -> Option<(Vec2, Option<Vec2>)> {
-        let safe = (n * 1.12).max(96.);
+        let screen = screen.filter(|_| cfg.roam_screen);
         let pick = self.next();
         let target = match cfg.roam_interest {
             1 => None,
             2 if pick < 0.86 => Some(mouse),
-            3 if pick < 0.92 => screen,
+            3 => screen,
             0 if pick < 0.49 && screen.is_some() => screen,
             0 if pick < 0.71 && pick > 0.32 => Some(mouse),
             _ => None,
         };
         let pointer_gap = (n * 0.78).max(68.);
+        let screen_gap = (n * 1.12).max(cfg.roam_screen_gap);
         let clear = |end: Vec2| {
             (end - ground).length() > n * 0.43
                 && (end - mouse).length() >= pointer_gap
                 && clearance(ground, end, mouse) >= pointer_gap.min((mouse - ground).length()) - 0.1
         };
         if let Some(mark) = target.filter(|&p| area.inside(p)) {
+            let watching_screen = screen == Some(mark);
+            let safe = if watching_screen {
+                screen_gap
+            } else {
+                (n * 1.12).max(96.)
+            };
             let delta = mark - ground;
             if delta.length() > safe + n * 0.45 {
-                let dist = (delta.length() - safe).min(n * (1.6 + 2.4 * self.next()));
+                let dist = if watching_screen {
+                    delta.length() - safe
+                } else {
+                    (delta.length() - safe).min(n * (1.6 + 2.4 * self.next()))
+                };
                 let dir = delta.normalize_or_zero();
                 let offset = vec2(-dir.y, dir.x) * (n * (self.next() - 0.5) * 0.95);
                 let end = area.stance(ground + dir * dist + offset, n);
                 if clear(end) && clearance(ground, end, mark) >= safe - 0.1 {
                     return Some((end, Some(mark)));
                 }
+            }
+            if watching_screen {
+                // Already close enough, or the route would cross the pointer.
+                // Observe from here instead of taking an unrelated detour.
+                return None;
             }
         }
         for _ in 0..8 {
@@ -109,7 +126,7 @@ impl World {
             );
             if clear(end)
                 && screen.is_none_or(|p| {
-                    clearance(ground, end, p) >= safe.min((p - ground).length()) - 0.1
+                    clearance(ground, end, p) >= screen_gap.min((p - ground).length()) - 0.1
                 })
             {
                 return Some((end, None));
@@ -124,6 +141,10 @@ impl Pet {
         let motion = &self.scene.motion;
         let cfg = &motion.settings;
         let roam = &mut self.roam;
+        let can_watch = cfg.roam_screen
+            && cfg.screen_gaze
+            && cfg.gaze_enabled
+            && matches!(cfg.roam_interest, 0 | 3);
         if !self.parked
             || !cfg.pet_visible
             || !cfg.actions_enabled
@@ -135,6 +156,7 @@ impl Pet {
             || self.toys.action.is_some()
             || self.portal.is_some()
             || self.parked_press == Some(1)
+            || !can_watch && roam.trip.as_ref().is_some_and(|t| t.screen_target)
         {
             *roam = Roam::default();
             return;
@@ -168,9 +190,7 @@ impl Pet {
             // Keep a possible early departure tied to the live fixation.
             // Losing screen access or switching off gaze cancels it without
             // changing the ordinary walk timer or retaining a screen point.
-            let screen = self.focus.motion_point().filter(|_| {
-                cfg.screen_gaze && cfg.gaze_enabled && matches!(cfg.roam_interest, 0 | 3)
-            });
+            let screen = self.focus.motion_point().filter(|_| can_watch);
             roam.glance = screen.map(|_| {
                 roam.glance.unwrap_or_else(|| {
                     if roam.reaction_delay <= 0.
@@ -192,8 +212,11 @@ impl Pet {
                 roam.cooldown = 2.;
                 return;
             };
+            let viewing = watch.is_some() && watch == screen;
             let running = cfg.run
-                && (!cfg.walk || self.toys.next() < if roam.after_game { 0.5 } else { 0.32 });
+                && (!cfg.walk
+                    || viewing && (goal - ground).length() > 2.5 * n
+                    || self.toys.next() < if roam.after_game { 0.5 } else { 0.32 });
             roam.after_game = false;
             roam.trip = Some(Trip {
                 ground,
@@ -205,6 +228,7 @@ impl Pet {
                 pause: 0.,
                 running,
                 watching: watch.is_some(),
+                screen_target: viewing,
                 gait: Behavior::default(),
             });
         }
@@ -215,7 +239,10 @@ impl Pet {
         let distance = delta.length();
         let toward = delta.normalize_or_zero();
         let near_mouse = (mouse - ground).length() < n * 0.78 && (mouse - ground).dot(delta) > 0.;
-        let done = distance < n * 0.025 || near_mouse || t.pause > 0. || t.age > 6.5;
+        let done = distance < n * 0.025
+            || near_mouse
+            || t.pause > 0.
+            || t.age * cfg.follow_speed.min(1.) > 6.5;
         let aim = if done && t.watching {
             t.look - ground
         } else if done {
@@ -240,7 +267,7 @@ impl Pet {
         let step = if done {
             0.
         } else {
-            (t.speed * dt).min(distance)
+            (t.speed * dt * cfg.follow_speed).min(distance)
         };
         t.ground = ground + toward * step;
         t.gait.footwork(step / n, wrap(t.yaw - old), dt, run, false);
@@ -273,6 +300,90 @@ impl Pet {
 mod tests {
     use super::*;
     use crate::desktop::focus::{CELLS, WIDTH};
+
+    #[test]
+    fn screen_observation_keeps_the_selected_clearance_and_can_be_gaze_only() {
+        let mut world = World::default();
+        let mut cfg = Settings {
+            roam_interest: 3,
+            roam_screen_gap: 240.,
+            ..Settings::desktop()
+        };
+        let area = Board::rect(Vec2::ZERO, vec2(1600., 900.));
+        let start = vec2(200., 320.);
+        let mark = vec2(1140., 380.);
+        let mouse = vec2(710., 720.);
+        let (end, look) = world
+            .outing(area, start, mouse, Some(mark), 112., &cfg)
+            .unwrap();
+        assert_eq!(look, Some(mark));
+        assert!(clearance(start, end, mark) >= 239.9);
+        assert!((mark - end).length() < 255.);
+        assert!(
+            world
+                .outing(area, end, mouse, Some(mark), 112., &cfg)
+                .is_none()
+        );
+        cfg.roam_screen = false;
+        for _ in 0..20 {
+            let next = world.outing(area, start, mouse, Some(mark), 112., &cfg);
+            assert!(next.is_none_or(|(_, target)| target.is_none()));
+        }
+        assert!(cfg.screen_gaze);
+    }
+
+    #[test]
+    fn strolling_and_running_share_the_selected_movement_rate() {
+        for run in [false, true] {
+            for rate in [0.4, 1., 2.] {
+                let mut pet = Pet::new();
+                let cfg = &mut pet.scene.motion.settings;
+                cfg.follow_enabled = false;
+                cfg.follow_speed = rate;
+                cfg.roam_enabled = true;
+                cfg.sleep = false;
+                cfg.idle_fx = false;
+                pet.sync_tracking();
+                let ground = vec2(140., 225.);
+                let goal = vec2(850., 225.);
+                let input = Input {
+                    paint: 1,
+                    dt: 1. / 60.,
+                    x: 90.,
+                    y: 410.,
+                    left: 90.,
+                    right: 910.,
+                    top: 410.,
+                    bottom: 130.,
+                    points: 110.,
+                    scale: 1.,
+                    ..Default::default()
+                };
+                pet.sample(input);
+                pet.last_ground = Some(ground);
+                let pace = if run { 2.12 } else { 0.88 };
+                pet.roam.trip = Some(Trip {
+                    ground,
+                    goal,
+                    look: goal,
+                    yaw: std::f32::consts::FRAC_PI_2,
+                    speed: 110. * pace,
+                    age: 1.,
+                    pause: 0.,
+                    running: run,
+                    watching: false,
+                    screen_target: false,
+                    gait: Behavior::default(),
+                });
+                pet.advance_roam(input, false);
+                let step = (pet.roam.ground().unwrap() - ground).length();
+                assert!(
+                    (step - pace * 110. * input.dt * rate).abs() < 0.01,
+                    "pace={pace}, rate={rate}, step={step}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_changing_region_attracts_one_walk_then_the_cat_watches_from_a_distance() {

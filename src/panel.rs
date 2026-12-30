@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Unified cross-platform control panel, 3D multi-layer brush workshop, and
-//! live 24-action preview service shared by macOS WKWebView and Windows WebView2.
-mod stage;
+//! on-demand action player shared by macOS WKWebView and Windows WebView2.
+mod trial;
 
 use crate::{
     atlas,
@@ -38,6 +38,31 @@ pub(crate) enum ToyRequest {
     Tidy,
     Push,
 }
+pub(crate) fn requested_game(cfg: &Settings, game: Option<&str>) -> Result<ToyRequest, String> {
+    if !cfg.toys_enabled
+        || !cfg.pet_visible
+        || !cfg.actions_enabled
+        || !cfg.toy_autoplay
+        || cfg.follow_enabled
+    {
+        return Err("请先显示小猫、打开动作和桌面玩具，暂停跟随并开启「小猫自己玩」。".into());
+    }
+    if !(cfg.run && cfg.toy_run_weight > 0.
+        || cfg.dash && cfg.toy_dash_weight > 0.
+        || cfg.portal && cfg.toy_portal_weight > 0.)
+    {
+        return Err(
+            "请开启跑步、跳跃飞扑或黑洞穿梭中的至少一项，并将对应追球权重调到 0 以上。".into(),
+        );
+    }
+    Ok(match game {
+        Some("hunt") if cfg.toy_hunt => ToyRequest::Hunt,
+        Some("tidy") if cfg.toy_tidy => ToyRequest::Tidy,
+        Some("push") if cfg.toy_push => ToyRequest::Push,
+        _ => return Err("请先打开对应的玩球方式。".into()),
+    })
+}
+
 static TOY_REQUEST: Mutex<Option<ToyRequest>> = Mutex::new(None);
 
 pub(crate) fn take_toy_request() -> Option<ToyRequest> {
@@ -295,10 +320,10 @@ pub fn self_check() -> Result<(), String> {
     if preview.len() != 384 * 384 * 4 || !preview.chunks_exact(4).any(|pixel| pixel[3] != 0) {
         return Err("外观预览为空或尺寸不匹配".into());
     }
-    let (_, cat) = handle_binary_get("/api/stage/frame?index=0&action=sit")
-        .ok_or("设置首页角色渲染失败")?;
-    if cat.len() != stage::SIZE * stage::SIZE * 4 || !cat.chunks_exact(4).any(|p| p[3] != 0) {
-        return Err("设置首页角色为空或尺寸不匹配".into());
+    let (_, portrait) =
+        handle_binary_get("/api/skin/thumb?index=0&portrait=1").ok_or("角色头像渲染失败")?;
+    if portrait.len() != THUMB_RES * THUMB_RES * 4 || !portrait.chunks_exact(4).any(|p| p[3] != 0) {
+        return Err("角色头像为空或尺寸不匹配".into());
     }
     let (_, gal) =
         handle_binary_get("/api/gallery/frame?skin=0&clip=1&frame=0").ok_or("样片帧渲染失败")?;
@@ -386,6 +411,12 @@ pub fn handle_binary_get(raw_path: &str) -> Option<(&'static str, Vec<u8>)> {
         "/" | "/index.html" => Some(("text/html; charset=utf-8", INDEX_HTML.to_vec())),
         "/style.css" => Some(("text/css; charset=utf-8", STYLE_CSS.to_vec())),
         "/app.js" => Some(("application/javascript; charset=utf-8", APP_JS.to_vec())),
+        "/api/trial/frame" => {
+            let service = SERVICE.get_or_init(|| Mutex::new(PanelService::new()));
+            let mut guard = service.lock().ok()?;
+            let bytes = guard.trial.as_mut()?.frame(query)?;
+            Some(("application/octet-stream", bytes))
+        }
         "/api/workshop/frame" => {
             let service = SERVICE.get_or_init(|| Mutex::new(PanelService::new()));
             let mut guard = service.lock().ok()?;
@@ -404,39 +435,16 @@ pub fn handle_binary_get(raw_path: &str) -> Option<(&'static str, Vec<u8>)> {
                 let mut rgba = vec![0; 384 * 384 * 4];
                 premul_bgra_to_straight_rgba(&pix, &mut rgba);
                 rgba
+            } else if query_param(query, "portrait") == Some("1") {
+                guard.portrait_rgba(idx)?
             } else {
                 guard.skin_thumb_rgba(idx)?
             };
             Some(("application/octet-stream", rgba))
         }
-        "/api/stage/frame" => {
-            let index = query_param(query, "index")?.parse::<usize>().ok()?;
-            let action = query_param(query, "action").unwrap_or("sit");
-            let number = |key| {
-                query_param(query, key)
-                    .and_then(|s| s.parse::<i32>().ok())
-                    .unwrap_or(0)
-            };
-            let service = SERVICE.get_or_init(|| Mutex::new(PanelService::new()));
-            let mut panel = service.lock().ok()?;
-            let PanelService {
-                cats, settings, stage_renderer, ..
-            } = &mut *panel;
-            let rgba = stage::frame(
-                stage_renderer,
-                cats.get(index)?,
-                settings,
-                action,
-                number("tick"),
-                number("x"),
-                number("y"),
-                query_param(query, "small") == Some("1"),
-            )?;
-            Some(("application/octet-stream", rgba))
-        }
         "/api/gallery/frame" => {
             let skin = query_param(query, "skin").unwrap_or("0");
-            let clip = query_param(query, "clip")?.parse::<usize>().ok()?;
+            let clip = query_param(query, "clip")?;
             let frame = query_param(query, "frame")?.parse::<usize>().ok()?;
             let service = SERVICE.get_or_init(|| Mutex::new(PanelService::new()));
             let mut guard = service.lock().ok()?;
@@ -812,7 +820,8 @@ struct PanelService {
     cats: Vec<Cat>,
     errors: Vec<String>,
     thumb_renderer: Renderer,
-    stage_renderer: Renderer,
+    toy_renderer: Option<Renderer>,
+    trial: Option<Box<trial::Trial>>,
     thumb_cache: Vec<Option<Vec<u8>>>,
     workshop: WorkshopSession,
     gallery: Option<GalleryCache>,
@@ -834,7 +843,8 @@ impl PanelService {
             cats,
             errors,
             thumb_renderer: Renderer::new(),
-            stage_renderer: Renderer::live_preview(),
+            toy_renderer: None,
+            trial: None,
             thumb_cache: vec![None; count],
             workshop: WorkshopSession::new(initial_cat, Some(active_idx)),
             gallery: None,
@@ -930,8 +940,29 @@ impl PanelService {
         Some(rgba)
     }
 
-    fn gallery_frame_rgba(&mut self, skin_sel: &str, clip_id: usize, frame_idx: usize) -> Option<Vec<u8>> {
-        let clip = clip_id.min(23);
+    fn portrait_rgba(&mut self, idx: usize) -> Option<Vec<u8>> {
+        let cat = self.cats.get(idx)?;
+        let portrait = if cat.style == Style::Columbia {
+            self.thumb_renderer.signature = 1.;
+            crate::columbia::sit(1.5, 0.)
+        } else {
+            pose::sit(1.)
+        };
+        let pixels = self
+            .thumb_renderer
+            .draw(cat, &portrait, 0., 0., 0., THUMB_RES, false, false);
+        self.thumb_renderer.signature = 0.;
+        let mut rgba = vec![0; THUMB_RES * THUMB_RES * 4];
+        premul_bgra_to_straight_rgba(&pixels, &mut rgba);
+        Some(rgba)
+    }
+
+    fn gallery_frame_rgba(
+        &mut self,
+        skin_sel: &str,
+        clip_id: &str,
+        frame_idx: usize,
+    ) -> Option<Vec<u8>> {
         let (key_tag, rev, cat) = if skin_sel == "workshop" {
             ("workshop".to_owned(), self.workshop.rev, &self.workshop.cat)
         } else {
@@ -939,6 +970,22 @@ impl PanelService {
             let c = self.cats.get(idx)?;
             (format!("skin:{idx}"), self.skin_rev, c)
         };
+        if let Some(action) = clip_id.strip_prefix("toy-") {
+            // The toy player is only allocated when a toy clip is requested.
+            let renderer = self.toy_renderer.get_or_insert_with(Renderer::live_preview);
+            let pixels = crate::desktop::showcase::frame(
+                renderer,
+                cat,
+                &self.settings,
+                action,
+                frame_idx as f32 / 60.,
+                288,
+            )?;
+            let mut rgba = vec![0; 288 * 288 * 4];
+            premul_bgra_to_straight_rgba(&pixels, &mut rgba);
+            return Some(rgba);
+        }
+        let clip = clip_id.parse::<usize>().ok()?.min(23);
         let cache_key = (key_tag, rev, clip);
         let rebuild = self
             .gallery
@@ -1030,31 +1077,7 @@ impl PanelService {
             }
             "toy_round" => {
                 let cfg = &self.settings;
-                if !cfg.toys_enabled
-                    || !cfg.pet_visible
-                    || !cfg.actions_enabled
-                    || !cfg.toy_autoplay
-                    || cfg.follow_enabled
-                {
-                    return Err(
-                        "请先显示小猫、打开动作和桌面玩具，暂停跟随并开启「小猫自己玩」。".into(),
-                    );
-                }
-                if !(cfg.run && cfg.toy_run_weight > 0.
-                    || cfg.dash && cfg.toy_dash_weight > 0.
-                    || cfg.portal && cfg.toy_portal_weight > 0.)
-                {
-                    return Err(
-                        "请开启跑步、跳跃飞扑或黑洞穿梭中的至少一项，并将对应追球权重调到 0 以上。"
-                            .into(),
-                    );
-                }
-                let round = match a["game"].as_str() {
-                    Some("hunt") if cfg.toy_hunt => ToyRequest::Hunt,
-                    Some("tidy") if cfg.toy_tidy => ToyRequest::Tidy,
-                    Some("push") if cfg.toy_push => ToyRequest::Push,
-                    _ => return Err("请先打开对应的玩球方式。".into()),
-                };
+                let round = requested_game(cfg, a["game"].as_str())?;
                 #[cfg(windows)]
                 if NOTIFY.get().is_none() && !cfg!(test) {
                     crate::win::request_tray_game(round)?;
@@ -1069,6 +1092,8 @@ impl PanelService {
                 Ok(json!({
                     "follow_enabled": live.follow_enabled, "pet_visible": live.pet_visible,
                     "cursor": live.cursor, "cursor_mode": live.cursor_mode,
+                    "roam_enabled": live.roam_enabled, "actions_enabled": live.actions_enabled,
+                    "toy_fetch": live.toy_fetch, "toy_autoplay": live.toy_autoplay,
                     "toys_enabled": live.toys_enabled, "toy_count": live.toy_count,
                     "toy_style": live.toy_style, "toy_mixed": live.toy_mixed,
                     "toy_size": live.toy_size, "toy_slots": live.toy_slots,
@@ -1738,8 +1763,35 @@ impl PanelService {
                     "workshop": self.workshop.state_json(),
                 }))
             }
+            "begin_trial" => {
+                let cat = self
+                    .cats
+                    .iter()
+                    .find(|c| c.name == self.settings.skin)
+                    .or_else(|| self.cats.first())
+                    .ok_or("请先选择一个角色。")?;
+                let trial = Box::new(trial::Trial::new(cat, &self.settings));
+                let id = trial.id;
+                self.trial = Some(trial);
+                LIVE_PREVIEW_OVER_PANEL.store(false, Ordering::Relaxed);
+                Ok(json!({ "id": id }))
+            }
+            "end_trial" => {
+                if self
+                    .trial
+                    .as_ref()
+                    .is_some_and(|trial| Some(trial.id) == a["id"].as_u64())
+                {
+                    self.trial = None;
+                }
+                Ok(Value::Null)
+            }
             "set_live_preview" => {
                 let on = a["enabled"].as_bool().unwrap_or(false);
+                if !on {
+                    self.gallery = None;
+                    self.toy_renderer = None;
+                }
                 LIVE_PREVIEW_OVER_PANEL.store(on, Ordering::Relaxed);
                 Ok(json!({ "enabled": on }))
             }
@@ -1924,33 +1976,26 @@ mod tests {
     }
 
     #[test]
-    fn stage_frames_support_the_skin_picker_and_all_six_actions() {
+    fn portraits_and_toy_demos_are_available_without_a_home_stage() {
         for index in 0..3 {
-            for action in [
-                "portrait", "move", "tap", "roll", "shake", "sleep", "meow",
-                "toy-push", "toy-bat", "toy-chase", "toy-pounce", "toy-hug", "toy-toss",
-            ] {
-                let path = format!("/api/stage/frame?index={index}&action={action}&small=1&tick=12");
-                let (_, pixels) = handle_binary_get(&path).unwrap();
-                assert_eq!(pixels.len(), 160 * 160 * 4);
-                assert!(pixels.chunks_exact(4).any(|p| p[3] == 0));
+            let path = format!("/api/skin/thumb?index={index}&portrait=1");
+            let (_, pixels) = handle_binary_get(&path).unwrap();
+            assert_eq!(pixels.len(), THUMB_RES * THUMB_RES * 4);
+            assert!(pixels.chunks_exact(4).any(|p| p[3] == 0));
+            assert!(pixels.chunks_exact(4).any(|p| p[3] > 0));
+        }
+        for skin in ["0", "1", "2", "workshop"] {
+            for action in ["push", "bat", "chase", "pounce", "hug", "toss"] {
+                let url = format!("/api/gallery/frame?skin={skin}&clip=toy-{action}");
+                let (_, pixels) = handle_binary_get(&format!("{url}&frame=12")).unwrap();
+                assert_eq!(pixels.len(), 288 * 288 * 4);
                 assert!(pixels.chunks_exact(4).any(|p| p[3] > 0));
-                if action.starts_with("toy-") {
-                    let (_, later) = handle_binary_get(&path.replace("tick=12", "tick=43")).unwrap();
-                    assert!(pixels != later);
-                }
+                let (_, later) = handle_binary_get(&format!("{url}&frame=43")).unwrap();
+                assert!(pixels != later);
             }
         }
-        let (_, left) = handle_binary_get("/api/stage/frame?index=0&x=-100").unwrap();
-        let (_, right) = handle_binary_get("/api/stage/frame?index=0&x=100").unwrap();
-        assert_eq!(left.len(), 448 * 448 * 4);
-        assert!(left != right);
-        let (_, next_cycle) = handle_binary_get("/api/stage/frame?index=0&x=100&tick=210").unwrap();
-        assert!(right == next_cycle);
-        let (_, blink) = handle_binary_get("/api/stage/frame?index=0&x=100&tick=180").unwrap();
-        assert!(right != blink);
-        assert!(handle_binary_get("/api/stage/frame?index=0&action=unknown").is_none());
-        assert!(handle_binary_get("/api/stage/frame?index=99999").is_none());
+        assert!(handle_binary_get("/api/gallery/frame?skin=0&clip=toy-unknown&frame=0").is_none());
+        assert!(handle_binary_get("/api/skin/thumb?index=99999&portrait=1").is_none());
     }
 
     #[test]

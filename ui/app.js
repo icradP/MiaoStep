@@ -167,7 +167,7 @@
     bubbles: ['互动气泡', '设置哪些时刻弹出气泡，以及小猫会说什么。'],
     shortcuts: ['快捷键', '点按右侧录入组合键。在其他应用中也能使用，按 Esc 取消。'],
     workshop: ['3D 涂装工坊', '由 Rust 渲染核心实时驱动，支持多图层、多姿态 3D 画笔涂抹、比例塑形与配饰编辑。'],
-    playground: ['指针与动作', '实测 12 种系统指针、中文划词与拖放避让，并实时回放任意猫咪的 24 种标准动作。'],
+    playground: ['指针与动作', '实测 12 种系统指针、中文划词与拖放避让，回放 24 种标准动作和 6 种玩球动作。'],
   };
 
   const POSITIONS = ['自动跟随', '右侧', '右下', '下方', '左下', '左侧', '左上', '上方', '右上'];
@@ -288,6 +288,7 @@
     gallery: {
       skin: '0',
       clip: 0,
+      toys: false,
       frame: 0,
       playing: true,
       rate: 1.0,
@@ -466,7 +467,6 @@
       if (opts.onCommit) opts.onCommit(v, commit);
       syncControls(model()[key]);
       scheduleSave(commit);
-      if (commit) opts.afterSave?.();
     };
 
     range.addEventListener('input', () => {
@@ -477,7 +477,6 @@
     });
     range.addEventListener('change', () => {
       scheduleSave(true);
-      opts.afterSave?.();
     });
 
     const stepBy = (dir) => {
@@ -616,8 +615,8 @@
 
   function updateSidebarHeader() {
     if (!state.settings) return;
-    refreshStage();
-    refreshBalls();
+    refreshPortrait();
+    if (trial && (trial.skin !== state.settings.skin || trial.rev !== state.skinRev)) beginTrial();
     const el = $('activeSkinLabel');
     if (el) el.textContent = `${state.settings.skin} · v${state.version}`;
     const heroCvs = $('heroThumb');
@@ -659,6 +658,10 @@
     previous: 'Control+Alt+Shift+ArrowLeft', next: 'Control+Alt+Shift+ArrowRight',
     add_toy: 'Control+Alt+Shift+ArrowUp', remove_toy: 'Control+Alt+Shift+ArrowDown',
     clear_toys: 'Control+Alt+Shift+KeyX',
+    settings: 'Control+Alt+Shift+KeyS', show: 'Control+Alt+Shift+KeyU', hide: 'Control+Alt+Shift+KeyI',
+    roam: 'Control+Alt+Shift+KeyR', autoplay: 'Control+Alt+Shift+KeyP', fetch: 'Control+Alt+Shift+KeyG',
+    drawing: 'Control+Alt+Shift+KeyM', ball: 'Control+Alt+Shift+KeyB', actions: 'Control+Alt+Shift+KeyA',
+    push: 'Control+Alt+Shift+Digit1', hunt: 'Control+Alt+Shift+Digit2', tidy: 'Control+Alt+Shift+Digit3',
   };
   let recording = null;
   let recordTimeout;
@@ -777,8 +780,28 @@
     const follows = state.settings.follow_enabled;
     const visible = state.settings.pet_visible;
     const rows = [
+      shortcutRow('visible',2,'隐藏 / 显示小猫',visible ? '当前显示，再按一次隐藏' : '当前隐藏，再按一次显示'),
+      shortcutRow('show',8,'只显示小猫'),
+      shortcutRow('hide',9,'只隐藏小猫'),
       shortcutRow('follow',1,'暂停 / 恢复跟随',follows ? '当前跟随鼠标' : '已暂停跟随'),
-      shortcutRow('visible',2,'隐藏 / 显示小猫',visible ? '当前显示' : '当前隐藏'),
+      shortcutRow('settings',10,'打开设置窗口'),
+    ];
+    const switches = [
+      shortcutRow('drawing',14,'切换绘制方式','全局透明层绘制 / 鼠标绘制'),
+      shortcutRow('ball',15,'切换原生鼠标 / 球形鼠标','使用当前的球体涂装'),
+      shortcutRow('actions',16,'开关全部动作','保留每个动作的独立开关'),
+    ];
+    const play = [
+      shortcutRow('roam',11,'开关自由活动'),
+      shortcutRow('autoplay',12,'开关小猫自己玩'),
+      shortcutRow('fetch',13,'开关抛球巡回'),
+    ];
+    const games = [
+      shortcutRow('push',17,'开始推球'),
+      shortcutRow('hunt',18,'开始捕猎练习'),
+      shortcutRow('tidy',19,'整理玩具到角落'),
+    ];
+    const cycle = [
       shortcutRow('previous',3,'切换到上一只'),
       shortcutRow('next',4,'切换到下一只'),
     ];
@@ -786,7 +809,7 @@
       skin.name === state.settings.skin ? '当前角色' : '',skin));
     const active = new Set([...Object.keys(recommended), ...state.skins.map((s) => 'skin:' + s.name)]);
     for (const id of Object.keys(state.settings.hotkeys)) {
-      if (!active.has(id)) cats.push(shortcutRow(id, -1, id.slice(5), '角色已移除，可清除绑定'));
+      if (id.startsWith('skin:') && !active.has(id)) cats.push(shortcutRow(id, -1, id.slice(5), '角色已移除，可清除绑定'));
     }
     const clearAll = h('button', {type:'button', class:'link-btn', onClick: () => {
       if (confirm('清除全部快捷键？')) updateKeys({});
@@ -795,7 +818,11 @@
       makeSection('全局操作', rows, state.platform === 'macos'
         ? '至少搭配 ⌃ Control、⌥ Option 或 ⌘ Command。录入时按删除键可清除。'
         : '至少搭配 Ctrl、Alt 或 Windows 键。录入时按退格键可清除。',clearAll),
+      makeSection('鼠标与动作', switches),
+      makeSection('自主活动', play, '暂停跟随后生效。'),
       toyShortcutSection('桌面玩具','添加时自动打开桌面玩具，最多 24 个。减少到零或清空后仍保留球款和鼠标外观。'),
+      makeSection('发起玩球', games, '暂停跟随并显示小猫，打开桌面玩具、小猫自己玩和对应玩法后可用。'),
+      makeSection('切换角色', cycle),
       makeSection('直接切换角色',cats,'按角色名称保存，新增的小猫也会出现在这里。'),
     ].filter(Boolean);
   }
@@ -812,8 +839,12 @@
       if (!changed && !changedStatus) return;
       failedKeys = failed;
       Object.assign(state.settings,live);
-      if (changed) updateSidebarHeader();
-      if (['shortcuts','toys'].includes(state.page) || (changed && (['general','follow','pointer'].includes(state.page) || state.search.trim()))) {
+      if (changed) {
+        const previousTrial = trial;
+        updateSidebarHeader();
+        if (trial && previousTrial === trial) beginTrial();
+      }
+      if (['shortcuts','toys'].includes(state.page) || (changed && (!widePages.includes(state.page) || state.search.trim()))) {
         renderCurrentPage();
       }
     } catch (e) { toast(e.message); }
@@ -824,7 +855,11 @@
     if (!el || document.hidden || !state.settings) return;
     const s=state.settings;
     if (!s.screen_gaze || !s.gaze_enabled || !s.actions_enabled || !s.pet_visible || s.follow_enabled) {
-      el.textContent = s.follow_enabled ? '暂停跟随后可以观察画面' : '需要显示小猫并开启动作、目光追踪和画面观察';
+      el.textContent = s.follow_enabled ? '暂停跟随后可以观察画面'
+        : !s.pet_visible ? '先显示小猫，才能观察画面'
+        : !s.actions_enabled ? '请在「动作开关」开启桌面动作'
+        : !s.gaze_enabled ? '请在「动作开关」开启目光追踪'
+        : '画面观察已关闭';
       return;
     }
     try {
@@ -1195,7 +1230,7 @@
           sliderRow('pickup_delay','长按提起小猫',0.12,1.2,0.02,'秒',{
             toggleKey:'pickup',hint:'暂停跟随后按住猫身即可提起。直接拖动时更快，移动时小猫跟着转身。'
           }),
-          sliderRow('follow_speed', '跟随移动速度', 0.4, 2.0, 0.05, '倍'),
+          sliderRow('follow_speed', '移动速度', 0.4, 2.0, 0.05, '倍', {hint:'同时调节跟随、巡航、追球和送球的地面速度。飞扑速度单独设置。'}),
           selectRow(
             'follow_position',
             '移动跟随方位',
@@ -1217,10 +1252,10 @@
     );
 
     out.splice(0,0,makeSection('暂停跟随时的自由活动', [
-      toggleRow('roam_enabled','自由活动','自己散步、小跑，玩球结束后也会走一走。关闭后仍可单独玩球。'),
+      toggleRow('roam_enabled','自由活动','自己散步、小跑，玩球结束后也会走一走。关闭后仍可单独玩球。',renderCurrentPage),
       selectRow('roam_interest','活动偏好',[
         ['随兴趣',0],['随处走走',1],['找鼠标玩',2],['看画面变化',3]
-      ],'会停在一段距离外观察。看画面需要开启下方的画面观察和目光追踪。'),
+      ],'选「看画面变化」会优先走近变化处。「随兴趣」只会偶尔过去。',renderCurrentPage),
       sliderRow('roam_interval','散步间隔',4,90,1,'秒',{integer:true,hint:'大致的等待时间，偶尔也会多睡一会儿。'})
     ]));
     const access = state.platform === 'macos' ? h('button', {
@@ -1232,11 +1267,21 @@
         } catch (e) { toast(e.message); }
       },
     }, '屏幕录制权限') : null;
-    out.push(makeSection('暂停跟随时的视线', [
-      toggleRow('screen_gaze', '停稳后观察画面变化', '站着、坐着或清醒趴着时看所在屏幕。普通移动或点击不会打断走动、玩耍和休息。'),
+    const cfg = state.settings;
+    const approachHint = !cfg.roam_enabled ? '开启上方的「自由活动」后可以走过去。'
+      : !cfg.screen_gaze ? '需要开启「停稳后观察画面变化」。'
+      : ![0,3].includes(cfg.roam_interest) ? '请把活动偏好改为「看画面变化」或「随兴趣」。'
+      : '看到消息通知、视频等画面变化时，先看一会儿，再走近或小跑过去。关闭后只用目光追踪。';
+    out.splice(1,0,makeSection('画面观察', [
+      toggleRow('screen_gaze', '停稳后观察画面变化', '暂停跟随后，在清醒、空闲时观察小猫所在的屏幕。',renderCurrentPage),
+      toggleRow('roam_screen', '走近变化区域观察', approachHint),
+      sliderRow('roam_screen_gap', '观察距离', 64,480,8,'点',{
+        integer:true, hint:'与变化区域中心的最小间距。大尺寸小猫会额外留出空间。'
+      }),
       segmentedRow('focus_nearest', '优先看哪里', [['变化最大', false], ['离猫最近', true]],
         '每次只看一处。拿起球时优先看球。'),
     ], h('span',{},h('strong',{id:'screen-status'},'正在检查观察状态'),h('br'), '仅在本机比较低分辨率的明暗变化，不保存或上传画面。关闭或无法访问时，清醒停稳后看附近的球，没有球时看鼠标。'), access));
+    queueMicrotask(refreshScreenStatus);
     out.push(buildGaitSettings());
     out.push(
       makeSection(
@@ -2662,22 +2707,39 @@
     );
   }
 
-  // --- Page 6: Interactive Pointer Tester & Live 24-Action Gallery ---
+  // Toy examples share the existing player, scrubber, and skin selection.
+  const TOY_ACTIONS = [
+    ['推球', '前爪轮流推球向前走', 'push', 122],
+    ['拍球', '前爪碰到球面时将球拍开', 'bat', 83],
+    ['追球', '转身追上滚动的玩具', 'chase', 115],
+    ['飞扑', '压低身体后蹬地扑向玩具', 'pounce', 163],
+    ['抱球', '根据玩具大小，用前爪按住、抱住或扑飞球', 'hug', 158],
+    ['颠球', '抬起前爪把球颠向空中', 'toss', 116],
+  ];
+
+  function galleryTiming() {
+    const {toys, clip} = state.gallery;
+    if (!toys) return state.clips[clip] || [32, 2];
+    const frames = TOY_ACTIONS[clip][3];
+    return [frames, frames / 60];
+  }
+
   let pointerCycleTimer = 0;
 
   async function renderGalleryFrame() {
     const cvs = $('galleryCanvas');
-    if (!cvs || state.gallery.loadingFrame) return;
-    const { skin, clip, frame } = state.gallery;
+    if (trial || !cvs || state.gallery.loadingFrame) return;
+    const { skin, clip, frame, toys } = state.gallery;
+    const id = toys ? 'toy-' + TOY_ACTIONS[clip][2] : clip;
     const rev = skin === 'workshop' ? (state.workshop?.rev || 0) : state.skinRev;
     state.gallery.loadingFrame = true;
     try {
-      const buf = await fetchRgba(`/api/gallery/frame?skin=${encodeURIComponent(skin)}&clip=${clip}&frame=${frame}&rev=${rev}`);
-      if (!cvs.isConnected || state.gallery.clip !== clip || state.gallery.skin !== skin ||
+      const buf = await fetchRgba(`/api/gallery/frame?skin=${encodeURIComponent(skin)}&clip=${id}&frame=${frame}&rev=${rev}`);
+      if (!cvs.isConnected || state.gallery.toys !== toys || state.gallery.clip !== clip || state.gallery.skin !== skin ||
           (!state.gallery.playing && state.gallery.frame !== frame)) return;
       paintRgbaCanvas(cvs, buf, 288);
       const bar = $('galleryScrub');
-      const count = (state.clips[clip] && state.clips[clip][0]) || 32;
+      const [count] = galleryTiming();
       if (bar) {
         bar.max = String(count - 1);
         bar.value = String(frame);
@@ -2690,7 +2752,7 @@
       state.gallery.loadingFrame = false;
       // Coalesce requests during a slow frame or scrub to the newest target.
       if (state.page === 'playground' && (state.gallery.frame !== frame ||
-          state.gallery.clip !== clip || state.gallery.skin !== skin || !cvs.isConnected)) {
+          state.gallery.toys !== toys || state.gallery.clip !== clip || state.gallery.skin !== skin || !cvs.isConnected)) {
         renderGalleryFrame();
       }
     }
@@ -2705,8 +2767,26 @@
     clearInterval(pointerCycleTimer);
     pointerCycleTimer = 0;
 
-    // 1. Live 24-Action Player Card
-    const skinSel = h('select', { class: 'mac-select' });
+    const categories = h('div', {class:'segmented clip-category', role:'group', 'aria-label':'动作分类'});
+    for (const [toys, label] of [[false, '标准动作'], [true, '玩球动作']]) {
+      const active = state.gallery.toys === toys;
+      categories.append(h('button', {
+        type:'button', class:active ? 'active' : '', 'aria-pressed':String(active),
+        onClick:() => {
+          if (active) return;
+          Object.assign(state.gallery, {toys, clip:0, frame:0, lastTick:0, subClock:0});
+          renderCurrentPage();
+        },
+      }, label));
+    }
+    const size = Math.round(state.settings.toy_size);
+    const actions = state.gallery.toys
+      ? TOY_ACTIONS.map(([title, description, key]) => [
+          key === 'hug' ? (size <= 12 ? '按球' : size === 18 ? '抱球' : '扑飞') : title,
+          description,
+        ])
+      : GALLERY_ACTIONS;
+    const skinSel = h('select', { class:'mac-select', 'aria-label':'预览角色' });
     state.skins.forEach((sk) => {
       const opt = h('option', { value: String(sk.index) }, sk.name);
       if (state.gallery.skin === String(sk.index)) opt.selected = true;
@@ -2723,7 +2803,7 @@
     });
 
     const listEl = h('div', { class: 'gallery-list' });
-    GALLERY_ACTIONS.forEach(([title], idx) => {
+    actions.forEach(([title], idx) => {
       listEl.append(
         h(
           'button',
@@ -2744,9 +2824,8 @@
       );
     });
 
-    const clipMeta = state.clips[state.gallery.clip] || [32, 2.0];
-    const [clipFrames, clipSec] = clipMeta;
-    const [actTitle, actDesc] = GALLERY_ACTIONS[state.gallery.clip];
+    const [clipFrames, clipSec] = galleryTiming();
+    const [actTitle, actDesc] = actions[state.gallery.clip];
 
     const scrub = h('input', {
       id: 'galleryScrub',
@@ -2789,6 +2868,7 @@
         state.gallery.playing = !state.gallery.playing;
         state.gallery.lastTick = 0;
         syncPlayBtnLabel(e.currentTarget, state.gallery.playing);
+        syncGalleryPlayback();
       },
     });
     syncPlayBtnLabel(playBtn, state.gallery.playing);
@@ -2796,7 +2876,7 @@
     const galleryBlock = h(
       'div',
       { class: 'section-block' },
-      h('div', { class: 'section-title' }, h('span', {}, '24 种标准动作实时回放'), skinSel),
+      h('div', { class: 'section-title' }, categories, skinSel),
       h(
         'div',
         { class: 'surface-panel' },
@@ -2821,7 +2901,7 @@
             h(
               'div',
               { style: 'width:100%;padding-top:6px;border-top:1px solid var(--line-subtle)' },
-              h('div', { style: 'font-weight:620;font-size:13.5px' }, `${actTitle}（${clipFrames} 帧 · ${clipSec} 秒）`),
+              h('div', { style: 'font-weight:620;font-size:13.5px' }, `${actTitle}（${clipFrames} 帧 · ${Number(clipSec.toFixed(2))} 秒）`),
               h('div', { style: 'font-size:12px;color:var(--text-secondary);margin-top:2px' }, actDesc)
             )
           )
@@ -2975,32 +3055,45 @@
       )
     );
 
-    setTimeout(renderGalleryFrame, 0);
+    setTimeout(() => {
+      if (!listEl.isConnected) return;
+      const selected = listEl.querySelector('.active');
+      if (selected) listEl.scrollTop = selected.offsetTop - listEl.offsetTop - (listEl.clientHeight - selected.clientHeight) / 2;
+      renderGalleryFrame();
+      syncGalleryPlayback();
+    }, 0);
     return [h('div', { class: 'playground-wrap' }, galleryBlock, pointerBlock)];
   }
 
-  // Exact integer-frame + sub-frame remainder playback loop (never jumps backward by 1 frame after seek!)
-  function galleryAnimationLoop(now) {
-    drawStage(now);
-    if (state.page === 'playground' && state.gallery.playing && !document.hidden && state.clips.length) {
-      const [count, duration] = state.clips[state.gallery.clip] || [32, 2.0];
-      const frameDur = duration / Math.max(1, count);
-      if (state.gallery.lastTick > 0) {
-        const dt = Math.min(0.08, (now - state.gallery.lastTick) / 1000) * state.gallery.rate;
-        state.gallery.subClock += dt;
-        if (state.gallery.subClock >= frameDur) {
-          const steps = Math.floor(state.gallery.subClock / frameDur);
-          state.gallery.subClock -= steps * frameDur;
-          state.gallery.frame = (state.gallery.frame + steps) % count;
-          renderGalleryFrame();
-        }
-      }
-      state.gallery.lastTick = now;
-    } else {
-      state.gallery.lastTick = 0;
+  let galleryRAF = 0;
+  function syncGalleryPlayback() {
+    if (galleryRAF) cancelAnimationFrame(galleryRAF);
+    galleryRAF = 0;
+    state.gallery.lastTick = 0;
+    if (!trial && state.page === 'playground' && state.gallery.playing && !document.hidden && $('galleryCanvas')) {
+      galleryRAF = requestAnimationFrame(galleryAnimationLoop);
     }
-    requestAnimationFrame(galleryAnimationLoop);
   }
+
+  function galleryAnimationLoop(now) {
+    const g = state.gallery;
+    galleryRAF = 0;
+    if (trial || state.page !== 'playground' || !g.playing || document.hidden || !$('galleryCanvas')) return;
+    const [count, duration] = galleryTiming();
+    const frameDur = duration / count;
+    if (g.lastTick > 0) {
+      g.subClock += Math.min(0.08, (now - g.lastTick) / 1000) * g.rate;
+      const steps = Math.floor(g.subClock / frameDur);
+      if (steps > 0) {
+        g.subClock -= steps * frameDur;
+        g.frame = (g.frame + steps) % count;
+        renderGalleryFrame();
+      }
+    }
+    g.lastTick = now;
+    galleryRAF = requestAnimationFrame(galleryAnimationLoop);
+  }
+  document.addEventListener('visibilitychange', syncGalleryPlayback);
 
   // The desktop host owns the release source, download URL and output path.
   let update = { phase: 'idle' };
@@ -3168,18 +3261,10 @@
       ballThumbnails.set(style,item);
     }
     item.image.then(image=>{
-      if (canvas.isConnected && ballThumbnails.get(style)===item &&
-          (canvas.id!=='stageToy' || style===toyStyle())) {
+      if (canvas.isConnected && ballThumbnails.get(style)===item) {
         canvas.getContext('2d').putImageData(image,0,0);
       }
     }).catch(()=>{ if (ballThumbnails.get(style)===item) ballThumbnails.delete(style); });
-  }
-
-  function refreshBalls() {
-    const canvas=$('stageBall').firstElementChild;
-    canvas.id='stageToy';
-    $('stageBall').style.setProperty('--toy-scale',String(state.settings.toy_size / 20));
-    paintBall(canvas,toyStyle());
   }
 
   // Snapshot each placed toy before changing the picker. Older profiles
@@ -3221,18 +3306,6 @@
     s.toy_mixed=false;
     scheduleSave(true);
     renderCurrentPage();
-    previewToy();
-  }
-
-  function previewToy() {
-    refreshBalls();
-    // Wait for the preview renderer to see the new design. Only the
-    // most recent click gets to start an example.
-    const revision=saveRevision;
-    saveQueue.then(()=>{
-      if (revision===saveRevision && state.page==='toys' && !reduceMotion.matches)
-        runStage(STAGE_ACTIONS[4]);
-    });
   }
 
   function buildToyLibrary() {
@@ -3267,7 +3340,7 @@
       renderCurrentPage();
     };
     const size=sliderRow('toy_size','玩具大小',5,50,1,'%',{
-      integer:true, beforeChange:()=>toySlots(state.settings), hint:'5% 到 12% 用双爪按住，18% 抱住轻晃，其余尺寸扑飞。',afterSave:previewToy
+      integer:true, beforeChange:()=>toySlots(state.settings), hint:'5% 到 12% 用双爪按住，18% 抱住轻晃，其余尺寸扑飞。'
     });
     const rows=[size,h('div',{class:'setting-row toy-count'},
       h('button',{type:'button',class:'btn add-toy',disabled:count>=24,
@@ -3294,8 +3367,6 @@
     const [basic,...games]=buildToyOptions(s);
     return [picker,controls,shortcuts,basic,...games];
   }
-
-  $('stageBall').addEventListener('click',()=>switchPage('toys'));
 
   function pointerChoices(windows) {
     const s=state.settings;
@@ -3375,7 +3446,7 @@
       toys.push(
         toggleRow('toy_mixed','混合球款','依次展示毛线球、网球、足球和星扣球，保留每个玩具的大小。',renderCurrentPage),
         sliderRow('toy_inertia','滚动惯性',0.3,3,0.05,'倍',{hint:'数值越大，松开后滚得越远。'}),
-        toggleRow('toy_fetch','抛球巡回','仅在暂停跟随后生效。小猫会追球，再把球送回松手的位置。', renderCurrentPage),
+        toggleRow('toy_fetch','抛球巡回','暂停跟随后生效。小猫会追上球，回推时跟着鼠标的新位置转向。', renderCurrentPage),
         toggleRow('toy_autoplay','小猫自己玩','暂停跟随后，小猫会自己挑球，也可能邀请你一起玩。', renderCurrentPage),
         ...(includeFollow?[toggleRow('follow_enabled','跟随鼠标','两种绘制方式都可以跟随。开启跟随时，小猫不会自主巡回或玩球。',renderCurrentPage)]:[])
       );
@@ -3775,47 +3846,8 @@
       h('p',{class:'section-foot'},'直接在球上画。右键拖动或选择“旋转”可查看背面。图片按 2∶1 环绕球面，最多 4 个图层。点击“放到桌面”可把球作为独立玩具，并保留当前鼠标外观。'));
   }
 
-  // Live, transparent renders from the same rig used on the desktop.
-  const STAGE_ACTIONS = [
-    ['toy-push', '推球', 44, 122], ['toy-bat', '拍球', 21, 83], ['toy-chase', '追球', 43, 115],
-    ['toy-pounce', '飞扑', 36, 163], ['toy-hug', '抱球', 44, 158], ['toy-toss', '颠球', 36, 116],
-  ];
-  const stage = {
-    skin: -1, key: '', action: null, start: 0, deadline: 0, last: 0,
-    x: 0, y: 0, targetX: 0, targetY: 0, busy: false, request: 0,
-    idle: null, pending: false, upcoming: new Map(),
-  };
-  // Share the rig's 60 Hz clock. Keep one 3.5 s idle loop for the current
-  // gaze, cropped to the visible pixels so transparent padding isn't cached.
-  const IDLE_TICKS = 210;
-
-  function cropIdleFrame(buffer) {
-    const pixels = new Uint32Array(buffer);
-    let left=448, top=448, right=0, bottom=0;
-    for (let y=0; y<448; y++) {
-      const row=y*448;
-      let start=0, end=448;
-      while (start<end && !pixels[row+start]) start++;
-      if (start===end) continue;
-      while (!pixels[row+end-1]) end--;
-      left=Math.min(left,start);
-      right=Math.max(right,end);
-      top=Math.min(top,y);
-      bottom=y+1;
-    }
-    if (right<=left) return null;
-    const image=new ImageData(right-left,bottom-top);
-    const dst=new Uint32Array(image.data.buffer);
-    for (let y=top; y<bottom; y++) {
-      dst.set(pixels.subarray(y*448+left,y*448+right),(y-top)*image.width);
-    }
-    return {image,left,top};
-  }
-
-  function stageURL(index, action, tick, x, y, small) {
-    return '/api/stage/frame?' + new URLSearchParams({
-      index, action, tick, x: Math.round(x), y: Math.round(y), small: small ? 1 : 0, rev: state.skinRev, toy:stage.version,
-    });
+  function activeSkinIndex() {
+    return Math.max(0, state.skins.findIndex(s => s.name === state.settings.skin));
   }
 
   function subjectBounds(buffer, maxRow=160) {
@@ -3830,156 +3862,236 @@
     return {left,top,right,bottom};
   }
 
-  async function paintStageThumb(canvas, index, action, tick) {
+  // A single, static portrait per skin revision. Editing settings never
+  // starts an animation or fetches a full-size model.
+  let portraitKey = '';
+  async function refreshPortrait() {
+    const index = activeSkinIndex();
+    const key = JSON.stringify([index, state.settings.skin, state.skinRev]);
+    if (portraitKey === key) return;
+    portraitKey = key;
+    const avatar = $('avatarBtn');
+    avatar.title = state.settings.skin + ' · 切换角色';
+    avatar.setAttribute('aria-label', avatar.title);
+    const canvas = $('activePortrait');
     try {
-      const data = await fetchRgba(stageURL(index, action, tick, 0, 0, true));
-      if (index !== stage.skin || !canvas.isConnected) return;
-      const raw = h('canvas', { width:160, height:160 });
+      const data = await fetchRgba(`/api/skin/thumb?index=${index}&portrait=1&rev=${state.skinRev}`);
+      if (portraitKey !== key) return;
+      const raw = h('canvas', {width:160, height:160});
       paintRgbaCanvas(raw, data, 160);
-      const {left:x0,top:y0,right:x1,bottom:y1}=subjectBounds(data);
-      if(x1<=x0) return;
-      const ctx=canvas.getContext('2d');
-      ctx.clearRect(0,0,160,160);
-      if (action==='portrait') {
-        // Use the head, not the tail or the center of the square bitmap.
-        const head=subjectBounds(data,Math.round(y0+(y1-y0)*0.46));
-        const width=Math.max(40,(head.right-head.left)*1.28,(y1-y0)*0.80);
-        ctx.drawImage(raw,(head.left+head.right-width)/2,y0-width*.115,width,width,0,0,160,160);
-      } else {
-        const width=x1-x0+7, height=y1-y0+7;
-        const scale=Math.min(155/width,132/height);
-        ctx.drawImage(raw,x0-3,y0-3,width,height,(160-width*scale)/2,148-height*scale,
-          width*scale,height*scale);
-      }
-    } catch { loadThumbInto(canvas,index); }
-  }
-
-  function runStage(action) {
-    stage.upcoming.clear();
-    stage.action = action;
-    stage.start = performance.now();
-    stage.deadline = stage.start + action[3]*1000/60;
-    stage.request++;
-    document.querySelectorAll('.stage-action').forEach(b=>{
-      b.classList.toggle('demo-active',b.dataset.action===action[0]);
-    });
-    drawStage(stage.start,true);
-  }
-
-  // Only scripted actions are predictable. Render a small look-ahead so
-  // a variable round trip doesn't turn into uneven on-screen frame times.
-  function actionFrame(tick) {
-    const queue = stage.upcoming;
-    for (const key of queue.keys()) if (key < tick) queue.delete(key);
-    for (let i=tick; i<=Math.min(tick+2,stage.action[3]); i++) {
-      if (!queue.has(i)) {
-        queue.set(i,fetchRgba(stageURL(stage.skin,stage.action[0],i,0,0,false)).catch(()=>null));
-      }
-    }
-    return queue.get(tick);
-  }
-
-  function refreshStage() {
-    const index=Math.max(0,state.skins.findIndex(s=>s.name===state.settings.skin));
-    const key=JSON.stringify([index,state.settings.skin,state.skinRev,state.settings.toy_style,state.settings.toy_size,state.settings.toy_inertia,state.settings.yarn_model]);
-    if (key===stage.key) return;
-    stage.key=key;
-    stage.version=(stage.version||0)+1;
-    stage.idle=null;
-    stage.skin=index;
-    stage.action=null;
-    stage.upcoming.clear();
-    stage.request++;
-    stage.x=stage.targetX=0;stage.y=stage.targetY=0;
-    const avatar=$('avatarBtn');
-    avatar.title=state.settings.skin+' · 切换角色';
-    avatar.setAttribute('aria-label',avatar.title);
-    $('patCat').setAttribute('aria-label','轻拍'+state.settings.skin);
-    const buttons=STAGE_ACTIONS.map(action=>{
-      const icon=h('canvas',{width:160,height:160,'aria-hidden':'true'});
-      const size=Math.round(state.settings.toy_size);
-      const label=action[0]==='toy-hug'?(size<=12?'按球':size===18?'抱球':'扑飞'):action[1];
-      const button=h('button',{type:'button',class:'stage-action','data-action':action[0],
-        title:'预览'+label, onClick:()=>runStage(action)},icon,h('span',{},label));
-      return button;
-    });
-    $('stageActions').replaceChildren(...buttons);
-    drawStage(performance.now(),true);
-    paintStageThumb($('activePortrait'),index,'portrait',0);
-    buttons.forEach((b,i)=>paintStageThumb(b.querySelector('canvas'),index,STAGE_ACTIONS[i][0],STAGE_ACTIONS[i][2]));
-  }
-
-  async function drawStage(now, force=false) {
-    if (!state.settings || stage.skin<0 || $('app').classList.contains('wide')
-        || (window.innerWidth<=670 && !$('app').classList.contains('closed'))
-        || (!force && document.hidden)) return;
-    if (stage.busy) { stage.pending=true; return; }
-    const elapsed=now-stage.last;
-    const following=Math.abs(stage.targetX-stage.x)+Math.abs(stage.targetY-stage.y)>0.8;
-    if (!force && Math.round(now*.06) <= Math.round(stage.last*.06)) return;
-    if (!force && !stage.action && !following && reduceMotion.matches) return;
-    if (stage.action && now >= stage.deadline) {
-      stage.action=null;
-      stage.upcoming.clear();
-      document.querySelectorAll('.demo-active').forEach(b=>b.classList.remove('demo-active'));
-    }
-    stage.last=now;
-    const k=1-Math.exp(-Math.min(elapsed,80)/95);
-    stage.x+=(stage.targetX-stage.x)*k;stage.y+=(stage.targetY-stage.y)*k;
-    const action=stage.action?.[0]||'sit';
-    const x = Math.round(following ? stage.x : stage.targetX);
-    const y = Math.round(following ? stage.y : stage.targetY);
-    let tick = Math.max(0,Math.round(now*.06) - (stage.action ? Math.round(stage.start*.06) : 0));
-    let idle = null;
-    if (!stage.action && !following) {
-      if (stage.idle?.x !== x || stage.idle.y !== y) {
-        stage.idle = {x, y, frames:new Map()};
-      }
-      idle = stage.idle;
-      tick %= IDLE_TICKS;
-    }
-    const request=stage.request;
-    stage.busy=true;
-    try {
-      const cached=idle?.frames.get(tick);
-      if (cached) {
-        const ctx=$('heroCat').getContext('2d');
-        ctx.clearRect(0,0,448,448);
-        ctx.putImageData(cached.image,cached.left,cached.top);
-      } else {
-        const data=stage.action ? await actionFrame(tick) : await fetchRgba(stageURL(stage.skin,action,tick,x,y,false));
-        if (request!==stage.request || data?.byteLength!==448*448*4) return;
-        paintRgbaCanvas($('heroCat'),data,448);
-        if (idle) idle.frames.set(tick,cropIdleFrame(data));
-      }
-      if ($('stage').dataset.pose!==action) $('stage').dataset.pose=action;
+      const {top, bottom} = subjectBounds(data);
+      const head = subjectBounds(data, Math.round(top + (bottom - top) * 0.46));
+      const width = Math.max(40, (head.right - head.left) * 1.28, (bottom - top) * 0.80);
+      const ctx = canvas.getContext('2d');
+      ctx.clearRect(0, 0, 160, 160);
+      ctx.drawImage(raw, (head.left + head.right - width) / 2, top - width * 0.115, width, width, 0, 0, 160, 160);
     } catch {
-      if (!$('stage').dataset.pose) loadThumbInto($('heroCat'),stage.skin);
-    } finally {
-      stage.busy=false;
-      // If a frame took longer than one refresh, request the current pose
-      // immediately. Never accumulate a backlog of old mouse positions.
-      if (stage.pending || request!==stage.request) {
-        stage.pending=false;
-        drawStage(performance.now(),request!==stage.request);
+      if (portraitKey === key) {
+        portraitKey = '';
+        loadThumbInto(canvas, index);
       }
     }
   }
 
-  $('stage').addEventListener('pointermove',event=>{
-    const box=$('stage').getBoundingClientRect();
-    stage.targetX=((event.clientX-box.left)/box.width-0.5)*200;
-    stage.targetY=((event.clientY-box.top)/box.height-0.5)*200;
+  // In-window mouse play uses a separate instance of the desktop controller.
+  // Only the small pet/portal/pointer layers cross the WebView boundary.
+  const trialArea = $('mouseTrial');
+  const trialSprites = trialArea.querySelector('.trial-sprites');
+  const trialDecoder = new TextDecoder();
+  let trial = null;
+
+  function paintTrial(buffer) {
+    const bytes = new Uint8Array(buffer);
+    const split = bytes.indexOf(10);
+    if (split < 0) throw new Error('试玩画面格式错误');
+    const [fps, layers] = JSON.parse(trialDecoder.decode(bytes.subarray(0, split)));
+    let offset = split + 1;
+    layers.forEach(([x, y, size, n], i) => {
+      const canvas = trialSprites.children[i] || trialSprites.appendChild(h('canvas'));
+      if (canvas.width !== n) canvas.width = canvas.height = n;
+      canvas.style.width = canvas.style.height = size + 'px';
+      canvas.style.transform = 'translate(' + x + 'px,' + y + 'px)';
+      const pixels = new Uint8ClampedArray(buffer, offset, n * n * 4);
+      canvas.getContext('2d').putImageData(new ImageData(pixels, n, n), 0, 0);
+      offset += pixels.length;
+    });
+    while (trialSprites.children.length > layers.length) trialSprites.lastChild.remove();
+    trialArea.classList.toggle('ready', layers.length > 0);
+    return fps;
+  }
+
+  function queueTrial(t) {
+    if (t !== trial || !t.id || t.raf || t.busy || document.hidden) return;
+    t.raf = requestAnimationFrame(now => sampleTrial(t, now));
+  }
+
+  async function sampleTrial(t, now) {
+    t.raf = 0;
+    if (t !== trial || document.hidden) return;
+    const active = t.inside || now < t.settle;
+    if (!t.dirty && !t.edges.length && !t.wheel) {
+      if (!active) return;
+      if (now - t.last < 1000 / t.fps - 1) return queueTrial(t);
+    }
+    const w = trialArea.clientWidth, h = trialArea.clientHeight;
+    if (!w || !h) return;
+    // Keep both edges of a tap even when down and up occur in one frame.
+    // Ordinary movement can always coalesce to the newest position.
+    const edge = t.edges.shift();
+    const {x, y, buttons, peak} = edge || t;
+    const query = new URLSearchParams({
+      id:t.id, w, h, x:Math.round(x ?? w / 2), y:Math.round(y ?? h / 2),
+      buttons, peak:Math.round(peak), wheel:edge ? 0 : Math.round(t.wheel),
+      scale:Math.min(window.devicePixelRatio || 1, 2),
+      edge:Math.min(screen.width, screen.height) || 1080, hover:t.inside ? 1 : 0,
+    });
+    if (!edge) { t.dirty = false; t.wheel = 0; t.peak = 0; }
+    t.last = now;
+    t.busy = true;
+    try {
+      const buf = await fetchRgba('/api/trial/frame?' + query);
+      if (trial === t) t.fps = paintTrial(buf);
+    } catch {
+      if (trial === t) {
+        setTrial(false);
+        toast('试玩区暂时无法加载，请重新打开。');
+      }
+    } finally {
+      t.busy = false;
+      if (active || t.edges.length || t.dirty || t.wheel) queueTrial(t);
+    }
+  }
+
+  function endTrial() {
+    const old = trial;
+    trial = null;
+    if (old?.raf) cancelAnimationFrame(old.raf);
+    if (old?.id) rpc('end_trial', {id:old.id}).catch(()=>{});
+    trialArea.classList.remove('ready', 'inside');
+    trialSprites.replaceChildren();
+  }
+
+  async function beginTrial() {
+    endTrial();
+    const t = trial = {id:0, inside:false, edges:[], buttons:0, peak:0, wheel:0,
+      fps:60, last:0, settle:0, dirty:true, skin:state.settings.skin, rev:state.skinRev};
+    try {
+      if (pendingSave) scheduleSave(true);
+      await saveQueue;
+      if (trial !== t) return;
+      const {id} = await rpc('begin_trial');
+      if (trial !== t) return rpc('end_trial', {id});
+      t.id = id;
+      const mode = state.settings.cursor;
+      trialArea.dataset.cursor = mode === 'yarn' || state.platform === 'windows' ? mode : 'native';
+      queueTrial(t);
+    } catch (e) {
+      if (trial === t) { setTrial(false); toast(e.message); }
+    }
+  }
+
+  function setTrial(open) {
+    if (!state.settings || open === !!trial) return;
+    closeMenus();
+    finishRecording();
+    pageTransition?.skipTransition();
+    arrival?.cancel();
+    const gear = $('gearBtn');
+    gear.title = open ? '展开设置' : '收起设置，试玩鼠标';
+    gear.setAttribute('aria-label',gear.title);
+    gear.setAttribute('aria-expanded',String(!open));
+    $('settingsPane').hidden = open;
+    trialArea.hidden = !open;
+    if (open) {
+      if (pointerCycleTimer) {clearInterval(pointerCycleTimer);pointerCycleTimer=0;}
+      gear.focus({preventScroll:true});
+      beginTrial();
+    } else {
+      endTrial();
+      if (state.page === 'playground') {
+        rpc('set_live_preview',{enabled:true}).catch(()=>{});
+        renderGalleryFrame();
+      }
+    }
+    syncGalleryPlayback();
+  }
+
+  function moveTrial(e) {
+    const t = trial;
+    if (!t) return;
+    const bounds = trialArea.getBoundingClientRect();
+    const x = e.clientX - bounds.left, y = e.clientY - bounds.top;
+    if (x < 0 || x > bounds.width || y < 0 || y > bounds.height) return leaveTrial();
+    t.x = x;
+    t.y = y;
+    if (!t.inside) {
+      t.inside = true;
+      trialArea.classList.add('inside');
+    }
+    if (t.press) t.peak = Math.max(t.peak, Math.hypot(x-t.press.x, y-t.press.y));
+    const buttons = e.buttons & 7;
+    if (t.buttons !== buttons) {
+      if (!t.buttons) t.press = {x,y};
+      if (!buttons) t.press = null;
+      t.buttons = buttons;
+      if (t.edges.length >= 12) t.edges.splice(0, 2);
+      t.edges.push({x, y, buttons, peak:t.peak});
+    }
+    trialArea.style.setProperty('--trial-x', x+'px');
+    trialArea.style.setProperty('--trial-y', y+'px');
+    t.dirty = true;
+    queueTrial(t);
+  }
+
+  function leaveTrial() {
+    const t = trial;
+    if (!t || !t.inside) return;
+    trialArea.classList.remove('inside');
+    t.inside = false;
+    t.edges.length = 0;
+    t.press = null;
+    t.buttons = t.wheel = t.peak = 0;
+    // Finish the release and braking at the last in-bounds point.
+    t.settle = performance.now() + 1400;
+    t.dirty = true;
+    queueTrial(t);
+  }
+
+  for (const name of ['mouseenter','mousemove','mousedown','mouseup']) {
+    trialArea.addEventListener(name, e => {
+      if (name === 'mousedown') e.preventDefault();
+      moveTrial(e);
+    });
+  }
+  trialArea.addEventListener('mouseleave', leaveTrial);
+  for (const name of ['contextmenu','auxclick','dragstart']) {
+    trialArea.addEventListener(name,e=>e.preventDefault());
+  }
+  trialArea.addEventListener('wheel', e => {
+    if (!trial) return;
+    e.preventDefault();
+    moveTrial(e);
+    const delta = -e.deltaY * (e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 120 : 1.5);
+    if (delta * trial.wheel < 0) trial.wheel = 0;
+    trial.wheel = clampVal(trial.wheel + delta, -1920, 1920);
+  }, {passive:false});
+  window.addEventListener('blur', leaveTrial);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) leaveTrial();
+    else if (trial) {trial.dirty=true;queueTrial(trial);}
   });
-  $('stage').addEventListener('pointerleave',()=>{ stage.targetX=stage.targetY=0; });
-  $('patCat').addEventListener('click',()=>runStage(STAGE_ACTIONS[1]));
-  $('stage').addEventListener('wheel',e=>{
-    if (Math.abs(e.deltaY)>0.25 && stage.action?.[0]!=='roll') runStage(['roll','翻滚',13,63]);
-  },{passive:true});
-  document.addEventListener('visibilitychange',()=>{
-    if (document.hidden) stage.idle=null;
-    else drawStage(performance.now(),true);
-  });
+  new ResizeObserver(() => {
+    if (!trial) return;
+    if (trial.x != null) {
+      trial.x = Math.min(trial.x, trialArea.clientWidth);
+      trial.y = Math.min(trial.y, trialArea.clientHeight);
+    }
+    trial.dirty = true;
+    queueTrial(trial);
+  }).observe(trialArea);
+  window.addEventListener('miaostep-expand-settings',()=>setTrial(false));
+  $('gearBtn').addEventListener('click',()=>setTrial(!trial));
+  $('closeBtn').addEventListener('click',()=>setTrial(true));
 
   const tabGroup = {pointer:'pointer',follow:'pointer',click:'pointer',yarn:'pointer',toys:'actions',
     actions:'actions',motion:'actions',rest:'actions',bubbles:'actions',playground:'actions',
@@ -3996,18 +4108,6 @@
     renderChrome();
   });
   closeMenus();
-
-  function showSettings(open) {
-    $('app').classList.toggle('closed',!open);
-    $('gearBtn').setAttribute('aria-expanded',String(open));
-    $('settingsPane').inert=!open;
-    if(!open) {
-      closeMenus();
-      finishRecording();
-      $('gearBtn').focus({preventScroll:true});
-      drawStage(performance.now(),true);
-    }
-  }
 
   function closeMenus() {
     $('settingsMenu').hidden=!dockedNav.matches;
@@ -4084,19 +4184,10 @@
   $('openSkins').addEventListener('click',()=>switchPage('general'));
   $('openToys').addEventListener('click',()=>switchPage('toys'));
   $('openGallery').addEventListener('click',()=>{
-    state.gallery.skin=String(stage.skin);
     state.gallery.playing=true;
     switchPage('playground');
   });
   $('avatarBtn').addEventListener('click',showSkinPicker);
-  $('gearBtn').addEventListener('click',()=>{
-    if(widePages.includes(state.page)) returnToSettings();
-    else showSettings($('app').classList.contains('closed'));
-  });
-  $('closeBtn').addEventListener('click',()=>{
-    if (widePages.includes(state.page)) returnToSettings();
-    else showSettings(false);
-  });
   $('menuBtn').addEventListener('click',()=>{
     const open=$('settingsMenu').hidden;
     closeMenus();
@@ -4114,11 +4205,13 @@
   document.addEventListener('keydown',e=>{
     if(recording || e.isComposing) return;
     if((e.metaKey||e.ctrlKey) && e.key.toLowerCase()==='f' && !widePages.includes(state.page)) {
-      e.preventDefault();closeMenus();showSettings(true);setSearch(true);
+      e.preventDefault();setTrial(false);closeMenus();setSearch(true);
     }
     if(e.key!=='Escape'||e.defaultPrevented)return;
     if((!dockedNav.matches && !$('settingsMenu').hidden) || !$('skinPicker').hidden) {
       e.preventDefault();closeMenus();
+    }else if(trial) {
+      e.preventDefault();setTrial(false);
     }else if(!$('searchWrap').hidden || widePages.includes(state.page)) {
       e.preventDefault();returnToSettings();
     }
@@ -4126,7 +4219,6 @@
 
   function renderChrome(){
     const wide=widePages.includes(state.page) && !state.search;
-    if (wide) stage.idle=null;
     const group=tabGroup[state.page];
     $('app').classList.toggle('wide',wide);
     $('app').dataset.view=state.page;
@@ -4135,11 +4227,9 @@
     $('topbarTitle').textContent=state.search?'搜索设置':primary&&!dockedNav.matches?'设置':PAGE_META[state.page][0];
     $('searchBtn').hidden=wide;
     $('mainTabs').hidden=wide||!$('searchWrap').hidden;
-    $('closeBtn').hidden=wide;
     $('openSkins').classList.toggle('active',state.page==='general');
     $('openToys').classList.toggle('active',state.page==='toys');
     $('openGallery').classList.toggle('active',state.page==='playground');
-    $('gearBtn').classList.toggle('in-editor',wide);
     document.querySelectorAll('[data-tab]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.tab===group)));
     for (const button of navItems) {
       const active = button.dataset.page === state.page;
@@ -4153,13 +4243,14 @@
   let pageRequest = 0;
   function switchPage(page) {
     if(!PAGE_META[page])return;
+    setTrial(false);
     closeMenus();
     const request = ++pageRequest;
     pageTransition?.skipTransition();
     arrival?.cancel();
-    const animate = !reduceMotion.matches && page !== state.page && !$('app').classList.contains('closed');
+    const animate = !reduceMotion.matches && page !== state.page;
     const step = pageOrder.indexOf(page) < pageOrder.indexOf(state.page) ? -1 : 1;
-    // Capture only the settings card. The preview keeps playing during a switch.
+    // Animate only the changing settings page, keeping navigation fixed.
     if (animate && document.startViewTransition && !widePages.includes(page) && !widePages.includes(state.page)) {
       document.documentElement.style.setProperty('--card-step', String(step));
       const transition = document.startViewTransition(() => {
@@ -4187,14 +4278,16 @@
     if(!widePages.includes(state.page))lastSettingsPage=state.page;
     if(page==='yarn')lastSettingsPage='pointer';
     if(pointerCycleTimer){clearInterval(pointerCycleTimer);pointerCycleTimer=0;}
+    if (page === 'playground' && state.page !== 'playground') {
+      state.gallery.skin = String(activeSkinIndex());
+    }
     state.page=page;
-    showSettings(true);
+    if (page !== 'playground') syncGalleryPlayback();
     if (page === 'shortcuts' || page === 'toys') syncDesktop();
     $('pageContainer').scrollTop=0;
     rpc('set_live_preview',{enabled:page==='playground'}).catch(()=>{});
     renderCurrentPage();
     if (dockedNav.matches) navItems[pageOrder.indexOf(page)]?.scrollIntoView({block:'nearest'});
-    if(!widePages.includes(page))drawStage(performance.now(),true);
   }
 
   function renderCurrentPage() {
@@ -4413,7 +4506,6 @@
           }
         });
       }
-      requestAnimationFrame(galleryAnimationLoop);
     } catch (e) {
       $('pageContainer').textContent = '面板初始化失败：' + e.message;
     }

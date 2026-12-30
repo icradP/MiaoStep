@@ -14,8 +14,21 @@ pub const NEXT: u32 = 4;
 pub const ADD_TOY: u32 = 5;
 pub const REMOVE_TOY: u32 = 6;
 pub const CLEAR_TOYS: u32 = 7;
+pub const SHOW: u32 = 8;
+pub const HIDE: u32 = 9;
+pub const SETTINGS: u32 = 10;
+pub const ROAM: u32 = 11;
+pub const AUTOPLAY: u32 = 12;
+pub const FETCH: u32 = 13;
+pub const DRAWING: u32 = 14;
+pub const BALL: u32 = 15;
+pub const ACTIONS: u32 = 16;
+pub const PUSH: u32 = 17;
+pub const HUNT: u32 = 18;
+pub const TIDY: u32 = 19;
 pub const SKIN: u32 = 100;
-pub const COMMANDS: [&str; 7] = [
+pub const MAX_BINDINGS: usize = COMMANDS.len() + 64;
+pub const COMMANDS: [&str; 19] = [
     "follow",
     "visible",
     "previous",
@@ -23,10 +36,23 @@ pub const COMMANDS: [&str; 7] = [
     "add_toy",
     "remove_toy",
     "clear_toys",
+    "show",
+    "hide",
+    "settings",
+    "roam",
+    "autoplay",
+    "fetch",
+    "drawing",
+    "ball",
+    "actions",
+    "push",
+    "hunt",
+    "tidy",
 ];
 
-pub fn toy_keys() -> Keys {
+pub fn default_keys() -> Keys {
     [
+        ("visible", "KeyH"),
         ("add_toy", "ArrowUp"),
         ("remove_toy", "ArrowDown"),
         ("clear_toys", "KeyX"),
@@ -104,6 +130,24 @@ fn chord(value: &str) -> Option<(u32, u32)> {
     Some((mask, if cfg!(windows) { win } else { mac }))
 }
 
+/// Offer the new default once. Preserve custom bindings and never take a
+/// physical chord already used by another command, even in a different order.
+pub fn migrate_visibility(keys: &mut Keys) {
+    let default = "Control+Alt+Shift+KeyH";
+    if !keys.contains_key("visible") && !keys.values().any(|key| chord(key) == chord(default)) {
+        keys.insert("visible".into(), default.into());
+    }
+}
+
+pub fn game(command: u32) -> Option<&'static str> {
+    match command {
+        PUSH => Some("push"),
+        HUNT => Some("hunt"),
+        TIDY => Some("tidy"),
+        _ => None,
+    }
+}
+
 pub fn validate(keys: &Keys) -> Result<(), String> {
     let mut used = BTreeSet::new();
     for (cmd, value) in keys {
@@ -146,6 +190,14 @@ pub fn apply(s: &mut Settings, cats: &[Cat], cmd: u32) -> bool {
     match cmd {
         FOLLOW => s.follow_enabled = !s.follow_enabled,
         VISIBLE => s.pet_visible = !s.pet_visible,
+        SHOW => s.pet_visible = true,
+        HIDE => s.pet_visible = false,
+        ROAM => s.roam_enabled = !s.roam_enabled,
+        AUTOPLAY => s.toy_autoplay = !s.toy_autoplay,
+        FETCH => s.toy_fetch = !s.toy_fetch,
+        DRAWING => s.cursor_mode = !s.cursor_mode,
+        BALL => s.cursor = if s.cursor == "yarn" { "native" } else { "yarn" }.into(),
+        ACTIONS => s.actions_enabled = !s.actions_enabled,
         ADD_TOY => s.set_toy_count(if s.toys_enabled { s.toy_count + 1 } else { 1 }),
         REMOVE_TOY if s.toys_enabled => s.set_toy_count(s.toy_count.saturating_sub(1)),
         REMOVE_TOY | CLEAR_TOYS => s.set_toy_count(0),
@@ -190,6 +242,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn panel_actions_work_independently_of_the_follow_and_visibility_flags() {
+        let mut s = Settings::desktop();
+        s.follow_enabled = false;
+        for cmd in [HIDE, HIDE, SHOW, SHOW] {
+            assert!(apply(&mut s, &[], cmd));
+            assert_eq!(s.pet_visible, cmd == SHOW);
+            assert!(!s.follow_enabled);
+        }
+        s.cursor = "native".into();
+        for cmd in [ROAM, AUTOPLAY, FETCH, DRAWING, BALL, ACTIONS] {
+            let saved = s.clone();
+            assert!(apply(&mut s, &[], cmd) && s != saved);
+            assert!(apply(&mut s, &[], cmd));
+            assert_eq!(s, saved);
+        }
+        for name in ["push", "hunt", "tidy"] {
+            let id = COMMANDS.iter().position(|k| *k == name).unwrap() as u32 + 1;
+            assert_eq!(game(id), Some(name));
+        }
+        assert_eq!(COMMANDS[SETTINGS as usize - 1], "settings");
+    }
+
+    #[test]
+    fn every_shortcut_and_all_64_avatars_fit_in_the_desktop_key_table() {
+        let cats: Vec<Cat> = (0..64)
+            .map(|n| Cat {
+                name: format!("Cat {n}"),
+                ..Cat::default()
+            })
+            .collect();
+        let mut s = Settings::desktop();
+        let names = COMMANDS
+            .map(str::to_owned)
+            .into_iter()
+            .chain(cats.iter().map(|c| format!("skin:{}", c.name)));
+        for (i, name) in names.enumerate() {
+            let mods = ["Control", "Alt", "Control+Shift", "Alt+Shift"][i / 26];
+            s.hotkeys.insert(
+                name,
+                format!("{mods}+Key{}", (b'A' + (i % 26) as u8) as char),
+            );
+        }
+        validate(&s.hotkeys).unwrap();
+        let keys = bindings(&s, &cats);
+        assert_eq!(keys.len(), MAX_BINDINGS);
+        assert!(keys.iter().any(|k| k.action == SKIN + 63));
+    }
+
+    #[test]
     fn old_profiles_and_desktop_commands_keep_follow_and_visibility_independent() {
         let mut s = serde_json::from_str::<Settings>(r#"{"skin":"A"}"#).unwrap();
         let cats = ["A", "B", "C"].map(|name| Cat {
@@ -223,7 +324,10 @@ mod tests {
             .into_iter()
             .map(|b| b.action)
             .collect::<BTreeSet<_>>();
-        assert_eq!(ids, BTreeSet::from([ADD_TOY, REMOVE_TOY, CLEAR_TOYS]));
+        assert_eq!(
+            ids,
+            BTreeSet::from([VISIBLE, ADD_TOY, REMOVE_TOY, CLEAR_TOYS])
+        );
         assert!(apply(&mut s, &[], REMOVE_TOY));
         assert!(!s.toys_enabled);
         for i in 1..=26 {

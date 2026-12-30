@@ -64,6 +64,8 @@
   "pickup": true,
   "pickup_delay": 0.18,
   "roam_enabled": true,
+  "roam_screen": true,
+  "roam_screen_gap": 96,
   "roam_interest": 0,
   "roam_interval": 12,
   "toy_push_forever": false,
@@ -95,7 +97,9 @@
   "sleep_fps": 12,
   "follow_enabled": true,
   "pet_visible": true,
+  "hotkeys_version": 1,
   "hotkeys": {
+    "visible": "Control+Alt+Shift+KeyH",
     "add_toy": "Control+Alt+Shift+ArrowUp",
     "remove_toy": "Control+Alt+Shift+ArrowDown",
     "clear_toys": "Control+Alt+Shift+KeyX"

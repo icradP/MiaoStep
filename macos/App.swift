@@ -472,6 +472,11 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
     }
 
     private func runCommand(_ action: UInt32) {
+        if action == 10 { // controls::SETTINGS, independent of pet visibility
+            showSettings()
+            panelWindow?.expandSettings()
+            return
+        }
         guard miaostep_command(action) != 0 else { NSSound.beep(); return }
         syncControls()
         panelWindow?.syncDesktopControls()

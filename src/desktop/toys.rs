@@ -946,6 +946,16 @@ impl World {
                 cfg.toy_autoplay
             }
         {
+            // A throw locks the chase, not the return address. Let a free
+            // pointer redirect the ball only once the cat has reached it.
+            // Text drags, wheel gestures and unrelated clicks are not a hand-off.
+            if self.behavior.deliver
+                && matches!(self.phase, Phase::Reach | Phase::Carry)
+                && i.buttons == 0
+                && i.wheel == 0
+            {
+                self.behavior.player = Some(point);
+            }
             self.play(dt, ground, yaw, i.points, board, point, cfg);
         } else if self.phase != Phase::Rest || self.action.is_some() {
             self.rest(2.2);
@@ -2135,6 +2145,67 @@ mod tests {
     }
 
     #[test]
+    fn a_thrown_ball_returns_to_the_new_pointer_even_if_it_moved_during_the_chase() {
+        let mut pet = player();
+        pet.scene.motion.settings.toy_autoplay = false;
+        pet.sample(scene());
+        let start = vec2(460., 320.);
+        pet.toys.balls[0].pos = start;
+        for i in 0..16 {
+            pet.sample(at(start + vec2(7. * i as f32, 0.), 1));
+        }
+        pet.sample(at(vec2(565., 320.), 0));
+        assert!(pet.toys.fetching);
+        let next = vec2(240., 125.);
+        for _ in 0..1000 {
+            pet.sample(at(next, 0));
+            if pet.toys.phase == Phase::Offer {
+                break;
+            }
+        }
+        assert_eq!(pet.toys.phase, Phase::Offer);
+        assert!((pet.toys.balls[0].pos - next).length() < 40.);
+    }
+
+    #[test]
+    fn moving_the_pointer_during_delivery_steers_the_ball_to_the_new_location() {
+        for target in [vec2(165., 118.), vec2(836., 488.), vec2(372., 544.)] {
+            let mut pet = player();
+            for _ in 0..800 {
+                pet.sample(scene());
+                if pet.toys.phase == Phase::Carry {
+                    break;
+                }
+            }
+            assert_eq!(pet.toys.phase, Phase::Carry);
+            let old = vec2(scene().x, scene().y);
+            for _ in 0..170 {
+                if (pet.toys.balls[0].pos - old).length() < 60. {
+                    break;
+                }
+                pet.sample(scene());
+            }
+            assert_eq!(pet.toys.phase, Phase::Carry);
+            let mut previous = pet.toys.balls[0].pos;
+            for _ in 0..820 {
+                pet.sample(at(target, 0));
+                let ball = pet.toys.balls[0].pos;
+                assert!((ball - previous).length() < 5., "ball jumped to {ball:?}");
+                previous = ball;
+                if pet.toys.phase == Phase::Offer {
+                    break;
+                }
+            }
+            assert_eq!(
+                pet.toys.phase,
+                Phase::Offer,
+                "target={target:?}, ball={previous:?}"
+            );
+            assert!((previous - target).length() < 40.);
+        }
+    }
+
+    #[test]
     fn unrelated_pointer_travel_and_clicks_leave_the_whole_round_unchanged() {
         let mut quiet = player();
         let mut busy = player();
@@ -2590,6 +2661,40 @@ mod tests {
         p.toys.age = 31.;
         p.sample(scene());
         assert_eq!(p.toys.phase, Phase::Notice);
+    }
+
+    #[test]
+    fn ground_pursuit_obeys_follow_speed_without_skipping_the_run_up() {
+        for rate in [0.4, 1., 2.] {
+            let mut pet = player();
+            let cfg = &mut pet.scene.motion.settings;
+            cfg.follow_speed = rate;
+            cfg.portal = false;
+            cfg.dash = false;
+            cfg.run = true;
+            let mut peak = 0.0f32;
+            let mut reached = false;
+            for _ in 0..900 {
+                let before = pet.last_ground.unwrap();
+                pet.sample(scene());
+                let step = (pet.last_ground.unwrap() - before).length();
+                if pet.toys.phase == Phase::Approach {
+                    peak = peak.max(step);
+                    assert!(
+                        step <= 3.12 * scene().points * scene().dt * rate + 0.01,
+                        "{rate}x step={step}"
+                    );
+                }
+                if pet.toys.phase == Phase::Carry {
+                    reached = true;
+                    break;
+                }
+            }
+            assert!(
+                reached && peak > 3. * scene().points * scene().dt * rate,
+                "{rate}x peak={peak}"
+            );
+        }
     }
 
     #[test]

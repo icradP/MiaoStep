@@ -45,6 +45,7 @@ uint8_t miaostep_screen_mode(float *x, float *y);
 void miaostep_screen_access(uint8_t available);
 void miaostep_screen_grid(MiaoDisplay display, const uint8_t *luma, size_t count);
 typedef struct { uint32_t action, modifiers, key; } MiaoBinding;
+size_t miaostep_binding_capacity(void);
 size_t miaostep_bindings(MiaoBinding *items, size_t capacity);
 void miaostep_report_keys(const uint32_t *actions, size_t count);
 uint8_t miaostep_command(uint32_t action);

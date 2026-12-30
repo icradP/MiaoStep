@@ -120,6 +120,8 @@ pub struct Settings {
     pub pickup: bool,
     pub pickup_delay: f32,
     pub roam_enabled: bool,
+    pub roam_screen: bool,
+    pub roam_screen_gap: f32,
     #[serde(deserialize_with = "whole_number")]
     pub roam_interest: u8,
     pub roam_interval: f32,
@@ -169,6 +171,7 @@ pub struct Settings {
     pub follow_enabled: bool,
     pub pet_visible: bool,
     pub hotkeys: crate::controls::Keys,
+    pub hotkeys_version: u8,
     pub auto_pause: bool,
     pub auto_check_updates: bool,
     pub actions_enabled: bool,
@@ -410,6 +413,8 @@ impl Default for Settings {
             pickup: true,
             pickup_delay: 0.18,
             roam_enabled: true,
+            roam_screen: true,
+            roam_screen_gap: 96.,
             roam_interest: 0,
             roam_interval: 12.,
             toy_push_forever: false,
@@ -449,6 +454,7 @@ impl Default for Settings {
             follow_enabled: true,
             pet_visible: true,
             hotkeys: Default::default(),
+            hotkeys_version: 1,
             auto_pause: true,
             auto_check_updates: true,
             actions_enabled: true,
@@ -701,7 +707,7 @@ impl Settings {
     // hosts and the gallery start from this one interactive profile.
     pub(crate) fn desktop() -> Self {
         Self {
-            hotkeys: crate::controls::toy_keys(),
+            hotkeys: crate::controls::default_keys(),
             size_points: 112,
             auto_size: true,
             spin_px: 96.,
@@ -865,6 +871,7 @@ impl Settings {
         self.toy_push_route = self.toy_push_route.min(3);
         self.pickup_delay = self.pickup_delay.clamp(0.12, 1.2);
         self.roam_interest = self.roam_interest.min(3);
+        self.roam_screen_gap = self.roam_screen_gap.clamp(64., 480.);
         self.roam_interval = self.roam_interval.clamp(4., 90.);
         self.toy_tries = self.toy_tries.clamp(1, 5);
         self.toy_run_weight = self.toy_run_weight.clamp(0., 100.);
@@ -991,7 +998,9 @@ impl Settings {
         let text = text.trim_start_matches('\u{feff}');
         let mut cfg = serde_json::from_str::<Self>(text).ok()?;
         if !text.contains("\"hotkeys\"") {
-            cfg.hotkeys = crate::controls::toy_keys();
+            cfg.hotkeys = crate::controls::default_keys();
+        } else if !text.contains("\"hotkeys_version\"") {
+            crate::controls::migrate_visibility(&mut cfg.hotkeys);
         }
         // Older panels wrote all defaults to disk. Migrate just the legacy
         // default, keeping custom labels and explicit edits in newer files.
@@ -1085,6 +1094,27 @@ impl Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn migrate_visibility_once_without_reclaiming_cleared_or_occupied_chords() {
+        let chord = "Control+Alt+Shift+KeyH";
+        let mut old = Settings::from_profile(r#"{"hotkeys":{"follow":"Alt+KeyF"}}"#).unwrap();
+        assert_eq!(old.hotkeys["visible"], chord);
+        assert_eq!(old.hotkeys["follow"], "Alt+KeyF");
+        old.hotkeys.remove("visible");
+        let saved = serde_json::to_string(&old).unwrap();
+        assert!(
+            !Settings::from_profile(&saved)
+                .unwrap()
+                .hotkeys
+                .contains_key("visible")
+        );
+        let occupied =
+            Settings::from_profile(r#"{"hotkeys":{"follow":"Alt+Shift+Control+KeyH"}}"#).unwrap();
+        assert!(!occupied.hotkeys.contains_key("visible"));
+        let custom = Settings::from_profile(r#"{"hotkeys":{"visible":"Control+KeyV"}}"#).unwrap();
+        assert_eq!(custom.hotkeys["visible"], "Control+KeyV");
+    }
+
     #[test]
     fn applying_identical_settings_again_restores_the_panel_skin_once() {
         let path =

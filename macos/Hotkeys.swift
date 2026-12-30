@@ -45,7 +45,7 @@ final class DesktopHotkeys {
     }
 
     func refresh() {
-        var entries = Array(repeating: MiaoBinding(), count: 68)
+        var entries = Array(repeating: MiaoBinding(), count: miaostep_binding_capacity())
         let count = entries.withUnsafeMutableBufferPointer { miaostep_bindings($0.baseAddress, $0.count) }
         var current: [UInt32: UInt64] = [:]
         for item in entries.prefix(count) {
