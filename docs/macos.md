@@ -1,6 +1,6 @@
 # macOS 运行与验证
 
-桌面版 0.9.0 使用 AppKit 透明窗口和喵步的 Rust 动作与渲染引擎。通用发布包支持 macOS 14 及以上系统的 Apple Silicon 和 Intel Mac。
+桌面版 0.10.0 使用 AppKit 透明窗口和喵步的 Rust 动作与渲染引擎。通用发布包支持 macOS 14 及以上系统的 Apple Silicon 和 Intel Mac。
 
 ## 首次运行
 
