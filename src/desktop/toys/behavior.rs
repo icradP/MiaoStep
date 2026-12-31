@@ -46,6 +46,11 @@ impl Chase {
         (distance / n / 6.).clamp(0.23, 0.63) / cfg.dash_speed
     }
 
+    pub(super) fn available(cfg: &Settings) -> bool {
+        [Self::Run, Self::Jump, Self::Portal]
+            .into_iter()
+            .any(|mode| mode.allowed(cfg))
+    }
     fn allowed(self, cfg: &Settings) -> bool {
         match self {
             Self::Run => cfg.run && cfg.toy_run_weight > 0.,
@@ -269,9 +274,23 @@ impl Behavior {
     }
 }
 
+fn call_pose(scene: &mut Scene, p: &mut Pose, k: f32, left: bool) {
+    if k <= 0. {
+        return;
+    }
+    p.head.y += k * 3.;
+    p.head_pitch -= k * 0.13;
+    p.head_roll += k * if left { 0.12 } else { -0.12 };
+    p.tail_lift += k * 0.18;
+    p.eye_happy += k * 0.46;
+    scene.render.meow = scene.render.meow.max(k);
+}
+
 impl World {
     pub(in crate::desktop) fn perceive(&mut self, scene: &Scene, carried: bool) {
         self.rig = Rig::new(&scene.cats[scene.index], scene.motion.paw_target().z);
+        self.appeal.sleeping = scene.motion.effects.sleep > 0.01
+            || scene.motion.settings.sleep && scene.motion.sleep_age() >= 0.;
         self.behavior.carried = carried;
         self.behavior.blocked = carried || !scene.motion.ready_for_play();
         let face = scene.render.gaze.forward;
@@ -283,13 +302,18 @@ impl World {
     }
 
     pub(crate) fn take_invitation(&mut self) -> Option<&'static [u8]> {
-        std::mem::take(&mut self.behavior.sound).then_some(include_bytes!("invite.wav"))
+        let invitation = std::mem::take(&mut self.behavior.sound);
+        let help = std::mem::take(&mut self.appeal.sound);
+        (invitation || help).then_some(include_bytes!("invite.wav"))
     }
 
     pub(in crate::desktop) fn animate(&mut self, scene: &mut Scene, p: &mut Pose) {
         let b = &mut self.behavior;
         let Some(action) = self.action else {
             self.waiting.apply(scene, p);
+            if self.appeal.active() {
+                call_pose(scene, p, self.appeal.call(), self.random & 1 == 0);
+            }
             if !self.balls.is_empty() {
                 b.last_pose = Some(*p);
             }
@@ -328,14 +352,7 @@ impl World {
         if let Some(jump) = &b.flight {
             jump.apply(scene, p);
         }
-        if b.call > 0. {
-            p.head.y += b.call * 3.;
-            p.head_pitch -= b.call * 0.13;
-            p.head_roll += b.call * if b.invites % 2 == 1 { 0.12 } else { -0.12 };
-            p.tail_lift += b.call * 0.18;
-            p.eye_happy += b.call * 0.46;
-            scene.render.meow = scene.render.meow.max(b.call);
-        }
+        call_pose(scene, p, b.call, b.invites % 2 == 1);
         scene.render.gaze.toy_yaw = action.gaze;
     }
 
@@ -349,7 +366,7 @@ impl World {
         mouse: Vec2,
     ) -> bool {
         let searching = self.phase == Phase::Search;
-        if !searching && self.pending.is_none() && self.idle_gesture {
+        if !searching && self.pending.is_none() && (self.idle_gesture || self.appeal.active()) {
             return false;
         }
         let request = self.pending;
@@ -368,11 +385,7 @@ impl World {
             self.rest(next_wait);
             return false;
         }
-        if !searching
-            && request.is_none()
-            && cfg.toy_random
-            && !(cfg.toy_fetch && cfg.toy_delivery > 0.)
-        {
+        if !searching && request.is_none() && !(cfg.toy_fetch && cfg.toy_delivery > 0.) {
             let count = self.balls.iter().filter(|b| board.inside(b.pos)).count();
             if !Game::weights(cfg, count, self.last_game)
                 .iter()
@@ -386,14 +399,19 @@ impl World {
             self.yaw = yaw;
         }
         let facing = self.behavior.gaze_yaw.unwrap_or(self.yaw);
-        let mut any = false;
+        let mut unseen = false;
         let mut best = f32::NEG_INFINITY;
+        // Only an actual interest roll or an explicit request may lead
+        // to a call. Try other visible toys before asking for help.
+        let mut stranded = None;
         for j in 0..self.balls.len() {
-            if !board.inside(self.balls[j].pos) {
+            let b = &self.balls[j];
+            if !self.behavior.sees(b, ground, self.yaw) {
+                unseen |= board.inside(b.pos);
                 continue;
             }
-            any = true;
-            if !self.behavior.sees(&self.balls[j], ground, self.yaw) {
+            if !board.reachable(ground, b, points) {
+                stranded = Some(j);
                 continue;
             }
             let d = self.balls[j].pos - ground;
@@ -405,11 +423,14 @@ impl World {
             }
         }
         if !best.is_finite()
-            && any
-            && [Chase::Run, Chase::Jump, Chase::Portal]
-                .into_iter()
-                .any(|c| c.allowed(cfg))
+            && let Some(index) = stranded
         {
+            self.pending = None;
+            self.ask_for_ball(index, ground, self.yaw, points, board, cfg);
+            self.rest(next_wait);
+            return false;
+        }
+        if !best.is_finite() && unseen && Chase::available(cfg) {
             if !searching {
                 self.enter(Phase::Search);
             }

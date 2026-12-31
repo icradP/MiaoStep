@@ -178,6 +178,7 @@ impl Pet {
             || self.pickup.armed()
             || self.toys.held().is_some()
             || self.toys.action.is_some()
+            || self.toys.appeal.active()
             || self.portal.is_some()
             || self.fence.traveling()
             || self.parked_press == Some(1)

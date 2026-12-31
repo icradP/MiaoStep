@@ -1039,11 +1039,11 @@ impl Pet {
                 && let Some(voice) = self.scene.message()
             {
                 voice.paint(&mut self.pixels, frame.pixels as usize, false);
-            } else if let Some(action) = play.filter(|a| a.bubble > 0.01) {
+            } else if let Some(bubble) = self.toys.bubble() {
                 let message = crate::fx::Message {
                     head: self.scene.render.head_pos,
                     time: self.scene.time as f32,
-                    amount: action.bubble,
+                    amount: bubble,
                     text: &self.scene.motion.settings.toy_message,
                     loud: true,
                 };

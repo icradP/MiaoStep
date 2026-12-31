@@ -39,19 +39,7 @@ impl Tick<'_> {
         }
     }
     fn chalk_scoop(self, ball: Vec2) -> Option<(Vec2, Vec2)> {
-        let Self {
-            board,
-            ground,
-            points,
-            r,
-            ..
-        } = self;
-        let fits = |p: Vec2| (board.stance(p, points) - p).length_squared() < 0.01;
-        board.ink.scoop(ground, floor(ball, r), r, points, |p, d| {
-            fits(p)
-                && fits(p + d)
-                && (board.limit(ball + d, r + 2.) - (ball + d)).length_squared() < 0.01
-        })
+        self.board.scoop(self.ground, ball, self.r, self.points)
     }
 
     fn stand(self, area: Board, p: Vec2, dir: Vec2) -> Vec2 {

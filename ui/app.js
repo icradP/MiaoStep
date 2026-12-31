@@ -3912,27 +3912,32 @@
       makeSection('追球方式',modes,'开关与「动作开关」同步。权重越高，追球时越常选中。设为 0 只停用这一种追球方式，全部为 0 时不追球。')
     ];
     if (s.toy_autoplay) blocks.push(buildSoloPlay(s));
-    if (!s.toy_fetch) return blocks;
-    const invitation = [toggleRow('toy_invite','送到后邀请我','球停在鼠标旁时，小猫会抬头等你接球。',renderCurrentPage)];
-    if (s.toy_invite) {
+    if (!s.toy_fetch && !s.toy_autoplay) return blocks;
+    const invitation = [
+      toggleRow('toy_help','够不到球时求助','小猫想玩却被围栏或粉笔线挡住时，偶尔看着球叫一声。',renderCurrentPage)
+    ];
+    if (s.toy_fetch) invitation.push(toggleRow('toy_invite','送到后邀请我','球停在鼠标旁时，小猫会抬头等你接球。',renderCurrentPage));
+    if (s.toy_help || (s.toy_fetch && s.toy_invite)) {
       invitation.push(
-        toggleRow('toy_meow','邀请时叫一声','每次邀请只叫一次。'),
-        toggleRow('toy_bubble','显示邀请气泡','可以单独关闭声音或文字。',renderCurrentPage)
+        toggleRow('toy_meow','播放喵叫','求助和送球邀请共用这个声音开关。'),
+        toggleRow('toy_bubble','显示文字气泡','可以单独关闭声音或文字。',renderCurrentPage)
       );
       if (s.toy_bubble) {
         const input = h('input',{ type:'text',class:'text-box',maxlength:'16',
-          'aria-label':'邀请文字',placeholder:'MEOW!',value:s.toy_message });
+          'aria-label':'求助和邀请文字',placeholder:'MEOW!',value:s.toy_message });
         input.addEventListener('change',()=>{
           input.value = Array.from(input.value.trim()).slice(0,8).join('');
           state.settings.toy_message = input.value;
           scheduleSave(true);
         });
         const row = h('div',{class:'setting-row'},
-          h('div',{class:'row-label'},h('span',{class:'row-title'},'邀请文字'),
+          h('div',{class:'row-label'},h('span',{class:'row-title'},'求助和邀请文字'),
             h('span',{class:'row-hint'},'最多 8 个字符。留空显示手绘 MEOW!')), input);
-        row.dataset.search = '邀请文字 气泡 toy_message';
+        row.dataset.search = '求助 邀请文字 气泡 toy_message';
         invitation.push(row);
       }
+    }
+    if (s.toy_fetch && s.toy_invite) {
       invitation.push(
         selectRow('toy_wait_pose','等你接球时',[['随机换姿势',0],['歪头坐等',1],['坐下',2],['趴下',3]],
           '沿用坐下和趴下的动作开关。等待时会继续观察鼠标。'),
@@ -3941,7 +3946,7 @@
         toggleRow('toy_fallback','没人接球就自己玩','暂停跟随并开启「小猫自己玩」时，先独自玩一轮，再恢复随机选择。')
       );
     }
-    blocks.push(makeSection('送球与邀请',invitation));
+    blocks.push(makeSection('求助与邀请',invitation));
     return blocks;
   }
 

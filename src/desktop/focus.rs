@@ -68,6 +68,8 @@ impl super::Pet {
             Some(action.look)
         } else if held.is_some() {
             held
+        } else if let Some(look) = self.toys.appeal_target().filter(|_| cfg.gaze_enabled) {
+            Some(look)
         } else if let Some(look) = self.roam.look().filter(|_| cfg.gaze_enabled) {
             Some(look)
         } else if idle {

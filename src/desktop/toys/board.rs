@@ -142,6 +142,35 @@ impl<'a> Board<'a> {
         self
     }
 
+    pub(super) fn scoop(
+        self,
+        ground: Vec2,
+        ball: Vec2,
+        r: f32,
+        points: f32,
+    ) -> Option<(Vec2, Vec2)> {
+        let fits = |p: Vec2| (self.stance(p, points) - p).length_squared() < 0.01;
+        self.ink.scoop(ground, floor(ball, r), r, points, |p, d| {
+            fits(p)
+                && fits(p + d)
+                && (self.limit(ball + d, r + 2.) - (ball + d)).length_squared() < 0.01
+        })
+    }
+
+    // Judge the real toy, not the lead point used to intercept a rolling
+    // one. A failed direct path alone is not evidence that it is stranded.
+    pub(super) fn reachable(self, ground: Vec2, b: &Toy, n: f32) -> bool {
+        if !self.inside(b.pos) {
+            return false;
+        }
+        let target = floor(b.pos, b.radius);
+        if self.ink.clear(ground, target) || self.scoop(ground, b.pos, b.radius, n).is_some() {
+            return true;
+        }
+        let goal = self.stance(target, n);
+        self.ink.clear(goal, target) && self.route(ground, goal, n).is_some()
+    }
+
     pub(super) fn route(self, from: Vec2, to: Vec2, n: f32) -> Option<Vec2> {
         let (lo, hi) = self.pads(n);
         let goal = self.waypoint(from, to, lo, hi);

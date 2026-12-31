@@ -125,6 +125,7 @@ impl Pet {
             return;
         }
         let occupied = self.toys.action.is_some()
+            || self.toys.appeal.active()
             || self.pickup.active()
             || self.pickup.armed()
             || self.toys.held().is_some()

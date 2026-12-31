@@ -2,6 +2,7 @@
 //! Independent, click-through desktop toys. Positions and velocities live
 //! in desktop points. No play action generates an OS mouse or keyboard event.
 use super::{Input, layout::DisplayRect};
+mod appeal;
 mod behavior;
 mod board;
 mod contact;
@@ -450,6 +451,7 @@ pub(crate) struct World {
     pub(super) action: Option<Action>,
     pub(super) epoch: u32,
     behavior: Behavior,
+    appeal: appeal::Appeal,
     rig: Rig,
     mood: mood::Mood,
     mind: Mind,
@@ -514,6 +516,7 @@ impl World {
     }
     pub fn reset_tracking(&mut self) {
         self.contact = Default::default();
+        self.appeal.cancel();
         self.mind = Mind::default();
         self.resume_fetch = None;
         self.pending = None;
@@ -1012,6 +1015,20 @@ impl World {
         let mut visit = None;
         let mut scan_remote = false;
         let fetch_after_crossing = self.fetching && held.is_none();
+        let pursuit = matches!(
+            self.phase,
+            Phase::Notice
+                | Phase::Track
+                | Phase::Turn
+                | Phase::Approach
+                | Phase::Watch
+                | Phase::Next
+                | Phase::Reach
+                | Phase::Flight
+                | Phase::Stalk
+                | Phase::Hook
+        )
+        .then_some(self.which);
         if cfg.portal
             && fence.has_other()
             && !self.behavior.blocked
@@ -1023,10 +1040,10 @@ impl World {
             if chasing || away && cfg.toy_tease {
                 let index = held.unwrap_or(self.which);
                 if let Some(b) = self.balls.get(index).filter(|b| fence.remote(b.pos)) {
-                    if self.behavior.sees(b, ground, yaw) && ink.clear(ground, b.pos) {
-                        visit = Some(b.pos);
-                    } else {
+                    if !self.behavior.sees(b, ground, yaw) {
                         scan_remote = true;
+                    } else if ink.clear(ground, b.pos) {
+                        visit = Some(b.pos);
                     }
                 }
             } else if held.is_none()
@@ -1039,12 +1056,13 @@ impl World {
                         && self.next() * 100. < cfg.toy_interest)
             {
                 for b in self.balls.iter().filter(|b| fence.remote(b.pos)) {
-                    if self.behavior.sees(b, ground, yaw) && ink.clear(ground, b.pos) {
+                    if !self.behavior.sees(b, ground, yaw) {
+                        scan_remote = true;
+                    } else if ink.clear(ground, b.pos) {
                         visit = Some(b.pos);
                         scan_remote = false;
                         break;
                     }
-                    scan_remote = true;
                 }
             }
         }
@@ -1106,6 +1124,14 @@ impl World {
         } else if self.phase != Phase::Rest || self.action.is_some() {
             self.rest(2.2);
         }
+        let play_board = board.activity(fence.areas()).with_ink(ink);
+        if let Some(index) = pursuit
+            && matches!(self.phase, Phase::Rest | Phase::Finish)
+            && (chasing || play_board.ink.enabled())
+        {
+            self.ask_for_ball(index, ground, yaw, i.points, play_board, cfg);
+        }
+        self.update_appeal(cfg, ground, play_board, fence, i.points, dt);
         if self.phase == Phase::Study {
             self.waiting.study(self.age, self.mind.pause_seconds);
         } else if self.lure.sitting() {
@@ -1113,7 +1139,10 @@ impl World {
         } else {
             self.waiting.advance(cfg, self.phase == Phase::Offer, dt);
         }
-        self.moving = self.action.is_some() || held.is_some() || self.waiting.weight > 0.;
+        self.moving = self.action.is_some()
+            || held.is_some()
+            || self.waiting.weight > 0.
+            || self.appeal.active();
         let mut colliders = [(Vec2::ZERO, 0.); 25];
         let mut projected = [(Vec2::ZERO, 0.); 24];
         for (j, b) in self.balls.iter_mut().enumerate() {
@@ -1176,6 +1205,7 @@ impl World {
 
 #[cfg(test)]
 mod tests {
+    mod appeal;
     mod coast;
     mod pounce;
     use super::*;
