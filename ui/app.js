@@ -259,7 +259,7 @@
   // --- Global App State ---
   const state = {
     platform: 'macos',
-    version: '0.8.0',
+    version: '0.9.0',
     page: 'pointer',
     search: '',
     settings: null,
