@@ -17,6 +17,11 @@ impl Waiting {
         self.weight = (self.weight + dt / 0.56).min(1.);
     }
 
+    pub fn study(&mut self, age: f32, duration: f32) {
+        self.seconds = age;
+        self.weight = smooth(age / 0.56) * smooth((duration - age) / 0.36);
+    }
+
     pub fn begin(&mut self, cfg: &Settings, seed: u64, invitations: u8) {
         let pick = if cfg.toy_wait_pose == 0 {
             let choices = [2, 3, 1];

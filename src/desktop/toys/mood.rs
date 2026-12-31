@@ -9,6 +9,7 @@ pub(super) struct Mood {
     remaining: u8,
     quiet: f32,
     planned: bool,
+    delivery_planned: bool,
     abandon_at: Option<f32>,
     keep_at: Option<f32>,
     time_roll: f32,
@@ -18,6 +19,7 @@ pub(super) struct Mood {
 impl Mood {
     pub fn reset_round(&mut self) {
         self.planned = false;
+        self.delivery_planned = false;
         self.abandon_at = None;
         self.keep_at = None;
     }
@@ -82,17 +84,18 @@ impl World {
             if self.solo.game != Some(Game::Tidy) && self.next() * 100. < cfg.toy_quit_chance {
                 self.mood.abandon_at = Some(0.23 + 0.70 * self.next());
             }
-            if self.behavior.deliver {
-                if self.mood.remaining == 0 {
-                    self.mood.remaining = if cfg.toy_varied_counts {
-                        Mood::count(cfg.toy_fetch_rounds, self.next())
-                    } else {
-                        cfg.toy_fetch_rounds
-                    };
-                }
-                if cfg.toy_autoplay && self.next() * 100. < cfg.toy_keep_chance {
-                    self.mood.keep_at = Some(0.25 + 0.46 * self.next());
-                }
+        }
+        if self.behavior.deliver && !self.mood.delivery_planned {
+            self.mood.delivery_planned = true;
+            if self.mood.remaining == 0 {
+                self.mood.remaining = if cfg.toy_varied_counts {
+                    Mood::count(cfg.toy_fetch_rounds, self.next())
+                } else {
+                    cfg.toy_fetch_rounds
+                };
+            }
+            if cfg.toy_autoplay && self.next() * 100. < cfg.toy_keep_chance {
+                self.mood.keep_at = Some(0.25 + 0.46 * self.next());
             }
         }
         if self.phase == Phase::Approach

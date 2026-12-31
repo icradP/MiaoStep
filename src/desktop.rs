@@ -393,6 +393,7 @@ pub(crate) struct Pet {
     nap: sleep::Nap,
     pickup: pickup::Pickup,
     roam: toys::roam::Roam,
+    routine: toys::routine::Routine,
     handoff: handoff::Handoff,
     pub(crate) silhouette: hit::Silhouette,
     parked_press: Option<u32>,
@@ -451,6 +452,7 @@ impl Pet {
             nap: Default::default(),
             pickup: Default::default(),
             roam: Default::default(),
+            routine: Default::default(),
             handoff: Default::default(),
             silhouette: Default::default(),
             parked_press: None,
@@ -546,6 +548,7 @@ impl Pet {
         self.pivot = Default::default();
         self.pickup = Default::default();
         self.roam = Default::default();
+        self.routine = Default::default();
         self.fence.cancel();
         self.handoff = Default::default();
         self.silhouette = Default::default();
@@ -752,6 +755,9 @@ impl Pet {
         }
         // A tentative pickup is not a pause. Keep the play clock and
         // current footing until a deliberate long press takes ownership.
+        if input.paint != 0 {
+            self.sense_activity(input.dt.clamp(0.0001, 0.1));
+        }
         let was_playing = self.toys.action.is_some();
         self.toys.update_on(
             &self.scene.motion.settings,
@@ -771,7 +777,7 @@ impl Pet {
         );
         let play = self.toys.action;
         if input.paint != 0 {
-            self.advance_roam(input, was_playing && play.is_none());
+            self.advance_activity(input, was_playing && play.is_none());
         }
         if input.paint != 0 && self.scene.motion.settings.yarn() {
             let cfg = &self.scene.motion.settings;
@@ -881,6 +887,7 @@ impl Pet {
                     self.toys.epoch,
                     input.points,
                     input.dt,
+                    self.scene.motion.settings.follow_speed,
                 )
             } else {
                 goal
@@ -907,6 +914,11 @@ impl Pet {
             }
             let delta = pos + foot;
             let fixed = pointer + delta;
+            // Resolve paws, gaze and contacts against the same physical
+            // origin, including a clipped corner or a braking step.
+            if let Some(action) = &mut self.toys.action {
+                action.ground = fixed;
+            }
             let gaze = self.parked_target(input, fixed, pos);
             self.scene.motion.primary_offsets(None, None);
             self.scene.motion.primary_peaks(0., 0.);
@@ -949,6 +961,7 @@ impl Pet {
             self.toys
                 .finish_contact(&self.scene, &frame, input, self.displays.play_areas());
             if self.toys.moving()
+                || self.routine.busy()
                 || self.roam.active()
                 || self.fence.traveling()
                 || self.handoff.active()
@@ -1568,6 +1581,7 @@ impl Pet {
         } else {
             scene.render.gaze = Default::default();
         }
+        self.routine.animate(&mut state.0, &scene.motion.settings);
         self.toys.animate(scene, &mut state.0);
         self.roam.animate(&mut state.0);
         if let Some(last) = self.last_ground {
@@ -1659,8 +1673,14 @@ impl Pet {
             }
         }
         if self.parked {
-            self.handoff
-                .render(&mut state.0, &mut state.1, &mut scene.render, n as f32);
+            self.handoff.render(
+                &mut state.0,
+                &mut state.1,
+                &mut scene.render,
+                n as f32,
+                point,
+                density,
+            );
         }
         self.pickup
             .draw(&mut state.0, &mut state.1, &mut scene.render);

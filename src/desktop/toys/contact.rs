@@ -16,6 +16,7 @@ struct Tap {
 #[derive(Clone, Copy)]
 pub(super) enum Probe {
     Tap(f32),
+    Toss,
     Hunt { last: bool },
     Lure,
 }
@@ -162,6 +163,10 @@ impl World {
                                 + (2. * self.next() - 1.) * std::f32::consts::FRAC_PI_6;
                             self.protected = Some((index, 0.42));
                             Some(vec2(angle.cos(), angle.sin()) * 420.)
+                        }
+                        Probe::Toss => {
+                            self.balls[index].flight_left = FLIGHT_TIME;
+                            Some(self.solo.bat(self.dir, i.points, cfg) * 0.68)
                         }
                         Probe::Hunt { .. } => {
                             self.solo.landed = true;

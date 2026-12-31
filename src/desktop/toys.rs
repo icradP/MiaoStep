@@ -5,10 +5,12 @@ use super::{Input, layout::DisplayRect};
 mod behavior;
 mod board;
 mod contact;
+mod decision;
 mod depth;
 mod mood;
 mod rally;
 pub(super) mod roam;
+pub(super) mod routine;
 pub(crate) mod showcase;
 mod solo;
 mod wait;
@@ -23,6 +25,7 @@ use crate::{
     yarn::{Design, Pointer},
 };
 use behavior::Behavior;
+use decision::{Mind, PlayPlan};
 use solo::{Game, Solo};
 
 // A crouched cat viewed from behind occupies less room above its feet
@@ -178,6 +181,8 @@ impl Toy {
             let ceiling = (clamped.y - board.local(clamped).min.y - self.radius - 2.).max(0.);
             self.lift =
                 flight_height(FLIGHT_TIME - self.flight_left, 3.4 * self.radius).min(ceiling);
+        } else if self.lift > 0. {
+            self.lift = (self.lift - self.radius * dt * 3.5).max(0.);
         }
         self.velocity *= (-drag * dt).exp();
         if self.velocity.length() < 2.5 {
@@ -297,11 +302,15 @@ enum Phase {
     Spring,
     Catch,
     Swat,
+    Toss,
     Next,
     Finish,
     Hook,
     Offer,
     Approach,
+    Arrive,
+    Align,
+    Study,
     Reach,
     Reconsider,
     Carry,
@@ -445,6 +454,8 @@ pub(crate) struct World {
     pub(super) epoch: u32,
     behavior: Behavior,
     mood: mood::Mood,
+    mind: Mind,
+    idle_gesture: bool,
     lure: behavior::Lure,
     waiting: wait::Waiting,
     solo: Solo,
@@ -495,6 +506,7 @@ impl World {
     }
     pub fn reset_tracking(&mut self) {
         self.contact = Default::default();
+        self.mind = Mind::default();
         self.resume_fetch = None;
         self.pending = None;
         self.previous = None;
@@ -510,6 +522,7 @@ impl World {
         if self.action.is_some() {
             self.epoch = self.epoch.wrapping_add(1);
         }
+        self.mind.reset();
         self.mood.reset_round();
         self.lure = Default::default();
         self.solo = Solo::default();
@@ -521,12 +534,18 @@ impl World {
         self.age = 0.;
         self.delay = wait;
         self.action = None;
-        for b in &mut self.balls {
-            b.lift = 0.;
-            b.flight_left = 0.;
-        }
+        // An interrupted stance never moves a free or airborne toy.
+        // A slight paw lift settles through Toy::step on subsequent ticks.
     }
     fn enter(&mut self, phase: Phase) {
+        if matches!(phase, Phase::Notice | Phase::Search | Phase::Track)
+            && matches!(
+                self.phase,
+                Phase::Rest | Phase::Next | Phase::Arrive | Phase::Reconsider
+            )
+        {
+            self.epoch = self.epoch.wrapping_add(1);
+        }
         self.age = 0.;
         self.phase = phase;
     }
@@ -856,6 +875,7 @@ impl World {
                     | Phase::Reach
                     | Phase::Catch
                     | Phase::Swat
+                    | Phase::Toss
                     | Phase::Reconsider
             ) || (self.phase == Phase::Spring && self.solo.landed && !self.solo.escaped))
                 .then_some(self.which)
@@ -1072,7 +1092,9 @@ impl World {
         } else if self.phase != Phase::Rest || self.action.is_some() {
             self.rest(2.2);
         }
-        if self.lure.sitting() {
+        if self.phase == Phase::Study {
+            self.waiting.study(self.age, self.mind.pause_seconds);
+        } else if self.lure.sitting() {
             self.waiting.observe(cfg, dt);
         } else {
             self.waiting.advance(cfg, self.phase == Phase::Offer, dt);

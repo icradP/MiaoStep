@@ -553,6 +553,20 @@ pub fn sit(side: f32) -> Pose {
     }
 }
 
+/// Reuse the paw wipe on the scheduled rest clock and between outings.
+pub(crate) fn wash(p: &mut Pose, time: f32, sign: f32, clean: f32) {
+    let wave = (time * 11.).cos() * clean;
+
+    let i = usize::from(sign < 0.);
+    p.paws[i] = p.paws[i].lerp(vec3(sign * 9., 32. + 4.5 * wave, 23.), clean);
+    p.paw_curl[i] = 0.75 * clean;
+    p.head.x += sign * 3. * clean;
+    p.head.y -= 6. * clean + 1.2 * wave;
+    p.head_pitch += 0.29 * clean + 0.12 * wave;
+    p.head_roll += 0.14 * sign * clean;
+    p.eye_happy = clean * 0.89;
+}
+
 /// Gather the paws under a stationary body before lowering the hips.
 /// The forward feet never slide across the floor to make room for the sit.
 pub(crate) fn settle_at_rest(p: &mut Pose, age: f32, sit: bool, lie: bool) {

@@ -234,6 +234,19 @@ impl World {
                 self.lure.enter(Stage::Sit);
             }
         }
+        // Only after a real attempt may a rapidly retreating hand and
+        // fatigue make the cat sit out the next try. Never spend a throw.
+        let tired = self.lure.stage == Stage::Recover
+            && self.lure.time <= 0.
+            && !self.lure.caught
+            && self.lure.attempts > 0
+            && cfg.toy_random
+            && self.lure.quiet < 0.1
+            && distance > 1.5
+            && self.next() < self.mind.fatigue() * cfg.toy_quit_chance * 0.01;
+        if tired {
+            self.lure.max_tries = self.lure.attempts;
+        }
         let brain = &mut self.behavior;
         let game = &mut self.lure;
         brain.rise += dt;
@@ -349,21 +362,18 @@ impl World {
             }
             Stage::Flight => {
                 aim = game.landing - game.from;
-                let done;
-                if let Some(portal) = &mut self.portal {
-                    let frame = portal.toy_step(t, game.landing, n);
-                    pos = frame.unwrap_or(game.landing);
-                    done = frame.is_none();
-                } else {
-                    let (jump, at, landed) =
-                        Pounce::for_toy(game.from, game.landing, t, game.duration, cfg.dash_brake);
-                    brain.flight = Some(jump);
-                    pos = at;
-                    done = landed;
-                }
+                let (at, done) = steps::transit(
+                    &mut self.portal,
+                    &mut brain.flight,
+                    game.from,
+                    game.landing,
+                    t,
+                    game.duration,
+                    cfg.dash_brake,
+                    n,
+                );
+                pos = at;
                 if done {
-                    self.portal = None;
-                    brain.flight = None;
                     brain.speed = 0.;
                     if (point - pos).length() <= n * 0.98 {
                         game.mark = point;
@@ -399,6 +409,9 @@ impl World {
                     let span = (game.landing - ground).length() / n;
                     game.jump = cfg.toy_tease_pounce;
                     game.duration = (0.16 + 0.18 * span).clamp(0.16, 0.36);
+                    if !game.jump {
+                        game.duration = game.duration.max(1.5 * span / (3.12 * cfg.follow_speed));
+                    }
                     game.touched = false;
                     game.caught = false;
                     next = Some(Stage::Catch);
@@ -444,6 +457,12 @@ impl World {
                     let wait = if held { 0.38 } else { 0. };
                     reach = smooth(1. - (t - wait) / 0.22);
                     hug = if held { smooth(t / 0.16) * reach } else { 0. };
+                    // Releasing a hand-held ball should unwind the last
+                    // displayed hug rather than resetting the spine.
+                    if let Some(prev) = self.action {
+                        hug = hug.max(prev.hug - dt * 5.);
+                        reach = reach.max(prev.pose - dt * 5.);
+                    }
                     if held {
                         // The player still owns the ball. Use the landing
                         // stance as the return point even as the hand moves.

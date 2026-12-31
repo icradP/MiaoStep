@@ -18,6 +18,7 @@ struct Snapshot {
     signature: f32,
     lift: f32,
     n: f32,
+    feet: Vec2,
 }
 
 #[derive(Default)]
@@ -31,8 +32,14 @@ pub(super) struct Handoff {
     epoch: u32,
     clearance: Vec2,
     initial_clearance: Vec2,
+    dt: f32,
 }
 impl Handoff {
+    pub fn low(&self) -> bool {
+        self.previous
+            .is_some_and(|f| f.pose.chest.y < 22. || f.pose.pelvis.y < 17.)
+    }
+
     pub fn active(&self) -> bool {
         self.from.is_some()
     }
@@ -46,18 +53,20 @@ impl Handoff {
         epoch: u32,
         n: f32,
         dt: f32,
+        follow_speed: f32,
     ) -> Vec2 {
         let base = last.unwrap_or(goal);
         let dt = dt.clamp(0.0001, 0.1);
+        self.dt = dt;
         if fixed {
             self.from = None;
             self.velocity = Vec2::ZERO;
             self.coast = false;
-        } else if self.moving && (!moving || epoch != self.epoch) {
+        } else if self.previous.is_some() && (self.moving != moving || epoch != self.epoch) {
             self.from = self.previous;
             self.initial_clearance = self.clearance;
             self.age = 0.;
-            self.coast = !moving;
+            self.coast = self.moving && !moving;
             self.velocity *= (n * 1.6) / self.velocity.length().max(n * 1.6);
         }
         self.epoch = epoch;
@@ -75,6 +84,22 @@ impl Handoff {
             self.velocity *= (-24. * dt).exp();
             return base + (old - self.velocity) / 24.;
         }
+        if fixed {
+            // Held by the user, airborne or actually inside a portal.
+            // These paths already own their entire trajectory. In
+            // particular an opening's exit delta is not braking velocity.
+            return goal;
+        }
+        // No new game, target or stance owns an absolute starting point.
+        // Integrate from the last visible feet with the same ceiling as
+        // the fastest ground chase, even on a delayed display tick.
+        let delta = goal - base;
+        let budget = n * dt * 4.55 * follow_speed;
+        let goal = if delta.length_squared() > budget * budget {
+            base + delta.normalize_or_zero() * budget
+        } else {
+            goal
+        };
         let speed = (goal - base) / dt;
         self.velocity = self.velocity.lerp(speed, 1. - (-36. * dt).exp());
         goal
@@ -83,15 +108,26 @@ impl Handoff {
     // A crouch may put the paws nearer an edge than a standing body
     // can fit. Reclaim that space as the pose unfolds, not in one tick.
     pub fn room(&mut self, next: Vec2) -> Vec2 {
-        self.clearance = if self.active() {
+        let desired = if self.active() {
             self.initial_clearance.lerp(next, smooth(self.age / 0.28))
         } else {
             next
         };
+        let d = desired - self.clearance;
+        let rate = self.dt * 1.45;
+        self.clearance += Vec2::new(d.x.clamp(-rate, rate), d.y.clamp(-rate, rate));
         self.clearance
     }
 
-    pub fn render(&mut self, pose: &mut Pose, yaw: &mut f32, render: &mut Renderer, n: f32) {
+    pub fn render(
+        &mut self,
+        pose: &mut Pose,
+        yaw: &mut f32,
+        render: &mut Renderer,
+        n: f32,
+        feet: Vec2,
+        density: f32,
+    ) {
         if let Some(start) = self.from {
             let weight = 1. - smooth(self.age / 0.28);
             *pose = pose.lerp(&start.pose, weight);
@@ -105,6 +141,9 @@ impl Handoff {
             {
                 let ratio = n / start.n;
                 strike.target *= ratio;
+                // Preserve a releasing paw in desktop coordinates while
+                // the body brakes under it, including a density change.
+                strike.target += (start.feet - feet) * density;
                 strike.pad_offset *= ratio;
                 strike.reach *= weight;
                 strike.windup *= weight;
@@ -121,6 +160,7 @@ impl Handoff {
             signature: render.signature,
             lift: render.lift,
             n,
+            feet,
         });
     }
 }

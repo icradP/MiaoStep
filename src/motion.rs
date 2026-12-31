@@ -2908,16 +2908,7 @@ impl Motion {
             0.
         };
         if clean > 0. {
-            let wave = (r * 11.).cos() * clean;
-            let sign = self.side;
-            let i = usize::from(sign < 0.);
-            p.paws[i] = p.paws[i].lerp(vec3(sign * 9., 32. + 4.5 * wave, 23.), clean);
-            p.paw_curl[i] = 0.75 * clean;
-            p.head.x += sign * 3. * clean;
-            p.head.y -= 6. * clean + 1.2 * wave;
-            p.head_pitch += 0.29 * clean + 0.12 * wave;
-            p.head_roll += 0.14 * sign * clean;
-            p.eye_happy = clean * 0.89;
+            pose::wash(p, r, self.side, clean);
         }
         let (sleepy, nod) = self.doze_pose();
         p.head_pitch += 0.16 * nod;

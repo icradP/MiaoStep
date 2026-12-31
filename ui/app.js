@@ -3861,12 +3861,12 @@
     const blocks = [
       makeSection('观察与兴趣',interest),
       makeSection('玩兴与休息',[
-        toggleRow('toy_random','随机变化','暂停跟随时生效。关闭后按指定的路线、时长和次数执行。',renderCurrentPage),
+        toggleRow('toy_random','随机变化','小猫会看球的位置、滚动速度和周围空间，按玩兴衔接推球、拨球、捕猎或休息。关闭后按指定的玩法、路线和次数执行。',renderCurrentPage),
         ...(s.toy_random ? [
           toggleRow('toy_varied_routes','随机换路线','指定的推球路线会优先出现，中途也会拐向其他路线。'),
           toggleRow('toy_varied_duration','随机时长','勾选「一直推球」时也会随机停下。关闭此项可持续推球。',renderCurrentPage),
           toggleRow('toy_varied_counts','随机次数','捕猎、逗猫、巡回和邀请次数在各自的上限内抽取。'),
-          toggleRow('toy_varied_motion','随机步幅和速度','后退的距离、快慢和飞扑距离每次都可能不同。'),
+          toggleRow('toy_varied_motion','随机步幅和速度','后退和飞扑的距离、快慢会变化。拨球时，空间足够还会偶尔把小球挑起来。'),
           sliderRow('toy_quit_chance','半路放弃概率',0,100,1,'%',{integer:true,hint:'追球时可能停下来休息。整理角落不受影响。'}),
           sliderRow('toy_keep_chance','送球时改主意的概率',0,100,1,'%',{integer:true,hint:'送到一半时改成自己玩，需要开启「小猫自己玩」。'}),
           sliderRow('toy_fetch_rounds','连续巡回上限',1,12,1,'次',{integer:true}),

@@ -24,31 +24,28 @@ impl Game {
         }
     }
 
-    pub(super) fn pick(s: &Settings, count: usize, last: Option<Self>, unit: f32) -> Option<Self> {
+    pub(super) fn weights(s: &Settings, count: usize, last: Option<Self>) -> [(Self, f32); 4] {
         let choices = [
             (Self::Push, s.toy_push_weight),
             (Self::Bat, s.toy_bat_weight),
             (Self::Hunt, s.toy_hunt_weight),
             (Self::Tidy, s.toy_tidy_weight),
         ];
-        let weights = choices.map(|(game, weight)| {
+        choices.map(|(game, weight)| {
             // Tidy is still available on demand with one ball.
-            if !game.enabled(s) || game == Self::Tidy && count < 2 {
+            let weight = if !game.enabled(s) || game == Self::Tidy && count < 2 {
                 0.
             } else if last == Some(game) {
                 weight * 0.36
             } else {
                 weight
-            }
-        });
-        let mut roll = unit * weights.iter().sum::<f32>();
-        for ((game, _), weight) in choices.into_iter().zip(weights) {
-            roll -= weight;
-            if roll < 0. {
-                return Some(game);
-            }
-        }
-        None
+            };
+            (game, weight)
+        })
+    }
+
+    pub(super) fn pick(s: &Settings, count: usize, last: Option<Self>, unit: f32) -> Option<Self> {
+        decision::choose(&Self::weights(s, count, last), unit)
     }
 }
 
@@ -190,6 +187,7 @@ pub(super) struct Solo {
     pub wiggle: f32,
     pub tension: f32,
     pub swipe: f32,
+    pub toss: bool,
     pub flick: f32,
 }
 

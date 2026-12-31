@@ -31,6 +31,16 @@ struct Trip {
 }
 
 impl Roam {
+    pub(super) fn after_decision(&mut self, walk: bool, cfg: &Settings, u: f32) {
+        self.ready = true;
+        self.cooldown = if walk {
+            0.38 + u * 0.55
+        } else {
+            cfg.roam_interval * (0.72 + u * 0.64)
+        };
+        self.after_game = walk;
+    }
+
     pub(in crate::desktop) fn active(&self) -> bool {
         self.trip.is_some()
     }
