@@ -16,7 +16,7 @@ use std::{
 };
 
 #[repr(C)]
-struct ToyFrame {
+pub struct ToyFrame {
     data: *const u32,
     x: f32,
     y: f32,
@@ -596,4 +596,61 @@ pub extern "C" fn miaostep_free_bytes(ptr: *mut u8, len: usize) {
             let _ = Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len));
         }
     }
+}
+
+// Independent of pet frames. AppKit copies changed tiles before the next
+// mutable call and can keep the others on its compositor indefinitely.
+#[unsafe(no_mangle)]
+pub extern "C" fn miaostep_chalk_command(cmd: u32) -> u8 {
+    STATE.with_borrow_mut(|st| {
+        st.pet.chalk.command(cmd);
+        st.pet.chalk.active as u8
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn miaostep_chalk_input(x: f32, y: f32, kind: u8) -> ToyFrame {
+    use crate::desktop::chalk::{DENSITY, HOT, PEN};
+    STATE.with_borrow_mut(|st| {
+        let c = &mut st.pet.chalk;
+        c.input(crate::pose::vec2(x, y), kind);
+        ToyFrame {
+            data: if c.pen.is_empty() {
+                std::ptr::null()
+            } else {
+                c.pen.as_ptr()
+            },
+            x: HOT.0 as f32 / DENSITY as f32,
+            y: HOT.1 as f32 / DENSITY as f32,
+            points: (PEN / DENSITY) as f32,
+            pixels: PEN as u32,
+            revision: c.pen_revision,
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn miaostep_chalk_tiles(out: *mut ToyFrame, capacity: usize) -> usize {
+    use crate::desktop::chalk::{DENSITY, TILE};
+    STATE.with_borrow(|st| {
+        let tiles = &st.pet.chalk.tiles;
+        if out.is_null() {
+            return tiles.len();
+        }
+        let size = (TILE / DENSITY) as f32;
+        for (slot, (&(x, y), tile)) in tiles.iter().take(capacity).enumerate() {
+            // SAFETY: caller supplies a writable buffer with capacity entries.
+            unsafe {
+                out.add(slot).write(ToyFrame {
+                    data: tile.pixels.as_ptr(),
+                    x: x as f32 * size,
+                    y: y as f32 * size,
+                    points: size,
+                    pixels: TILE as u32,
+                    revision: tile.revision,
+                });
+            }
+        }
+        capacity.min(tiles.len())
+    })
 }

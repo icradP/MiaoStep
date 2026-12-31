@@ -4,6 +4,7 @@
 //! simulation produces a premultiplied bitmap and a pointer-relative origin.
 mod actions;
 pub(crate) mod appearance;
+pub(crate) mod chalk;
 pub(crate) mod fence;
 pub(crate) mod focus;
 mod grab;
@@ -377,6 +378,7 @@ pub(crate) struct Pet {
     following_hand: bool,
     deferred_ball_buttons: u8,
     pub(crate) toys: toys::World,
+    pub(crate) chalk: chalk::Chalk,
     pub(crate) focus: focus::Focus,
     attached: bool,
     pub(crate) scene: Scene,
@@ -437,6 +439,7 @@ impl Pet {
             following_hand: false,
             deferred_ball_buttons: 0,
             toys: Default::default(),
+            chalk: Default::default(),
             focus: Default::default(),
             attached: false,
             originals: scene.cats.clone(),
@@ -550,6 +553,7 @@ impl Pet {
         self.roam = Default::default();
         self.routine = Default::default();
         self.fence.cancel();
+        self.chalk.steps = Default::default();
         self.handoff = Default::default();
         self.silhouette = Default::default();
         self.parked_press = None;
@@ -679,7 +683,16 @@ impl Pet {
     }
 
     pub(crate) fn sample(&mut self, input: Input) -> Frame {
-        self.sample_input(input, true)
+        // The chalk owns the physical hotspot while drawing. The
+        // selected yarn design and follow setting stay untouched.
+        if self.chalk.active && self.scene.motion.settings.yarn() {
+            let saved = std::mem::take(&mut self.scene.motion.settings.cursor);
+            let frame = self.sample_input(input, true);
+            self.scene.motion.settings.cursor = saved;
+            frame
+        } else {
+            self.sample_input(input, true)
+        }
     }
 
     /// An in-window mouse sample must never consume a game requested for
@@ -689,6 +702,16 @@ impl Pet {
     }
 
     fn sample_input(&mut self, input: Input, accept_desktop_commands: bool) -> Frame {
+        let input = if self.chalk.active {
+            Input {
+                buttons: 0,
+                wheel: 0,
+                peak: 0.,
+                ..input
+            }
+        } else {
+            input
+        };
         let pinned = !self.scene.motion.settings.follow_enabled;
         let attached = self.scene.motion.settings.attached();
         if self.attached != attached {
@@ -773,6 +796,7 @@ impl Pet {
             self.scene.motion.heading(),
             self.displays.play_areas(),
             &mut self.fence,
+            self.chalk.barrier(input, pinned),
             self.pointer.center,
         );
         let play = self.toys.action;
@@ -871,7 +895,15 @@ impl Pet {
             }
             // Resolve the actual pinned canvas first. Gaze uses this
             // origin, including screen clipping, never the idle hotspot.
-            let crossing = self.fence.step(self.last_ground.unwrap_or(pointer), input);
+            let previous = self.last_ground.unwrap_or(pointer);
+            if self
+                .fence
+                .destination()
+                .is_some_and(|pt| !self.chalk.barrier(input, pinned).clear(previous, pt))
+            {
+                self.fence.cancel();
+            }
+            let crossing = self.fence.step(previous, input);
             let goal = crossing
                 .or_else(|| self.pickup.ground())
                 .or_else(|| play.map(|a| a.ground))
@@ -912,6 +944,35 @@ impl Pet {
                 }
                 pos = self.fence.limit(pointer + pos, input.points) - pointer;
             }
+            // One last sweep after idle blending, clipping and multi-screen
+            // placement. Even a committed landing cannot tunnel through ink.
+            // Carry and drop are owned entirely by the user's hand.
+            let mut sidestep = Vec2::ZERO;
+            if pinned
+                && !self.pickup.active()
+                && let Some(old) = self.last_ground
+            {
+                let ink = self.chalk.barrier(input, true);
+                let proposed = pointer + pos + foot;
+                let away = ink.separate(old, input.dt);
+                let goal = away.unwrap_or(proposed);
+                let allowed = ink.limit(old, goal);
+                if allowed != proposed {
+                    let bounded = stable.predict(area, allowed - pointer - foot);
+                    let candidate = self.fence.limit(pointer + bounded, input.points) + foot;
+                    let safe = ink.limit(old, candidate);
+                    pos = safe - pointer - foot;
+                    if away.is_some() {
+                        sidestep = safe - old;
+                    }
+                    if (safe - proposed).length() > 0.01 {
+                        self.fence.cancel();
+                        self.roam.blocked();
+                        self.toys.chalk_stop();
+                    }
+                }
+            }
+            self.chalk.steps.update(sidestep, input.dt, input.points);
             let delta = pos + foot;
             let fixed = pointer + delta;
             // Resolve paws, gaze and contacts against the same physical
@@ -966,6 +1027,7 @@ impl Pet {
                 || self.fence.traveling()
                 || self.handoff.active()
                 || self.pickup.armed()
+                || self.chalk.steps.active()
                 || self.pickup.active()
                 || self.scene.render.sleep_flick.is_some()
                 || self.scene.render.tail.settling()
@@ -1585,6 +1647,11 @@ impl Pet {
         self.routine.animate(&mut state.0, &scene.motion.settings);
         self.toys.animate(scene, &mut state.0);
         self.roam.animate(&mut state.0);
+        if self.parked && !self.pickup.active() {
+            self.chalk
+                .steps
+                .animate(&mut state.0, scene.motion.heading());
+        }
         if let Some(last) = self.last_ground {
             let ground = if parked_gaze.is_some() {
                 point

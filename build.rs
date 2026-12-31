@@ -104,6 +104,7 @@ fn appkit() {
             "macos/App.swift",
             "macos/Focus.swift",
             "macos/Fence.swift",
+            "macos/Chalk.swift",
             "macos/Input.swift",
             "macos/Hotkeys.swift",
             "macos/Panel.swift",

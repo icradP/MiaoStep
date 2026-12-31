@@ -8,6 +8,7 @@ mod attached;
 mod badge;
 #[cfg(test)]
 mod caption;
+pub(crate) mod chalk;
 #[cfg(test)]
 mod composite;
 pub(crate) mod desktop;
@@ -2189,6 +2190,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
             let mut cursor_mode = engine.scene.motion.settings.cursor.clone();
             let mut attached = engine.scene.motion.settings.attached();
             let mut pet = Overlays::default();
+            let mut chalk_pad = chalk::Pad::default();
             let mut place = Placement::default();
             let mut arrow = Arrow::begin(&session, true)?;
             let clock = Pacer::new();
@@ -2235,7 +2237,26 @@ pub fn run(smoke: bool) -> Result<(), String> {
                     if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) == 0 {
                         break;
                     }
+                    if chalk_pad.event(&mut engine.chalk, &msg) {
+                        next = input_deadline(next, last, Instant::now(), active_period);
+                        continue;
+                    }
                     match msg.message {
+                        chalk::MESSAGE => {
+                            if !(paused || fullscreen || drawing_fence) {
+                                pet.targets.clear();
+                                pending = Raw::default();
+                                arrow.restore()?;
+                                frames = CursorFrames::default();
+                                if chalk_pad
+                                    .command(&mut engine.chalk, msg.wParam as u32)
+                                    .is_err()
+                                {
+                                    chalk_pad.suspend(&mut engine.chalk);
+                                }
+                                next = Instant::now();
+                            }
+                        }
                         WM_QUIT => break 'frames,
                         WM_HOTKEY if msg.wParam == 1 => break 'frames,
                         TOY_ROUND => {
@@ -2269,6 +2290,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
                             shortcuts.refresh(&engine.scene);
                         }
                         CURSOR_REFRESH => {
+                            chalk_pad.suspend(&mut engine.chalk);
                             // Keep a live selection and its movement history.
                             frames.refresh();
                             displays.0.clear();
@@ -2280,6 +2302,18 @@ pub fn run(smoke: bool) -> Result<(), String> {
                                 let Some(id) = shortcuts.action(msg.wParam) else {
                                     continue;
                                 };
+                                if matches!(
+                                    id,
+                                    crate::controls::CHALK
+                                        | crate::controls::UNDO_CHALK
+                                        | crate::controls::CLEAR_CHALK
+                                ) {
+                                    PostMessageW(h, chalk::MESSAGE, id as usize, 0);
+                                    continue;
+                                }
+                                if engine.chalk.active {
+                                    chalk_pad.command(&mut engine.chalk, crate::controls::CHALK)?;
+                                }
                                 if id == crate::controls::SETTINGS {
                                     PostMessageW(h, CMD, 10, 0);
                                     continue;
@@ -2407,6 +2441,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
                         }
                         WM_INPUT => {
                             if !paused
+                                && !engine.chalk.active
                                 && !drawing_fence
                                 && (engine.scene.motion.settings.follow_enabled
                                     || engine.scene.motion.settings.parked_pat
@@ -2493,6 +2528,11 @@ pub fn run(smoke: bool) -> Result<(), String> {
                     || trial
                     || drawing_fence
                     || GetWindowLongPtrW(h, GWLP_USERDATA) != 0;
+                if suspended {
+                    chalk_pad.suspend(&mut engine.chalk);
+                } else {
+                    chalk_pad.present(&mut engine.chalk, &mut pet)?;
+                }
                 let sample = (!suspended).then(cursor_sample).flatten();
                 let Some(info) = sample.filter(visible_cursor) else {
                     sampler.pause();
@@ -2550,7 +2590,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
                     coordinate_dpi = dpi;
                 }
                 frames.light_marker(engine.lighting.marker, now);
-                if !engine.scene.motion.settings.follow_enabled {
+                if engine.chalk.active || !engine.scene.motion.settings.follow_enabled {
                     arrow.restore()?;
                     frames = CursorFrames::default();
                     // Preserve short button edges between low-rate sleep
@@ -2582,10 +2622,13 @@ pub fn run(smoke: bool) -> Result<(), String> {
                 } else {
                     [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
                 };
-                let held = keys
-                    .into_iter()
-                    .enumerate()
-                    .fold(0u8, |a, (i, k)| a | ((key_down(k) as u8) << i));
+                let held = if engine.chalk.active {
+                    0
+                } else {
+                    keys.into_iter()
+                        .enumerate()
+                        .fold(0u8, |a, (i, k)| a | ((key_down(k) as u8) << i))
+                };
                 engine.scene.motion.set_dpi(display.dpi);
                 let (buttons, repressed, wheel, press_text) =
                     pending.sample_at(&mut engine.scene.motion, pt, held, text);
@@ -2643,7 +2686,10 @@ pub fn run(smoke: bool) -> Result<(), String> {
                 if engine.scene.motion.settings.follow_enabled {
                     pet.targets.clear();
                 }
-                if attached && let Some(id) = active_role {
+                if !engine.chalk.active
+                    && attached
+                    && let Some(id) = active_role
+                {
                     match frames.present_attached(&mut arrow, id, &mut engine, &input, &frame, now)
                     {
                         Ok(()) => {
@@ -2668,7 +2714,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
                 );
                 let position = place.present(&engine, &screen, pt, &input, &frame);
                 let trail = desktop::portal_layer(&engine, pt, &input);
-                if !engine.scene.motion.settings.follow_enabled {
+                if !engine.chalk.active && !engine.scene.motion.settings.follow_enabled {
                     pet.targets
                         .present(&engine, position, screen.n, input.scale)?;
                 }
@@ -2681,7 +2727,11 @@ pub fn run(smoke: bool) -> Result<(), String> {
                 active_period = display
                     .interval
                     .max(frame_period(engine.scene.motion.settings.fps));
-                let interval = active_period.max(frame.interval());
+                let interval = if engine.chalk.active {
+                    active_period
+                } else {
+                    active_period.max(frame.interval())
+                };
                 next = next_frame(next, Instant::now(), interval);
             }
             pet.hide();

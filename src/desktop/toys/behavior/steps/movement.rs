@@ -170,7 +170,10 @@ impl World {
             points,
         );
         let aim_at = aim_at.lerp(intercept, moving);
-        let aim_at = board.chase(ground, aim_at, points);
+        let Some(aim_at) = board.route(ground, aim_at, points) else {
+            out.next = Some(Phase::Finish);
+            return;
+        };
         let remaining = aim_at - ground;
         let d = remaining.length();
         let face = if hook {
@@ -189,14 +192,15 @@ impl World {
         };
         let yaw_error = wrap(bearing(out.aim) - self.yaw).abs();
         let style = brain.chase.unwrap_or_default();
-        let airborne = style.can_launch(cfg, d, points);
+        let near = future + (ground - future).normalize_or_zero() * (r + points * 0.26);
+        let landing = style.landing(cfg, ground, board.stance(near, points), points);
+        let airborne = style.can_launch(cfg, d, points) && board.ink.clear(ground, landing);
         if airborne && brain.landing == brain.from && d > points * 0.85 {
             if yaw_error < 0.16 {
                 brain.from = ground;
                 // Commit a point short of the ball so the landing
                 // cannot pass straight through it on the way round.
-                let near = future + (ground - future).normalize_or_zero() * (r + points * 0.26);
-                brain.landing = style.landing(cfg, ground, board.stance(near, points), points);
+                brain.landing = landing;
                 if style == Chase::Portal {
                     self.portal = Some(Portal::for_toy(ground, brain.landing));
                 }
@@ -227,6 +231,10 @@ impl World {
             && (hook || (behind - ground).length() < 2.5)
             && b.velocity.length() < 65.
         {
+            if !board.ink.clear(ground, floor(b.pos, r)) {
+                out.next = Some(Phase::Finish);
+                return;
+            }
             if !hook && self.mind.plan == PlayPlan::Closing {
                 out.next = Some(Phase::Arrive);
             } else if hook {

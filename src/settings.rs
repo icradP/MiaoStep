@@ -467,7 +467,7 @@ impl Default for Settings {
             follow_enabled: true,
             pet_visible: true,
             hotkeys: Default::default(),
-            hotkeys_version: 1,
+            hotkeys_version: 2,
             auto_pause: true,
             auto_check_updates: true,
             actions_enabled: true,
@@ -1019,6 +1019,10 @@ impl Settings {
         } else if !text.contains("\"hotkeys_version\"") {
             crate::controls::migrate_visibility(&mut cfg.hotkeys);
         }
+        if cfg.hotkeys_version < 2 || !text.contains("\"hotkeys_version\"") {
+            crate::controls::migrate_chalk(&mut cfg.hotkeys);
+            cfg.hotkeys_version = 2;
+        }
         // Older panels wrote all defaults to disk. Migrate just the legacy
         // default, keeping custom labels and explicit edits in newer files.
         if cfg.toy_message == "喵，再丢一次" && !text.contains("\"toy_hunt_rounds\"") {
@@ -1130,6 +1134,22 @@ mod tests {
         assert!(!occupied.hotkeys.contains_key("visible"));
         let custom = Settings::from_profile(r#"{"hotkeys":{"visible":"Control+KeyV"}}"#).unwrap();
         assert_eq!(custom.hotkeys["visible"], "Control+KeyV");
+    }
+
+    #[test]
+    fn old_profiles_gain_chalk_keys_without_losing_custom_bindings() {
+        let mut old=Settings::from_profile(r#"{"hotkeys_version":1,"hotkeys":{"follow":"Alt+Shift+Control+KeyC","undo_chalk":"Control+KeyY"}}"#).unwrap();
+        assert!(!old.hotkeys.contains_key("chalk"));
+        assert_eq!(old.hotkeys["follow"], "Alt+Shift+Control+KeyC");
+        assert_eq!(old.hotkeys["undo_chalk"], "Control+KeyY");
+        assert_eq!(old.hotkeys["clear_chalk"], "Control+Alt+Shift+KeyE");
+        assert_eq!(old.hotkeys_version, 2);
+        old.hotkeys.clear();
+        let saved = serde_json::to_string(&old).unwrap();
+        assert!(Settings::from_profile(&saved).unwrap().hotkeys.is_empty());
+        let defaults = crate::controls::default_keys();
+        assert_eq!(defaults["chalk"], "Control+Alt+Shift+KeyC");
+        crate::controls::validate(&defaults).unwrap();
     }
 
     #[test]

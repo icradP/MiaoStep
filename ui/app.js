@@ -660,6 +660,7 @@
     previous: 'Control+Alt+Shift+ArrowLeft', next: 'Control+Alt+Shift+ArrowRight',
     add_toy: 'Control+Alt+Shift+ArrowUp', remove_toy: 'Control+Alt+Shift+ArrowDown',
     clear_toys: 'Control+Alt+Shift+KeyX',
+    chalk: 'Control+Alt+Shift+KeyC', undo_chalk: 'Control+Alt+Shift+KeyZ', clear_chalk: 'Control+Alt+Shift+KeyE',
     settings: 'Control+Alt+Shift+KeyS', show: 'Control+Alt+Shift+KeyU', hide: 'Control+Alt+Shift+KeyI',
     roam: 'Control+Alt+Shift+KeyR', autoplay: 'Control+Alt+Shift+KeyP', fetch: 'Control+Alt+Shift+KeyG',
     drawing: 'Control+Alt+Shift+KeyM', ball: 'Control+Alt+Shift+KeyB', actions: 'Control+Alt+Shift+KeyA',
@@ -821,6 +822,7 @@
         ? '至少搭配 ⌃ Control、⌥ Option 或 ⌘ Command。录入时按删除键可清除。'
         : '至少搭配 Ctrl、Alt 或 Windows 键。录入时按退格键可清除。',clearAll),
       makeSection('鼠标与动作', switches),
+      makeSection('粉笔围栏', chalkShortcuts(), '画线时左键拖动，Esc 或右键收起粉笔。暂停跟随后，小猫会避开白线。'),
       makeSection('自主活动', play, '暂停跟随后生效。'),
       toyShortcutSection('桌面玩具','添加时自动打开桌面玩具，最多 24 个。减少到零或清空后仍保留球款和鼠标外观。'),
       makeSection('发起玩球', games, '暂停跟随并显示小猫，打开桌面玩具、小猫自己玩和对应玩法后可用。'),
@@ -1531,6 +1533,34 @@
       editor, status?h('div',{class:'fence-desc'},status):null);
   }
 
+  function chalkShortcuts() {
+    return [
+      shortcutRow('chalk',20,'拿起 / 收起粉笔'),
+      shortcutRow('undo_chalk',21,'撤销上一笔'),
+      shortcutRow('clear_chalk',22,'清空粉笔线'),
+    ];
+  }
+
+  function chalkSection() {
+    const use = async cmd => {
+      if (cmd === 'chalk_clear' && !confirm('清除全部粉笔线？已划定的矩形围栏会保留。')) return;
+      try {
+        await saveQueue;
+        await rpc(cmd);
+        if (cmd === 'chalk_toggle') toast('按住左键画线，Esc 或右键退出');
+      } catch (e) { toast(e.message); }
+    };
+    const button = (cmd, label, primary=false) => h('button', {
+      type:'button', class:primary?'btn btn-ink':'btn btn-quiet', onClick:()=>use(cmd)
+    },label);
+    const row=h('div',{class:'setting-row fence-tools','data-search':'粉笔 白线 画线 避让 闭合 围栏'},
+      h('div',{class:'row-label'},h('span',{class:'row-title'},'在桌面画白线'),
+        h('span',{class:'row-hint'},'按住左键画线，松开可另起一笔。Esc 或右键收起粉笔。')),
+      h('div',{class:'fence-actions'},button('chalk_undo','撤销'),button('chalk_clear','清空'),button('chalk_toggle','拿起粉笔',true)));
+    return makeSection('粉笔围栏',[row,...chalkShortcuts()],
+      '暂停跟随后，小猫能绕过线头，不能穿过白线。画圈后可以提起小猫放到另一侧。球和跟随模式不受限。退出喵步会清空白线。');
+  }
+
   function buildFencePage() {
     const s=state.settings;
     const zones=s.activity_fence, has=zones.length>0;
@@ -1553,11 +1583,11 @@
     },h('div',{class:'row-label'},h('span',{class:'row-title'},'划定活动范围'),
       h('span',{class:'row-hint'},'可跨屏拖选，每屏保留一个矩形。松手确认，Esc 或右键取消。')),
       h('div',{class:'fence-actions'},reset,choose));
-    if(state.search.trim()) return [makeSection('活动围栏',[tools]),controls].filter(Boolean);
+    if(state.search.trim()) return [chalkSection(),makeSection('活动围栏',[tools]),controls].filter(Boolean);
     const status=!has?'未划定':!s.fence_enabled?'已停用':active?'已生效':'暂停跟随后生效';
     const badge=h('span',{class:'fence-badge'+(active?' on':'')},status);
     const hint=has?'点选屏幕，拖动虚线框调整位置，拖右下角缩放。两边贴到屏幕交界并留足宽度，小猫就能走过去。':'';
-    return [makeSection('桌面范围',[tools,...(screens.length?[fenceDiagram(screens)]:[])],hint,badge),controls];
+    return [chalkSection(),makeSection('桌面范围',[tools,...(screens.length?[fenceDiagram(screens)]:[])],hint,badge),controls];
   }
 
   function buildFollowPage() {

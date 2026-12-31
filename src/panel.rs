@@ -1781,6 +1781,16 @@ impl PanelService {
                 }))
             }
             #[cfg(windows)]
+            "chalk_toggle" | "chalk_undo" | "chalk_clear" => {
+                let command = match req.cmd.as_str() {
+                    "chalk_toggle" => crate::controls::CHALK,
+                    "chalk_undo" => crate::controls::UNDO_CHALK,
+                    _ => crate::controls::CLEAR_CHALK,
+                };
+                crate::win::chalk::request(command)?;
+                Ok(Value::Bool(true))
+            }
+            #[cfg(windows)]
             "fence_screens" => Ok(crate::win::fence::list()),
             #[cfg(windows)]
             "pick_fence" => crate::win::fence::begin(),

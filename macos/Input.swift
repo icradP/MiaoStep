@@ -97,6 +97,16 @@ final class Input {
     private var peak: CGFloat = 0
     private var token: Any?
     private var local: Any?
+    var writing = false {
+        didSet {
+            if writing {
+                wheel = 0
+                peak = 0
+                press = nil
+                buttons = 0
+            }
+        }
+    }
     var parked = false {
         didSet { if parked != oldValue { captured = 0 } }
     }
@@ -159,7 +169,7 @@ final class Input {
     }
 
     private func receive(_ event: NSEvent) {
-        if FencePicker.active { return }
+        if FencePicker.active || writing { return }
         let point = event.window?.convertPoint(toScreen: event.locationInWindow) ?? event.locationInWindow
         if event.type == .scrollWheel {
             guard miaostep_roll_enabled() != 0 else {

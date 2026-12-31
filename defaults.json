@@ -103,8 +103,11 @@
   "sleep_fps": 12,
   "follow_enabled": true,
   "pet_visible": true,
-  "hotkeys_version": 1,
+  "hotkeys_version": 2,
   "hotkeys": {
+    "chalk": "Control+Alt+Shift+KeyC",
+    "undo_chalk": "Control+Alt+Shift+KeyZ",
+    "clear_chalk": "Control+Alt+Shift+KeyE",
     "visible": "Control+Alt+Shift+KeyH",
     "add_toy": "Control+Alt+Shift+ArrowUp",
     "remove_toy": "Control+Alt+Shift+ArrowDown",

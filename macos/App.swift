@@ -220,6 +220,7 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
     private var waitingItem: NSMenuItem!
     private var followItem: NSMenuItem!
     private let hotkeys = DesktopHotkeys()
+    private let chalk = DesktopChalk()
     private var petVisible = true
     private var followEnabled = true
     private var screens: [NSScreen] = []
@@ -289,6 +290,10 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
             name: NSWorkspace.screensDidWakeNotification, object: nil)
 
         applyLaunchArguments()
+        chalk.wake = { [weak self] in
+            self?.input.activity = true
+            self?.input.writing = self?.chalk.active ?? false
+        }
         input.hover = { [weak self] point in self?.routeClick(at: point) }
         hotkeys.onCommand = { [weak self] action in self?.runCommand(action) }
         syncControls()
@@ -375,7 +380,7 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
     }
 
     private func routeClick(at point: NSPoint) {
-        guard !followEnabled, petVisible else { setInteractive(nil); return }
+        guard !followEnabled, petVisible, !chalk.active else { setInteractive(nil); return }
         // A press owns its window until release, even outside its bounds.
         guard input.captured == 0 else { return }
         let hit = Int(miaostep_parked_hit(Float(point.x), -Float(point.y)))
@@ -414,6 +419,7 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
     }
 
     private func refreshSurfaces() {
+        chalk.resetSurfaces()
         hideSurfaces()
         toySurfaces.removeAll()
         toyRevisions.removeAll()
@@ -471,6 +477,7 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
         if petVisible {
             if link == nil { start() } else { draw() }
         } else if link != nil {
+            chalk.resetSurfaces()
             link?.invalidate()
             link = nil
             display = nil
@@ -480,7 +487,20 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
         }
     }
 
+    func chalkCommand(_ action: UInt32) -> Bool {
+        guard petVisible, !FencePicker.active, input.captured == 0 else { return false }
+        setInteractive(nil)
+        releaseCursor()
+        chalk.command(action)
+        return true
+    }
+
     private func runCommand(_ action: UInt32) {
+        if (20...22).contains(action) {
+            if !chalkCommand(action) { NSSound.beep() }
+            return
+        }
+        if chalk.active { chalk.exitDrawing() }
         if action == 10 { // controls::SETTINGS, independent of pet visibility
             showSettings()
             panelWindow?.expandSettings()
@@ -549,6 +569,7 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
     }
 
     @objc private func showSettings() {
+        chalk.exitDrawing()
         if panelWindow == nil { panelWindow = PanelWindow() }
         panelWindow?.present()
     }
@@ -595,15 +616,20 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
     private func draw() {
         guard petVisible else { return }
         let now = ProcessInfo.processInfo.systemUptime
+        chalk.flush()
         let point = NSEvent.mouseLocation
-        let buttons = UInt8(NSEvent.pressedMouseButtons & 7)
+        let buttons = chalk.active ? UInt8(0) : UInt8(NSEvent.pressedMouseButtons & 7)
+        if chalk.active {
+            if NSEvent.pressedMouseButtons == 0 { chalk.sample(point,0) }
+            else { chalk.cursor?.set() }
+        }
 
         // Pause desktop cat rasterization when hovering or dragging controls in our own PanelWindow,
         // except on the interactive Playground test stage where the user may want to watch the cat!
         let allowOverPanel = miaostep_allow_cat_over_panel() != 0
         // NSCursor only owns pointer presentation inside our own views.
         // Other applications keep their own cursor and input semantics.
-        let ownsPointer = allowOverPanel && NSApp.isActive && panelWindow?.isKeyWindow == true
+        let ownsPointer = !chalk.active && allowOverPanel && NSApp.isActive && panelWindow?.isKeyWindow == true
             && panelWindow?.frame.contains(point) == true
         input.keepArrow = !ownsPointer
         if !ownsPointer { releaseCursor() }
@@ -613,7 +639,7 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
             win.isVisible && win.isKeyWindow && win.frame.contains(point)
         } ?? false)
 
-        if overPanel || inOwnDrag || FencePicker.active {
+        if (!chalk.active && (overPanel || inOwnDrag)) || FencePicker.active {
             if !hiddenOverPanel {
                 hiddenOverPanel = true
                 hideSurfaces()
@@ -662,7 +688,7 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
         lastPoint = point
         lastButtons = buttons
         lastDraw = now
-        fps = max(1, frame.fps)
+        fps = max(chalk.active ? 60 : 1, frame.fps)
         updateLinkRate(fps)
         let n = Int(frame.pixels)
         guard n > 0, let pixels = frame.data else { return }

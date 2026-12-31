@@ -778,6 +778,7 @@ impl World {
             yaw,
             &[],
             &mut Default::default(),
+            Default::default(),
             Vec2::ZERO,
         );
     }
@@ -790,6 +791,7 @@ impl World {
         yaw: f32,
         areas: &[DisplayRect],
         fence: &mut super::fence::Enclosure,
+        ink: super::chalk::Barrier,
         cursor_offset: Vec2,
     ) {
         if !cfg.toys_enabled || !cfg.pet_visible {
@@ -816,7 +818,7 @@ impl World {
         // The live layout is independent of which panel owns the mouse.
         // Crossing an internal seam must preserve the same ball and grab.
         let board = Board::desktop(i, areas);
-        let play_board = board.activity(fence.areas());
+        let play_board = board.activity(fence.areas()).with_ink(ink);
         self.populate(cfg, i, ground, play_board);
         self.contact.advance(cfg, self.balls.len(), dt);
         if cfg.follow_enabled || !cfg.toy_autoplay || !cfg.actions_enabled {
@@ -1010,7 +1012,7 @@ impl World {
             if chasing || away && cfg.toy_tease {
                 let index = held.unwrap_or(self.which);
                 if let Some(b) = self.balls.get(index).filter(|b| fence.remote(b.pos)) {
-                    if self.behavior.sees(b, ground, yaw) {
+                    if self.behavior.sees(b, ground, yaw) && ink.clear(ground, b.pos) {
                         visit = Some(b.pos);
                     } else {
                         scan_remote = true;
@@ -1026,7 +1028,7 @@ impl World {
                         && self.next() * 100. < cfg.toy_interest)
             {
                 for b in self.balls.iter().filter(|b| fence.remote(b.pos)) {
-                    if self.behavior.sees(b, ground, yaw) {
+                    if self.behavior.sees(b, ground, yaw) && ink.clear(ground, b.pos) {
                         visit = Some(b.pos);
                         scan_remote = false;
                         break;
@@ -1146,6 +1148,13 @@ impl World {
             b.art
                 .raster_on_floor(&b.model, b.radius * i.scale, Some(cfg.shadow_strength));
             b.size = b.art.side as f32 / i.scale;
+        }
+    }
+
+    pub(super) fn chalk_stop(&mut self) {
+        if self.action.is_some() || self.phase != Phase::Rest || self.lure.finishing() {
+            self.contact.probe = None;
+            self.rest(1.25);
         }
     }
 

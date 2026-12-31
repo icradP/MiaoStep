@@ -291,6 +291,10 @@ impl Enclosure {
             bearing,
         });
     }
+    pub fn destination(&self) -> Option<Vec2> {
+        self.crossing.as_ref().map(|c| c.destination)
+    }
+
     pub fn traveling(&self) -> bool {
         self.crossing.is_some()
     }

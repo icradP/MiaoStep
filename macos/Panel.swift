@@ -63,6 +63,11 @@ private final class MiaoRpcHandler: NSObject, WKScriptMessageHandlerWithReply {
            let request = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let cmd = request["cmd"] as? String {
             switch cmd {
+            case "chalk_toggle", "chalk_undo", "chalk_clear":
+                let action: UInt32 = cmd == "chalk_toggle" ? 20 : (cmd == "chalk_undo" ? 21 : 22)
+                let ok = (NSApp.delegate as? MiaoStep)?.chalkCommand(action) == true
+                replyHandler(ok ? #"{"ok":true,"data":true}"# : #"{"ok":false,"error":"请先显示小猫并结束其他拖动。"}"#, nil)
+                return
             case "fence_screens":
                 let screens = NSScreen.screens.compactMap { $0.fencePart($0.frame) }
                 replyHandler(["ok": true, "data": screens] as [String: Any], nil)

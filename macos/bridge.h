@@ -78,3 +78,9 @@ char *miaostep_panel_rpc(const char *request_json);
 void miaostep_free_string(char *ptr);
 uint8_t *miaostep_panel_get(const char *path, const char **out_mime, size_t *out_len);
 void miaostep_free_bytes(uint8_t *ptr, size_t len);
+
+// The coordinates of the cursor frame are its hotspot. Tile coordinates
+// are absolute, measured from the same Y-down desktop origin as MiaoInput.
+uint8_t miaostep_chalk_command(uint32_t action);
+MiaoToy miaostep_chalk_input(float x, float y, uint8_t kind);
+size_t miaostep_chalk_tiles(MiaoToy *items, size_t capacity);

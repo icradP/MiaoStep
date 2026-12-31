@@ -26,9 +26,12 @@ pub const ACTIONS: u32 = 16;
 pub const PUSH: u32 = 17;
 pub const HUNT: u32 = 18;
 pub const TIDY: u32 = 19;
+pub const CHALK: u32 = 20;
+pub const UNDO_CHALK: u32 = 21;
+pub const CLEAR_CHALK: u32 = 22;
 pub const SKIN: u32 = 100;
 pub const MAX_BINDINGS: usize = COMMANDS.len() + 64;
-pub const COMMANDS: [&str; 19] = [
+pub const COMMANDS: [&str; 22] = [
     "follow",
     "visible",
     "previous",
@@ -48,7 +51,25 @@ pub const COMMANDS: [&str; 19] = [
     "push",
     "hunt",
     "tidy",
+    "chalk",
+    "undo_chalk",
+    "clear_chalk",
 ];
+
+const CHALK_KEYS: [(&str, &str); 3] = [
+    ("chalk", "KeyC"),
+    ("undo_chalk", "KeyZ"),
+    ("clear_chalk", "KeyE"),
+];
+
+pub fn migrate_chalk(keys: &mut Keys) {
+    for (name, key) in CHALK_KEYS {
+        let default = format!("Control+Alt+Shift+{key}");
+        if !keys.contains_key(name) && !keys.values().any(|v| chord(v) == chord(&default)) {
+            keys.insert(name.into(), default);
+        }
+    }
+}
 
 pub fn default_keys() -> Keys {
     [
@@ -57,8 +78,10 @@ pub fn default_keys() -> Keys {
         ("remove_toy", "ArrowDown"),
         ("clear_toys", "KeyX"),
     ]
+    .into_iter()
+    .chain(CHALK_KEYS)
     .map(|(action, key)| (action.into(), format!("Control+Alt+Shift+{key}")))
-    .into()
+    .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -326,7 +349,15 @@ mod tests {
             .collect::<BTreeSet<_>>();
         assert_eq!(
             ids,
-            BTreeSet::from([VISIBLE, ADD_TOY, REMOVE_TOY, CLEAR_TOYS])
+            BTreeSet::from([
+                VISIBLE,
+                ADD_TOY,
+                REMOVE_TOY,
+                CLEAR_TOYS,
+                CHALK,
+                UNDO_CHALK,
+                CLEAR_CHALK
+            ])
         );
         assert!(apply(&mut s, &[], REMOVE_TOY));
         assert!(!s.toys_enabled);

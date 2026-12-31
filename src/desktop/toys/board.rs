@@ -10,6 +10,7 @@ pub(super) struct Board<'a> {
     pub(super) max: Vec2,
     areas: &'a [DisplayRect],
     fenced: bool,
+    pub(super) ink: crate::desktop::chalk::Barrier<'a>,
 }
 
 impl<'a> Board<'a> {
@@ -19,6 +20,7 @@ impl<'a> Board<'a> {
             max,
             areas: &[],
             fenced: false,
+            ink: Default::default(),
         }
     }
 
@@ -34,6 +36,7 @@ impl<'a> Board<'a> {
         }
         Self {
             fenced: true,
+            ink: self.ink,
             areas: if areas.len() > 1 { areas } else { &[] },
             ..Self::bounds(areas[0])
         }
@@ -67,6 +70,7 @@ impl<'a> Board<'a> {
             .max_by(|a, b| room(a).total_cmp(&room(b)))
             .map_or(self, |r| Self {
                 fenced: self.fenced,
+                ink: self.ink,
                 ..Self::bounds(*r)
             })
     }
@@ -133,9 +137,17 @@ impl<'a> Board<'a> {
         self.fit(p, Vec2::splat(margin), Vec2::splat(margin))
     }
 
-    pub(super) fn chase(self, from: Vec2, to: Vec2, n: f32) -> Vec2 {
+    pub(super) fn with_ink(mut self, ink: crate::desktop::chalk::Barrier<'a>) -> Self {
+        self.ink = ink;
+        self
+    }
+
+    pub(super) fn route(self, from: Vec2, to: Vec2, n: f32) -> Option<Vec2> {
         let (lo, hi) = self.pads(n);
-        self.waypoint(from, to, lo, hi)
+        let goal = self.waypoint(from, to, lo, hi);
+        self.ink.waypoint(from, goal, |p| {
+            (self.stance(p, n) - p).length_squared() < 0.01
+        })
     }
 
     pub(super) fn push(self, from: Vec2, to: Vec2, r: f32) -> Vec2 {

@@ -31,6 +31,14 @@ struct Trip {
 }
 
 impl Roam {
+    pub(in crate::desktop) fn blocked(&mut self) {
+        if let Some(t) = &mut self.trip {
+            t.pause = t.pause.max(0.01);
+            t.speed = 0.;
+            t.watching = false;
+        }
+    }
+
     pub(super) fn after_decision(&mut self, walk: bool, cfg: &Settings, u: f32) {
         self.ready = true;
         self.cooldown = if walk {
@@ -137,6 +145,9 @@ impl World {
                 ground + vec2(angle.cos(), angle.sin()) * (n * (0.86 + 2.15 * self.next())),
                 n,
             );
+            // A short stroll inside a closed loop is still useful even
+            // when the original random stride would end outside it.
+            let end = area.ink.limit(ground, end);
             if clear(end)
                 && screen.is_none_or(|p| {
                     clearance(ground, end, p) >= screen_gap.min((p - ground).length()) - 0.1
@@ -187,6 +198,7 @@ impl Pet {
         } else {
             board.local(ground)
         };
+        let area = area.with_ink(self.chalk.barrier(input, true));
         if finished {
             roam.after_game = true;
             roam.cooldown = 0.35 + self.toys.next() * 0.46;
@@ -243,7 +255,9 @@ impl Pet {
                         None
                     }
                 });
-                if let Some(target) = target {
+                if let Some(target) = target
+                    && area.ink.clear(ground, target)
+                {
                     self.fence.start(ground, target, motion.heading());
                     return;
                 }
@@ -278,12 +292,14 @@ impl Pet {
 
         let t = roam.trip.as_mut().unwrap();
         t.age += dt;
-        let delta = area.chase(ground, t.goal, n) - ground;
+        let via = area.route(ground, t.goal, n);
+        let delta = via.unwrap_or(ground) - ground;
         let distance = delta.length();
         let toward = delta.normalize_or_zero();
         let near_mouse = (mouse - ground).length() < n * 0.78 && (mouse - ground).dot(delta) > 0.;
         // Reaching a seam waypoint does not end the outing.
-        let done = (t.goal - ground).length() < n * 0.025
+        let done = via.is_none()
+            || (t.goal - ground).length() < n * 0.025
             || near_mouse
             || t.pause > 0.
             || t.age * cfg.follow_speed.min(1.) > 6.5;

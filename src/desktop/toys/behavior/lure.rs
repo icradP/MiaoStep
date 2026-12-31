@@ -181,7 +181,12 @@ impl World {
         let point = self.balls[index].pos;
         let radius = self.balls[index].radius;
         let shaking = self.lure.observe(point, ground, n, dt);
-        let close = (point - ground).length() < n * 0.82;
+        let reachable = board.ink.clear(ground, floor(point, radius));
+        let close = (point - ground).length() < n * 0.82 && reachable;
+        if self.lure.committed() && !board.ink.clear(ground, self.lure.landing) {
+            self.chalk_stop();
+            return;
+        }
         let fresh = self.lure.stage == Stage::Listening && shaking;
         let again = matches!(self.lure.stage, Stage::Sit | Stage::Uninterested)
             && self.lure.renewed
@@ -306,7 +311,7 @@ impl World {
                 {
                     game.from = ground;
                     game.landing = game.approach(point, ground, board, n, radius);
-                    if distance <= 0.96 {
+                    if distance <= 0.96 && reachable {
                         game.mark = point;
                         next = Some(Stage::Ready);
                     } else {
@@ -329,10 +334,16 @@ impl World {
                     brain.chase = Some(mode);
                 }
                 let goal = game.approach(point, ground, board, n, radius);
-                let goal = if mode.can_launch(cfg, (goal - ground).length(), n) {
+                let goal = if mode.can_launch(cfg, (goal - ground).length(), n)
+                    && board.ink.clear(ground, goal)
+                {
                     goal
+                } else if let Some(via) = board.route(ground, goal, n) {
+                    via
                 } else {
-                    board.chase(ground, goal, n)
+                    game.enter(Stage::Sit);
+                    brain.speed = 0.;
+                    return;
                 };
                 if t < dt * 1.5 {
                     game.landing = goal;
@@ -344,12 +355,15 @@ impl World {
                 let span = remaining.length();
                 aim = if span > 0.05 * n { remaining } else { focus };
                 let turn = wrap(bearing(aim) - self.yaw).abs();
-                if distance < 0.94 {
+                if distance < 0.94 && reachable {
                     game.mark = point;
                     next = Some(Stage::Ready);
                 } else if game.attempts > 0 && game.quit_after.is_some_and(|delay| t >= delay) {
                     next = Some(Stage::Sit);
-                } else if mode.can_launch(cfg, span, n) && span > n * 0.34 {
+                } else if mode.can_launch(cfg, span, n)
+                    && span > n * 0.34
+                    && board.ink.clear(ground, game.landing)
+                {
                     if turn < 0.32 || t > 0.85 {
                         game.from = ground;
                         game.landing = mode.landing(cfg, ground, game.landing, n);
@@ -389,7 +403,9 @@ impl World {
                 pos = at;
                 if done {
                     brain.speed = 0.;
-                    if (point - pos).length() <= n * 0.98 {
+                    if (point - pos).length() <= n * 0.98
+                        && board.ink.clear(pos, floor(point, radius))
+                    {
                         game.mark = point;
                         next = Some(Stage::Ready);
                     } else {
@@ -430,7 +446,15 @@ impl World {
                     }
                     game.touched = false;
                     game.caught = false;
-                    next = Some(Stage::Catch);
+                    next = Some(
+                        if board.ink.clear(ground, game.landing)
+                            && board.ink.clear(ground, floor(game.mark, radius))
+                        {
+                            Stage::Catch
+                        } else {
+                            Stage::Sit
+                        },
+                    );
                 }
             }
             Stage::Catch => {

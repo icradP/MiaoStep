@@ -38,6 +38,12 @@ impl World {
         hunt.wiggle = (TAU * (1.7 + hunt.tension) * t).sin() * (PI * t).sin();
         if t >= 1. {
             hunt.plan(tick, b, self.rig);
+            if !tick.board.ink.clear(ground, hunt.landing)
+                || !tick.board.ink.clear(ground, floor(b.pos, r))
+            {
+                out.next = Some(Phase::Finish);
+                return;
+            }
             if (hunt.landing - ground).length() > 0.04 * points {
                 self.dir = (hunt.landing - ground).normalize_or_zero();
             }

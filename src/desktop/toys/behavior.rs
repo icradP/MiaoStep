@@ -453,6 +453,24 @@ impl World {
         {
             return;
         }
+        if board.ink.enabled() {
+            let ball = &self.balls[self.which];
+            let mark = match self.phase {
+                Phase::Flight => Some(self.behavior.landing),
+                Phase::Spring => Some(self.solo.landing),
+                Phase::Carry
+                | Phase::Hook
+                | Phase::Reach
+                | Phase::Stalk
+                | Phase::Swat
+                | Phase::Toss => Some(floor(ball.pos, ball.radius)),
+                _ => None,
+            };
+            if mark.is_some_and(|p| !board.ink.clear(ground, p)) {
+                self.chalk_stop();
+                return;
+            }
+        }
         // Only the push back to the player samples a new return point.
         // A committed landing, solo game and the final offer stay fixed.
         if matches!(self.phase, Phase::Arrive | Phase::Next) {
