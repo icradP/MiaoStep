@@ -271,6 +271,7 @@ impl Behavior {
 
 impl World {
     pub(in crate::desktop) fn perceive(&mut self, scene: &Scene, carried: bool) {
+        self.rig = Rig::new(&scene.cats[scene.index], scene.motion.paw_target().z);
         self.behavior.carried = carried;
         self.behavior.blocked = carried || !scene.motion.ready_for_play();
         let face = scene.render.gaze.forward;
@@ -593,18 +594,16 @@ impl World {
         let phase = self.phase;
         let brain = &mut self.behavior;
         let b = &self.balls[self.which];
-        if phase == Phase::Catch
-            || (phase == Phase::Spring && self.solo.landed && !self.solo.escaped)
-        {
-            let base = if phase == Phase::Catch {
-                self.solo.catch_feet
+        if phase == Phase::Catch {
+            // The same root arrived here in flight. Only the ball's actual
+            // travel and the gradual step backwards may move it now.
+            let planted = self.solo.landing + (b.pos - self.release_point);
+            let target = if self.solo.impact == Landing::Hug {
+                let back =
+                    b.pos + crate::yarn::stance(self.yaw, r, points, smooth(-self.yaw.cos()));
+                planted.lerp(back, 1. - hug)
             } else {
-                at
-            };
-            let target = if phase == Phase::Catch && landing(b.model.size) == Landing::Pin {
-                b.pos + pin_placement(self.yaw, r, points).0
-            } else {
-                hug_ground(base, b.pos, r, hug)
+                planted
             };
             at = board.stance(target, points);
             aim = self.dir;
@@ -657,7 +656,11 @@ impl World {
         // Once the belly covers the centre the direction to the ball is
         // undefined. Keep the neck aligned with the shoulders as they fold.
         let forward = vec2(yaw.sin(), yaw.cos() * GROUND_Y);
-        let toward = (look + vec2(0., (r * 0.9 + b.lift) * weight) - at).lerp(forward * r, hug);
+        // Look back at a missed ball after the rear feet clear it. A
+        // bearing flip above the ball must not turn the neck mid-flight.
+        let crossing = phase == Phase::Spring && self.solo.impact == Landing::Overrun;
+        let neck = if crossing { 1. } else { hug };
+        let toward = (look + vec2(0., (r * 0.9 + b.lift) * weight) - at).lerp(forward * r, neck);
         let gaze =
             (cfg.gaze_enabled && toward.length() > 0.5 && phase != Phase::Flight).then(|| {
                 let goal = bearing(toward);
@@ -679,7 +682,7 @@ impl World {
             pose: paw,
             hug,
             pin: self.solo.game == Some(Game::Hunt)
-                && landing(b.model.size) == Landing::Pin
+                && self.solo.impact == Landing::Pin
                 && matches!(phase, Phase::Spring | Phase::Catch | Phase::Release),
             tilt,
             paw_mask,

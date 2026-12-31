@@ -7,6 +7,7 @@ mod board;
 mod contact;
 mod decision;
 mod depth;
+mod landing;
 mod mood;
 mod rally;
 pub(super) mod roam;
@@ -34,30 +35,11 @@ const CROUCH_ROOM: Vec2 = vec2(0.04, 0.18);
 
 use board::Board;
 
-// Classify by the selected diameter, before any perspective shrink.
-// A landing on a large or awkwardly sized ball glances off immediately.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Landing {
-    Pin,
-    Hug,
-    Deflect,
-}
-
-fn landing(size: f32) -> Landing {
-    match size.round() as i32 {
-        5..=12 => Landing::Pin,
-        18 => Landing::Hug,
-        _ => Landing::Deflect,
-    }
-}
+use landing::{Landing, Rig, floor};
 
 // Stop at the instant the chest settles onto the ball. Keeping some
 // weight on the hind paws leaves the back arched and the tail raised.
 const CHEST_LOAD: f32 = 0.775;
-
-fn hug_ground(approach: Vec2, center: Vec2, radius: f32, load: f32) -> Vec2 {
-    approach.lerp(center + vec2(0., radius * GROUND_HEIGHT), load * CHEST_LOAD)
-}
 
 // Reuse the push stance and paired pad spacing. Move the stance by
 // exactly the change in the contact midpoint so the shoulders follow
@@ -84,10 +66,10 @@ const ROCK_TIME: f32 = 1.36;
 const DISMOUNT: f32 = 0.28;
 const HOLD_TIME: f32 = SETTLE + ROCK_TIME + DISMOUNT;
 
-// The landing can nudge the 18% toy by a quarter of its diameter.
+// The first compression carries the ball forward with the chest.
 // The tilt is shared by the fur and ball, with no change of heading.
 fn landing_slide(age: f32, points: f32) -> f32 {
-    points * 0.045 * smooth(age / 0.32)
+    points * 0.045 * (1. - (1. - age / 0.32).clamp(0., 1.).powi(3))
 }
 
 fn hug_tilt(age: f32) -> f32 {
@@ -137,6 +119,10 @@ pub(crate) struct Toy {
     pub(super) radius: f32,
 }
 impl Toy {
+    fn rest_radius(&self, n: f32) -> f32 {
+        n * self.model.size / 200.
+    }
+
     pub(crate) fn contains(&self, p: Vec2) -> bool {
         let (center, radius) = self.circle();
         (p - center).length_squared() <= radius * radius
@@ -453,6 +439,7 @@ pub(crate) struct World {
     pub(super) action: Option<Action>,
     pub(super) epoch: u32,
     behavior: Behavior,
+    rig: Rig,
     mood: mood::Mood,
     mind: Mind,
     idle_gesture: bool,
@@ -490,9 +477,17 @@ impl World {
         self.lure.committed() || matches!(self.phase, Phase::Flight | Phase::Spring)
     }
 
+    pub(super) fn fixed_ground(&self) -> bool {
+        // The last jump sample may already be labelled Catch. A slow
+        // walking speed must not clip it. Input is free on the next tick.
+        self.committed() || (self.phase == Phase::Catch && self.age == 0. && self.solo.airborne)
+    }
+
     pub(super) fn settling(&self) -> bool {
         self.lure.sitting()
-            || matches!(self.phase, Phase::Finish | Phase::Rest) && self.grab.is_none()
+            || matches!(self.phase, Phase::Finish | Phase::Rest)
+                && self.grab.is_none()
+                && !self.lure.finishing()
     }
     pub(super) fn finishing(&self) -> bool {
         self.phase == Phase::Finish
@@ -747,7 +742,12 @@ impl World {
             if let Some(heading) = tap {
                 self.contact.arm(index, self.balls[index].pos, heading);
             }
-            if !self.lure.committed() {
+            // A still release can transfer the load to the cat. A real
+            // throw is always the player's and starts the fetch immediately.
+            if launch != Vec2::ZERO {
+                self.lure.caught = false;
+            }
+            if !(self.lure.committed() || self.lure.holding() && launch == Vec2::ZERO) {
                 self.rest(1.8);
             }
             self.protected = Some((index, 0.42));
@@ -843,7 +843,7 @@ impl World {
         let mut before = [Vec2::ZERO; 24];
         for (out, b) in before.iter_mut().zip(&mut self.balls) {
             *out = b.pos;
-            let nominal = i.points * b.model.size / 200.;
+            let nominal = b.rest_radius(i.points);
             let depth =
                 (b.pos.y + nominal * crate::motion::GROUND_HEIGHT - ground.y) / i.points.max(1.);
             let projected = nominal * (1. - 0.15 * smooth(-depth / 0.68));
@@ -877,13 +877,14 @@ impl World {
                     | Phase::Swat
                     | Phase::Toss
                     | Phase::Reconsider
-            ) || (self.phase == Phase::Spring && self.solo.landed && !self.solo.escaped))
+            ) || (self.phase == Phase::Spring && self.solo.landed && !self.solo.escaped)
+                || (self.lure.holding() && !self.fetching && self.lure.caught))
                 .then_some(self.which)
         });
         let previous_tilt = self.action.map_or(Vec2::ZERO, |a| a.tilt);
         if held.is_none() && self.phase == Phase::Catch {
             let b = &mut self.balls[self.which];
-            if landing(b.model.size) == Landing::Hug {
+            if self.solo.impact == Landing::Hug {
                 let slide = |t| landing_slide(t, i.points);
                 let delta = self.dir * (slide(self.age + dt) - slide(self.age));
                 b.pos = board.limit(b.pos + delta, b.radius + 2.);
@@ -1059,7 +1060,7 @@ impl World {
             self.rest(0.4);
             fence.start(ground, mark, yaw);
         } else if (teasing && held.is_some())
-            || (self.lure.committed() && cfg.actions_enabled && !cfg.follow_enabled)
+            || (self.lure.finishing() && cfg.actions_enabled && !cfg.follow_enabled)
         {
             let index = held.unwrap_or(self.which);
             if index < self.balls.len() {
@@ -1155,6 +1156,7 @@ impl World {
 
 #[cfg(test)]
 mod tests {
+    mod pounce;
     use super::*;
     use crate::desktop::Pet;
     #[test]
@@ -1415,8 +1417,15 @@ mod tests {
         b.art.pixels.fill(0xffff0000);
         assert!(head.y + b.radius < feet.y);
         let mut canvas = p.pixels.clone();
-        p.toys
-            .depth(&mut canvas, n, feet, n as f32, &p.scene.render, 100);
+        p.toys.depth(
+            &mut canvas,
+            &mut [],
+            n,
+            feet,
+            n as f32,
+            &p.scene.render,
+            100,
+        );
         assert!(canvas == p.pixels);
     }
 
@@ -1454,12 +1463,23 @@ mod tests {
     }
 
     #[test]
-    fn the_grip_is_specific_to_the_selected_diameter() {
-        for size in 5..=50 {
-            let impact = landing(size as f32);
-            assert_eq!(impact == Landing::Hug, size == 18);
-            assert_eq!(impact == Landing::Pin, size <= 12);
+    fn support_depends_on_the_rig_and_real_radius_at_every_scale() {
+        let cat = crate::cat::parse(include_str!("../../cats/01-Black.json")).unwrap();
+        let rig = Rig::new(&cat, 32.);
+        for n in [72., 112., 190., 360.] {
+            for (size, grip) in [
+                (8., Landing::Pin),
+                (17., Landing::Hug),
+                (18., Landing::Hug),
+                (19., Landing::Hug),
+                (42., Landing::Deflect),
+            ] {
+                assert_eq!(rig.grip(n * size / 200., n), grip);
+            }
         }
+        let mut big = cat;
+        big.cursor_scale *= 1.5;
+        assert_eq!(Rig::new(&big, 32.).grip(17.1, 190.), Landing::Pin);
     }
 
     #[test]
@@ -1525,8 +1545,8 @@ mod tests {
     }
 
     #[test]
-    fn other_sizes_fly_along_the_pounce_without_a_hug() {
-        for size in [13., 17., 19., 22., 35., 50.] {
+    fn oversized_balls_deflect_on_contact_without_a_hug() {
+        for size in [35., 50.] {
             let mut p = player();
             let s = &mut p.scene.motion.settings;
             s.toy_size = size;
@@ -1545,7 +1565,10 @@ mod tests {
                 let b = &w.balls[0];
                 if b.lift > 0.5 && !flew {
                     let incoming = (w.solo.landing - w.solo.start).normalize_or_zero();
-                    assert!(b.velocity.normalize_or_zero().dot(incoming) > 0.995);
+                    assert!(
+                        b.velocity.normalize_or_zero().dot(incoming)
+                            >= 30_f32.to_radians().cos() - 0.01
+                    );
                     flew = true;
                 }
                 if flew && b.lift == 0. {
@@ -1595,7 +1618,7 @@ mod tests {
                     }
                 }
                 if a.hug >= 0.999 {
-                    let floor = hug_ground(w.solo.catch_feet, center, a.radius, a.hug);
+                    let floor = floor(center, a.radius);
                     assert!((a.ground - floor).length() < 0.1);
                 }
             }
@@ -1777,15 +1800,21 @@ mod tests {
             let far = vec2(782., 278.);
             for _ in 0..550 {
                 p.sample(at(far, 1));
-                if p.toys.lure.sitting() {
+                if p.toys.lure.holding() {
                     break;
                 }
             }
-            assert!(p.toys.lure.sitting());
+            assert!(p.toys.lure.caught && p.toys.lure.holding());
             let ground = p.last_ground.unwrap();
             for _ in 0..85 {
                 p.sample(at(far, 1));
-                assert!(p.toys.lure.sitting());
+                assert!(p.toys.lure.holding());
+            }
+            // Pull the toy out from under the planted toes. Only now
+            // should the cat withdraw, sit and wait for another cue.
+            for i in 0..48 {
+                p.sample(at(vec2(140., 290. + 80. * (i as f32 * 0.34).sin()), 1));
+                assert!(p.toys.action.is_none_or(|a| a.hug == 0.));
             }
             for i in 0..60 {
                 p.sample(at(vec2(140., 290. + 80. * (i as f32 * 0.34).sin()), 1));
@@ -1833,7 +1862,7 @@ mod tests {
             shake(&mut p);
             let mark = vec2(782., 278.);
             let mut paw = false;
-            let mut caught = false;
+            let mut pinned = 0;
             let mut through = false;
             let mut air = false;
             for _ in 0..850 {
@@ -1844,23 +1873,21 @@ mod tests {
                 air |= p.scene.render.lift > 4.;
                 if let Some(a) = w.action {
                     paw |= a.pose > 0.85;
-                    if a.hug >= 0.999 {
-                        assert!(
-                            (a.ground - mark - vec2(0., a.radius * GROUND_HEIGHT)).length()
-                                < a.radius
-                        );
-                        caught = true;
+                    assert_eq!(a.hug, 0.);
+                    if w.lure.holding() && w.lure.caught {
+                        assert_eq!(a.pose, 1.);
+                        pinned += 1;
                     }
                     assert_eq!(a.bubble, 0.);
                 }
-                if w.lure.sitting() {
+                if pinned > 180 {
                     break;
                 }
             }
             assert_eq!(p.toys.behavior.chase, Some(style));
             assert!(
-                p.toys.lure.sitting() && paw && caught,
-                "{style:?}: paw {paw}, hold {caught}"
+                paw && pinned > 180 && !p.toys.lure.sitting(),
+                "{style:?}: paw {paw}, pinned frames {pinned}"
             );
             assert_eq!(through, style == Portal);
             if style == Jump {
@@ -2842,6 +2869,7 @@ mod tests {
             let mut flashes = 0;
             let mut landings = 0;
             let mut escaped = 0;
+            let mut passed = 0;
             let mut catches = 0;
             for _ in 0..1950 {
                 let phase = p.toys.phase;
@@ -2877,7 +2905,12 @@ mod tests {
                     if !last {
                         landings += 1;
                         assert_eq!(w.solo.escaped, miss);
-                        if w.solo.escaped && w.balls[0].velocity.length() > 20. {
+                        if w.solo.impact == Landing::Overrun {
+                            assert_eq!(w.balls[0].velocity, Vec2::ZERO);
+                            assert_eq!(w.balls[0].pos, w.solo.mark);
+                            assert!(w.contact.flash.is_none());
+                            passed += 1;
+                        } else if w.solo.escaped && w.balls[0].velocity.length() > 20. {
                             assert!((w.balls[0].pos - w.solo.mark).length() > 0.1);
                             escaped += 1;
                         }
@@ -2899,9 +2932,9 @@ mod tests {
                 (landings, escaped, catches, flashes),
                 (
                     2,
-                    if miss { 2 } else { 0 },
+                    if miss { 2 - passed } else { 0 },
                     if miss { 0 } else { 2 },
-                    if fx { 2 } else { 0 }
+                    if fx { 2 - passed } else { 0 }
                 )
             );
         }

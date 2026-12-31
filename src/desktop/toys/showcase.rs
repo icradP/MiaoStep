@@ -2,7 +2,7 @@
 //! Seekable toy demonstrations. Thumbnails and the 60 Hz player request
 //! arbitrary frames, so travel, paw contact and spin share a single clock.
 use super::*;
-use crate::{cat::Cat, pose, yarn};
+use crate::{cat::Cat, desktop::pounce::Pounce, pose, yarn};
 use std::f32::consts::PI;
 
 fn place(dst: &mut [u32], n: usize, src: &[u32], side: usize, at: Vec2) {
@@ -101,7 +101,7 @@ pub(crate) fn frame(
         "pounce" | "hug" => {
             let pounce = action == "pounce";
             let hit = if pounce { 0.74 } else { 0.26 };
-            let impact = landing(cfg.toy_size);
+            let impact = Rig::new(cat, 32.).grip(radius, 190.);
             pin = impact == Landing::Pin;
             let release = hit + if pin { 0.72 } else { HOLD_TIME };
             let age = (t - hit).max(0.);
@@ -138,7 +138,7 @@ pub(crate) fn frame(
             } else {
                 tilt = forward * hug_tilt(age);
                 reach = smooth((t - hit + 0.19) / 0.19) * smooth((release + 0.19 - t) / 0.20);
-                hug = smooth(age / SETTLE) * smooth((release - t) / DISMOUNT);
+                hug = smooth((t - hit + 0.19) / 0.19) * smooth((release - t) / DISMOUNT);
                 landing_slide(age, 190.)
             };
             let travel = if impact == Landing::Hug {
@@ -147,8 +147,21 @@ pub(crate) fn frame(
                 forward * distance
             };
             let center = start + forward * distance;
-            let approach = landing - forward * launch;
-            (hug_ground(approach, center, radius, hug), center, travel, p)
+            let at = if impact == Landing::Hug {
+                let belly = floor(start, radius);
+                let planted = if pounce {
+                    (landing - forward * 30.).lerp(belly, Pounce::travel(u))
+                } else {
+                    landing.lerp(belly, smooth(t / hit))
+                };
+                // Step back to the paw stance at the new ball position.
+                // The vertical radius is already part of the floor point.
+                let load = smooth((release - t) / DISMOUNT);
+                landing.lerp(planted, load) + forward * distance
+            } else {
+                landing - forward * launch
+            };
+            (at, center, travel, p)
         }
         "toss" => {
             yaw = -0.82;
@@ -247,7 +260,7 @@ pub(crate) fn frame(
         foreground: 0.,
         action: Some(grip),
     }
-    .apply(&mut pixels, side, renderer, 100);
+    .apply(&mut pixels, &mut [], side, renderer, 100);
     renderer.flight = 0.;
     renderer.lift = 0.;
     renderer.drag_view = 0.;

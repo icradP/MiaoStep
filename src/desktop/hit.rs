@@ -115,9 +115,10 @@ impl Pet {
             for (i, b) in self.toys.balls.iter().enumerate() {
                 if b.contains(p)
                     && (!body
-                        || self
-                            .last_ground
-                            .is_some_and(|g| b.foreground(g, self.silhouette.points) >= 0.5))
+                        || !self.toys.wrapped(i)
+                            && self
+                                .last_ground
+                                .is_some_and(|g| b.foreground(g, self.silhouette.points) >= 0.5))
                 {
                     return 2 + i as u32;
                 }

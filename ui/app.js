@@ -3045,7 +3045,7 @@
     ['拍球', '前爪碰到球面时将球拍开', 'bat', 83],
     ['追球', '转身追上滚动的玩具', 'chase', 115],
     ['飞扑', '压低身体后蹬地扑向玩具', 'pounce', 163],
-    ['抱球', '根据玩具大小，用前爪按住、抱住或扑飞球', 'hug', 158],
+    ['扑球落地', '小球用双爪按，能托住肚子的球可以趴抱，太大的球会被撞开', 'hug', 158],
     ['颠球', '抬起前爪把球颠向空中', 'toss', 116],
   ];
 
@@ -3111,12 +3111,8 @@
         },
       }, label));
     }
-    const size = Math.round(state.settings.toy_size);
     const actions = state.gallery.toys
-      ? TOY_ACTIONS.map(([title, description, key]) => [
-          key === 'hug' ? (size <= 12 ? '按球' : size === 18 ? '抱球' : '扑飞') : title,
-          description,
-        ])
+      ? TOY_ACTIONS.map(([title, description]) => [title, description])
       : GALLERY_ACTIONS;
     const skinSel = h('select', { class:'mac-select', 'aria-label':'预览角色' });
     state.skins.forEach((sk) => {
@@ -3672,7 +3668,7 @@
       renderCurrentPage();
     };
     const size=sliderRow('toy_size','玩具大小',5,50,1,'%',{
-      integer:true, beforeChange:()=>toySlots(state.settings), hint:'5% 到 12% 用双爪按住，18% 抱住轻晃，其余尺寸扑飞。'
+      integer:true, beforeChange:()=>toySlots(state.settings), hint:'小球用双爪按住。球能托住肚子、落点又对准球心时，小猫会趴上去。'
     });
     const rows=[size,h('div',{class:'setting-row toy-count'},
       h('button',{type:'button',class:'btn add-toy',disabled:count>=24,
@@ -3810,7 +3806,7 @@
       }),
       sliderRow('toy_hunt_rounds','每轮扑抓次数',1,6,1,'次',{integer:true,hint:'开启随机次数时，这是每轮上限。'}),
       sliderRow('toy_miss_chance','飞扑失误概率',0,100,1,'%',{
-        integer:true,toggleKey:'toy_miss',hint:'爪子碰到球但没按稳时，球会弹开。球面上的线条由「拍击特效」控制。'
+        integer:true,toggleKey:'toy_miss',hint:'失误时可能扑短或扑过头。碰到球才会弹开，跳得够高就会掠过。'
       }),
       sliderRow('toy_tidy_weight','把球收好',0,100,1,'权重',{
         integer:true,toggleKey:'toy_tidy',hint:'放两个以上的球时，偶尔会把它们逐个推到角落。'
@@ -3877,7 +3873,7 @@
       makeSection('拿球逗猫',[
         toggleRow('toy_tease','晃动手里的球吸引小猫','暂停跟随后，按住桌面球来回晃动或画圈。拖动后停住也会引它扑抓。',renderCurrentPage),
         ...(s.toy_tease ? [
-          toggleRow('toy_tease_pounce','近身短扑','拿球停住或再次靠近时会引它扑抓。关闭后改成贴地伸爪。'),
+          toggleRow('toy_tease_pounce','近身短扑','按住球时小猫用双爪搭住。拖走就收爪，原地松手有机会趴抱。关闭短扑后贴地伸爪。'),
           sliderRow('toy_tease_chance','晃球引起兴趣的概率',0,100,1,'%',{integer:true,hint:'有兴趣后至少会到球旁抓一次。设为 0 时不追。'}),
           sliderRow('toy_tease_tries','最多追几次',1,5,1,'次',{integer:true}),
           sliderRow('toy_tease_seconds','追球耐心',2,20,1,'秒',{integer:true,hint:'第一次出爪前不会放弃。坐下后，把球停住或再次送到近处可以继续逗它。'})

@@ -135,7 +135,7 @@ impl World {
             speed: b.velocity.length() / n,
             distance: (b.pos - feet).length() / n,
             room: ((back - feet).dot(away) / n).clamp(0., 1.),
-            catchable: landing(b.model.size) != Landing::Deflect,
+            catchable: self.rig.grip(b.radius, n) != Landing::Deflect,
             other,
             count,
             seen: self.behavior.sees(b, feet, self.yaw),

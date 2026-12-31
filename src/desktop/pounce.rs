@@ -50,6 +50,17 @@ enum Phase {
 }
 
 impl Pounce {
+    // The toy collision sweep and the displayed pose must use the same arc.
+    pub(super) fn travel(t: f32) -> f32 {
+        t + 0.14 * t * (1. - t)
+    }
+
+    pub(super) fn height(t: f32, power: f32) -> f32 {
+        4. * t * (1. - t) * power
+    }
+
+    pub(super) const LIFT: f32 = 28.;
+
     // Sample the regular anticipation, flight and braking poses for a
     // committed toy jump. Both paws and ground travel use the same phase.
     pub(super) fn for_toy(
@@ -59,13 +70,24 @@ impl Pounce {
         duration: f32,
         brake: f32,
     ) -> (Self, Vec2, bool) {
+        Self::for_hunt(from, to, time, duration, brake, 0.94)
+    }
+
+    pub(super) fn for_hunt(
+        from: Vec2,
+        to: Vec2,
+        time: f32,
+        duration: f32,
+        brake: f32,
+        power: f32,
+    ) -> (Self, Vec2, bool) {
         let yaw = bearing(to - from);
         let t = time - 0.13;
         let (phase, elapsed, at) = if t < 0. {
             (Phase::Load, time, from)
         } else if t < duration {
             let progress = t / duration;
-            let at = from.lerp(to, progress + 0.14 * progress * (1. - progress));
+            let at = from.lerp(to, Self::travel(progress));
             (
                 Phase::Air {
                     from,
@@ -73,7 +95,7 @@ impl Pounce {
                     focus: to,
                     yaw,
                     duration,
-                    power: 0.94,
+                    power,
                 },
                 t,
                 at,
@@ -340,6 +362,51 @@ impl Pounce {
         actual
     }
 
+    pub(super) fn air_pose(t: f32, height: f32, plant: f32) -> Pose {
+        Self::jump_pose(ease(t, 0.18, 0.), t, height, 0., plant)
+    }
+
+    fn jump_pose(load: f32, t: f32, height: f32, landing: f32, plant: f32) -> Pose {
+        let pitch = height * (1. - 2. * t);
+        let land = ease(landing, 0., 0.27) * ease(landing, 0.91, 0.27);
+        let extend = ease(t, 0., 0.30) * ease(t, 1., 0.66);
+        let reach = ease(t, 0., 0.26) * ease(t, 1., 0.82);
+        let trail = ease(t, 0., 0.23) * ease(t, 1., 0.59);
+        let gather = ease(t, 0.64, 1.) * ease(landing, 0.46, 0.);
+        let mut q = pose::stand();
+        q.squash = 1. - 0.13 * load - 0.12 * land - 0.035 * height;
+        q.chest.y -= 8. * load + 10. * land + 2. * height - 5. * pitch;
+        q.pelvis.y -= 6. * load + 5. * land - 3. * gather;
+        q.chest.z += 4.5 * reach + 3. * land;
+        q.pelvis.z -= 4. * trail - 5. * land;
+        q.head.y -= 11. * load + 12. * land + 8.5 * height - 6. * pitch;
+        q.head.z += 7. * reach + 5. * land;
+        q.head_pitch = 0.17 * (2. * t - 1.) * height + 0.08 * land;
+        q.ear_pitch = [0.38 * height; 2];
+        q.tail_lift = 0.42 - 0.54 * height - 0.90 * pitch + 0.86 * land;
+        q.tail_curl_up = 0.55 - 1.02 * height;
+        // Aim the tips at the committed marker before transferring the
+        // load. Compensate for the renderer stretching a compressed torso.
+        let plant = plant * q.squash.sqrt();
+        let contact = ease(t, 0.78, 1.) * ease(landing, 0.68, 0.21);
+        for (i, k) in [1., -1.].into_iter().enumerate() {
+            q.paws[i] = vec3(
+                k * (10. - 3. * reach),
+                (13.7 + k * 2.2 + 5. * pitch) * extend,
+                17. + (25. + k * 2.) * reach + 7. * gather + 5. * land,
+            );
+            q.paws[i].z += (plant - q.paws[i].z) * contact;
+            q.paws[i + 2] = vec3(
+                k * 9.,
+                (11. - k * 2. - 6. * pitch) * trail + 7. * gather,
+                -16. - (27. + 2. * k) * trail + 6. * land + 5. * load,
+            );
+            q.paw_curl[i] = (0.12 - pitch * 0.3) * extend;
+            q.paw_curl[i + 2] = 1.37 * trail + 0.4 * gather;
+        }
+        q
+    }
+
     pub fn apply(&self, scene: &mut Scene, p: &mut Pose) {
         // The same clock moves the desktop marker and these joints. The
         // forepaws arrive first, then the rear paws tuck in under the hips.
@@ -360,48 +427,14 @@ impl Pounce {
                 (0., 1., 0., t, ease(t, 0.90, 0.26))
             }
         };
-        let height = 4. * t * (1. - t) * power;
-        let pitch = height * (1. - 2. * t);
-        let land = ease(landing, 0., 0.27) * ease(landing, 0.91, 0.27);
+        let height = Self::height(t, power);
+        let pad = 3.6 * scene.cats[scene.index].paw;
+        let plant = (scene.motion.paw_target().z - pad).clamp(23., 42.);
+        let mut q = Self::jump_pose(load, t, height, landing, plant);
         let extend = ease(t, 0., 0.30) * ease(t, 1., 0.66);
-        let reach = ease(t, 0., 0.26) * ease(t, 1., 0.82);
-        let trail = ease(t, 0., 0.23) * ease(t, 1., 0.59);
-        let gather = ease(t, 0.64, 1.) * ease(landing, 0.46, 0.);
-        let mut q = pose::stand();
-        q.squash = 1. - 0.13 * load - 0.12 * land - 0.035 * height;
-        q.chest.y -= 8. * load + 10. * land + 2. * height - 5. * pitch;
-        q.pelvis.y -= 6. * load + 5. * land - 3. * gather;
-        q.chest.z += 4.5 * reach + 3. * land;
-        q.pelvis.z -= 4. * trail - 5. * land;
-        q.head.y -= 11. * load + 12. * land + 8.5 * height - 6. * pitch;
-        q.head.z += 7. * reach + 5. * land;
-        q.head_pitch = 0.17 * (2. * t - 1.) * height + 0.08 * land;
         q.head_yaw = -0.30 * scene.motion.heading().sin() * extend;
-        q.ear_pitch = [0.38 * height; 2];
-        q.tail_lift = 0.42 - 0.54 * height - 0.90 * pitch + 0.86 * land;
-        q.tail_curl_up = 0.55 - 1.02 * height;
         q.tail_side = 0.24 * p.tail_side;
         q.eye_open = p.eye_open;
-        // Aim the tips at the committed marker before transferring the
-        // load. Compensate for the renderer stretching a compressed torso.
-        let pad = 3.6 * scene.cats[scene.index].paw;
-        let plant = (scene.motion.paw_target().z - pad).clamp(23., 42.) * q.squash.sqrt();
-        let contact = ease(t, 0.78, 1.) * ease(landing, 0.68, 0.21);
-        for (i, k) in [1., -1.].into_iter().enumerate() {
-            q.paws[i] = vec3(
-                k * (10. - 3. * reach),
-                (13.7 + k * 2.2 + 5. * pitch) * extend,
-                17. + (25. + k * 2.) * reach + 7. * gather + 5. * land,
-            );
-            q.paws[i].z += (plant - q.paws[i].z) * contact;
-            q.paws[i + 2] = vec3(
-                k * 9.,
-                (11. - k * 2. - 6. * pitch) * trail + 7. * gather,
-                -16. - (27. + 2. * k) * trail + 6. * land + 5. * load,
-            );
-            q.paw_curl[i] = (0.12 - pitch * 0.3) * extend;
-            q.paw_curl[i + 2] = 1.37 * trail + 0.4 * gather;
-        }
         *p = p.lerp(&q, blend);
         if self.braking() {
             // Let the eyes and chin find the new point before the hind
@@ -412,7 +445,7 @@ impl Pounce {
                 p.head_yaw += error.clamp(-0.62, 0.62) * ease(landing, 0., 0.38);
             }
         }
-        scene.render.lift = height * 28.;
+        scene.render.lift = height * Self::LIFT;
         scene.render.flight = height;
     }
 }

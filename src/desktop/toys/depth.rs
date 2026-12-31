@@ -93,9 +93,14 @@ impl Toy {
 }
 
 impl World {
+    pub(in crate::desktop) fn wrapped(&self, index: usize) -> bool {
+        self.which == index && self.action.is_some_and(|a| a.hug > 0.)
+    }
+
     pub(in crate::desktop) fn depth(
         &self,
         pixels: &mut [u32],
+        body: &mut [u32],
         size: usize,
         ground: Vec2,
         n: f32,
@@ -133,7 +138,7 @@ impl World {
                 foreground: k,
                 action,
             }
-            .apply(pixels, size, render, opacity);
+            .apply(pixels, body, size, render, opacity);
         }
     }
 }
@@ -152,7 +157,14 @@ pub(super) struct Layer<'a> {
 }
 
 impl Layer<'_> {
-    pub fn apply(&self, pixels: &mut [u32], size: usize, render: &Renderer, opacity: u8) {
+    pub fn apply(
+        &self,
+        pixels: &mut [u32],
+        body: &mut [u32],
+        size: usize,
+        render: &Renderer,
+        opacity: u8,
+    ) {
         let side = self.art.side;
         let mid = side as f32 * 0.5;
         let dx = self.offset.x as i32;
@@ -227,6 +239,17 @@ impl Layer<'_> {
                     amount = amount.max(smooth(0.5 + (nearest - pad) / 1.25));
                 }
                 let ball = self.art.displayed()[y as usize * side + x as usize];
+                // During a hug the ball and the cat share a floor point.
+                // Reuse this exact visibility test for input. Exposed
+                // yarn belongs to the toy, the near legs still to the cat.
+                if hug > 0.
+                    && amount >= 0.5
+                    && ball >> 24 >= 48
+                    && q.length_squared() <= r * r
+                    && let Some(covered) = body.get_mut(at)
+                {
+                    *covered = 0;
+                }
                 pixels[at] = contact.composite(at, cat, ball, q, amount);
             }
         }

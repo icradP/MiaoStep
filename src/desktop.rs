@@ -883,7 +883,7 @@ impl Pet {
                     self.last_ground,
                     goal,
                     self.roam.active() || play.is_some() && !self.toys.settling(),
-                    crossing.is_some() || self.pickup.active() || self.toys.committed(),
+                    crossing.is_some() || self.pickup.active() || self.toys.fixed_ground(),
                     self.toys.epoch,
                     input.points,
                     input.dt,
@@ -1004,6 +1004,7 @@ impl Pet {
             appearance::fade(&mut self.pixels, self.scene.motion.settings.pet_opacity);
             self.toys.depth(
                 &mut self.pixels,
+                &mut self.silhouette.pixels,
                 frame.pixels as usize,
                 pointer + vec2(frame.x, frame.y) + foot,
                 input.points,

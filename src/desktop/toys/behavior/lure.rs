@@ -14,6 +14,8 @@ enum Stage {
     Flight,
     Ready,
     Catch,
+    Pin,
+    Settle,
     Recover,
     Sit,
 }
@@ -54,6 +56,14 @@ impl Lure {
     }
     pub(in crate::desktop::toys) fn committed(&self) -> bool {
         matches!(self.stage, Stage::Flight | Stage::Catch)
+    }
+    pub(in crate::desktop::toys) fn holding(&self) -> bool {
+        matches!(self.stage, Stage::Pin | Stage::Settle)
+    }
+    pub(in crate::desktop::toys) fn finishing(&self) -> bool {
+        self.committed()
+            || self.holding()
+            || (self.stage == Stage::Recover && self.caught && self.time < 0.23)
     }
     fn enter(&mut self, next: Stage) {
         if matches!(next, Stage::Look | Stage::Ready | Stage::Sit) {
@@ -122,7 +132,7 @@ impl Lure {
                 self.renewed = false;
             }
         }
-        if matches!(self.stage, Stage::Catch | Stage::Recover) {
+        if matches!(self.stage, Stage::Catch | Stage::Pin | Stage::Recover) {
             // A dodge can finish while the cat is still landing. Save a
             // genuine pause for the next bout, but not a passing sample.
             self.renewed = (self.renewed || stopped) && self.quiet > 0.;
@@ -225,7 +235,7 @@ impl World {
             self.behavior.found();
         }
         let distance = (point - ground).length() / n;
-        if !self.lure.committed()
+        if !self.lure.finishing()
             && !self.lure.sitting()
             && self.behavior.chase.is_none_or(|m| !m.allowed(cfg))
         {
@@ -266,6 +276,10 @@ impl World {
         let mut contact = point;
         let mut reach = 0.;
         let mut hug = 0.;
+        let mut tilt = Vec2::ZERO;
+        let grip = self.rig.grip(radius, n);
+        let on_ball = (point - game.mark).length() <= radius * 0.94;
+        let held = self.grab.is_some();
         let mut run = false;
         let mut next = None;
         match game.stage {
@@ -402,10 +416,12 @@ impl World {
                 self.solo.wiggle = 0.52 * (22. * t).sin() * self.solo.crouch;
                 if t >= pause && (aligned || t > 0.88) {
                     game.from = ground;
-                    game.landing = board.stance(
-                        game.mark + crate::yarn::stance(angle, radius, n, smooth(-angle.cos())),
-                        n,
-                    );
+                    let offset = if grip == Landing::Pin {
+                        pin_placement(angle, radius, n).0
+                    } else {
+                        crate::yarn::stance(angle, radius, n, smooth(-angle.cos()))
+                    };
+                    game.landing = board.stance(game.mark + offset, n);
                     let span = (game.landing - ground).length() / n;
                     game.jump = cfg.toy_tease_pounce;
                     game.duration = (0.16 + 0.18 * span).clamp(0.16, 0.36);
@@ -436,7 +452,10 @@ impl World {
                     done = progress >= 1.;
                 }
                 reach = smooth((progress - 0.42) / 0.58);
-                if reach > 0. && !game.touched && !game.caught {
+                if game.caught && held && on_ball {
+                    contact = point;
+                }
+                if reach > 0. && !game.touched && !game.caught && on_ball {
                     self.contact.probe = Some(contact::Probe::Lure);
                 }
                 if progress >= 1. && !game.touched {
@@ -445,31 +464,57 @@ impl World {
                 }
                 if done {
                     brain.flight = None;
+                    // The last pair of toes is measured after painting.
+                    next = Some(Stage::Pin);
+                }
+            }
+            Stage::Pin => {
+                // The hand owns the ball for as long as it is down. Do not
+                // spend a timer, slide the body or turn toward a departing hand.
+                aim = floor(game.mark, radius) - game.from;
+                reach = 1.;
+                contact = self.action.map_or(game.mark, |a| a.contact);
+                if !game.caught || !on_ball || self.fetching {
+                    next = Some(Stage::Recover);
+                } else if held {
+                    contact = point;
+                } else {
+                    let target = board.stance(floor(game.mark, radius), n);
+                    let aligned = self.rig.aligned(target, point, radius, n);
+                    if grip == Landing::Hug && aligned && game.jump {
+                        // Keep the original aim. A small wobble is absorbed
+                        // by the paws, a larger one can slip past the belly.
+                        game.landing = ground;
+                        next = Some(Stage::Settle);
+                    } else {
+                        if game.jump && (grip == Landing::Deflect || !aligned) {
+                            self.contact.probe = Some(contact::Probe::Slip);
+                        }
+                        next = Some(Stage::Recover);
+                    }
+                }
+            }
+            Stage::Settle => {
+                // Roll forward from the actual planted toes on mouse-up.
+                // Come back off the sphere on the same continuous path.
+                aim = floor(game.mark, radius) - game.from;
+                let transfer = 0.34;
+                let age = t - transfer;
+                let load = smooth(t / transfer) * smooth((HOLD_TIME - age) / DISMOUNT);
+                let target = board.stance(floor(game.mark, radius), n);
+                pos = game.landing.lerp(target, load);
+                hug = load;
+                reach = 1.;
+                tilt = aim.normalize_or_zero() * hug_tilt(age);
+                if age >= HOLD_TIME {
                     next = Some(Stage::Recover);
                 }
             }
             Stage::Recover => {
-                contact = game.mark;
                 if game.touched {
-                    let held = game.caught
-                        && landing(self.balls[index].model.size) == Landing::Hug
-                        && (point - game.mark).length() < radius * 1.35;
-                    let wait = if held { 0.38 } else { 0. };
-                    reach = smooth(1. - (t - wait) / 0.22);
-                    hug = if held { smooth(t / 0.16) * reach } else { 0. };
-                    // Releasing a hand-held ball should unwind the last
-                    // displayed hug rather than resetting the spine.
-                    if let Some(prev) = self.action {
-                        hug = hug.max(prev.hug - dt * 5.);
-                        reach = reach.max(prev.pose - dt * 5.);
-                    }
-                    if held {
-                        // The player still owns the ball. Use the landing
-                        // stance as the return point even as the hand moves.
-                        contact = point;
-                        aim = game.mark + vec2(0., 0.9 * radius) - game.from;
-                        pos = board.stance(hug_ground(game.landing, point, radius, hug), n);
-                    }
+                    contact = self.action.map_or(game.mark, |a| a.contact);
+                    reach = smooth(1. - t / 0.22);
+                    aim = (floor(game.mark, radius) - game.from).lerp(focus, 1. - reach);
                 }
                 if t > 0.64 {
                     if game.caught
@@ -518,8 +563,8 @@ impl World {
             bubble: 0.,
             paw_mask: 3,
             hug,
-            pin: landing(self.balls[index].model.size) == Landing::Pin && game.touched,
-            tilt: Vec2::ZERO,
+            pin: grip == Landing::Pin,
+            tilt,
         });
         if let Some(stage) = next {
             if stage != Stage::Travel {
@@ -536,7 +581,7 @@ impl World {
         }
         // On release, finish any committed flight before handing control
         // back to the normal fetch state. Its throw target is independent.
-        if self.grab.is_none() && !game.committed() {
+        if self.grab.is_none() && !game.finishing() {
             *game = Default::default();
             brain.chase = None;
             brain.fixated = 0.;

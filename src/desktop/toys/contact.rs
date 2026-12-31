@@ -17,7 +17,8 @@ struct Tap {
 pub(super) enum Probe {
     Tap(f32),
     Toss,
-    Hunt { last: bool },
+    Hunt { last: bool, swept: Option<Vec2> },
+    Slip,
     Lure,
 }
 
@@ -152,7 +153,16 @@ impl World {
                 _ => self.which,
             };
             if let Some(ball) = self.balls.get(index) {
-                let normal = Self::touched(scene, frame, i, ball);
+                let normal = match probe {
+                    // Screen overlap from above is not contact. For a pass
+                    // over the ball only the 3D sweep can trigger a hit.
+                    Probe::Hunt { swept, .. } if self.solo.impact == Landing::Overrun => swept,
+                    Probe::Hunt { swept, .. } => {
+                        swept.or_else(|| Self::touched(scene, frame, i, ball))
+                    }
+                    Probe::Lure if self.grab.is_none() => None,
+                    _ => Self::touched(scene, frame, i, ball),
+                };
                 if let Some(normal) = normal {
                     let impulse = match probe {
                         Probe::Tap(yaw) => {
@@ -168,25 +178,41 @@ impl World {
                             self.balls[index].flight_left = FLIGHT_TIME;
                             Some(self.solo.bat(self.dir, i.points, cfg) * 0.68)
                         }
-                        Probe::Hunt { .. } => {
+                        Probe::Hunt { last, .. } => {
                             self.solo.landed = true;
-                            self.release_point = self.solo.mark;
-                            let deflect = landing(ball.model.size) == Landing::Deflect;
-                            self.solo.escaped = deflect
-                                || self.solo.airborne
-                                    && cfg.toy_miss
-                                    && self.solo.slip * 100. < cfg.toy_miss_chance;
-                            Some(if deflect {
+                            self.release_point = ball.pos;
+                            self.solo.escaped = match self.solo.impact {
+                                Landing::Hug => {
+                                    !self.rig.aligned(
+                                        self.solo.landing,
+                                        ball.pos,
+                                        ball.radius,
+                                        i.points,
+                                    ) || ball.lift > ball.radius * 0.25
+                                }
+                                Landing::Pin => (ball.pos - self.solo.mark).length() > ball.radius,
+                                Landing::Deflect | Landing::Overrun => true,
+                            };
+                            Some(if self.solo.escaped {
                                 self.balls[index].flight_left = FLIGHT_TIME;
-                                self.dir * (i.points * 3.4 / cfg.toy_inertia.sqrt()).min(920.)
-                            } else if self.solo.escaped {
                                 self.solo.miss_velocity(self.yaw, i.points, cfg)
                             } else {
-                                // The cat absorbs the impact at the contact point.
                                 self.balls[index].flight_left = 0.;
                                 self.balls[index].lift = 0.;
+                                if last {
+                                    // Contact on the final sample must enter the
+                                    // hold on this frame, even at a low refresh rate.
+                                    self.behavior.flight = None;
+                                    self.enter(Phase::Catch);
+                                }
                                 Vec2::ZERO
                             })
+                        }
+                        Probe::Slip => {
+                            self.solo.power = self.next();
+                            self.solo.deflection = self.next();
+                            self.balls[index].flight_left = FLIGHT_TIME;
+                            Some(self.solo.miss_velocity(self.yaw, i.points, cfg))
                         }
                         Probe::Lure => {
                             // The player keeps ownership of a hand-held ball.
@@ -218,7 +244,7 @@ impl World {
                             );
                         }
                     }
-                } else if matches!(probe, Probe::Hunt { last: true }) {
+                } else if matches!(probe, Probe::Hunt { last: true, .. }) {
                     // A toy which left the fixed landing spot was never hit.
                     self.solo.landed = true;
                     self.solo.escaped = true;
