@@ -38,6 +38,22 @@ impl Tick<'_> {
             board.limit(mouse + open * distance, r + 3.)
         }
     }
+    fn chalk_scoop(self, ball: Vec2) -> Option<(Vec2, Vec2)> {
+        let Self {
+            board,
+            ground,
+            points,
+            r,
+            ..
+        } = self;
+        let fits = |p: Vec2| (board.stance(p, points) - p).length_squared() < 0.01;
+        board.ink.scoop(ground, floor(ball, r), r, points, |p, d| {
+            fits(p)
+                && fits(p + d)
+                && (board.limit(ball + d, r + 2.) - (ball + d)).length_squared() < 0.01
+        })
+    }
+
     fn stand(self, area: Board, p: Vec2, dir: Vec2) -> Vec2 {
         let Self { r, points, .. } = self;
         let yaw = dir.x.atan2(dir.y / GROUND_Y);
@@ -104,6 +120,20 @@ impl World {
             Phase::Swat | Phase::Toss => self.bat(tick, &mut drive),
             Phase::Reconsider => self.withdraw(tick, &mut drive),
             Phase::Reach => self.reach(tick, &mut drive),
+            Phase::Carry
+                if self.solo.game == Some(Game::Push)
+                    && !tick
+                        .board
+                        .ink
+                        .clear(tick.ground, floor(self.balls[self.which].pos, tick.r)) =>
+            {
+                // The feet must stop at the edge. Let the unrestrained
+                // toy coast, then see whether it is still within reach.
+                self.release_point = self.balls[self.which].pos;
+                drive.aim = self.dir;
+                drive.paw = 1.;
+                drive.next = Some(Phase::Release);
+            }
             Phase::Carry if rally || self.solo.rally.legs > 0 => self.roll(tick, &mut drive),
             Phase::Carry => self.carry(tick, &mut drive),
             Phase::Release => self.release(tick, &mut drive),

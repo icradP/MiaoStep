@@ -26,6 +26,9 @@ pub(super) struct Rally {
     velocity: f32,
     elapsed: f32,
     pub legs: u32,
+    // Decide before applying the brakes. The last arc can then finish
+    // with a rolling exit, while a reversal still comes to a planted stop.
+    pub release_at_end: Option<bool>,
     pub backwards: bool,
 }
 
@@ -228,31 +231,49 @@ impl Rally {
         }
         self.retracing = reverse;
         self.progress = 0.;
+        self.release_at_end = None;
         self.backwards = cfg.backstep && self.sample(0.).1.normalize_or_zero().dot(facing) < -0.64;
         self.elapsed = 0.;
         self.legs += 1;
     }
 
-    pub fn step(&mut self, b: &mut Toy, yaw: f32, dt: f32, n: f32, fade: f32) -> Vec2 {
+    fn remaining(&self, b: &Toy) -> f32 {
+        if self.route == Route::Circle {
+            self.sample(self.progress).1.length() * (1. - self.progress)
+        } else {
+            (self.goal - b.pos).length()
+        }
+    }
+
+    pub fn approaching_end(&self, b: &Toy, n: f32) -> bool {
+        self.legs > 0 && self.release_at_end.is_none() && self.remaining(b) <= 0.32 * n
+    }
+
+    pub fn step(&mut self, b: &mut Toy, yaw: f32, dt: f32, n: f32, effort: f32) -> Vec2 {
         let tangent = self.sample(self.progress).1;
         let along = tangent.normalize_or_zero();
         let facing = if self.backwards { -along } else { along };
         let heading = facing.x.atan2(facing.y / GROUND_Y);
         let alignment = smooth(1. - wrap(heading - yaw).abs() / 1.14);
         let pace = if self.backwards { 1.1 } else { 1.65 };
-        let remaining = if self.route == Route::Circle {
-            tangent.length() * (1. - self.progress)
+        let exit = if self.release_at_end == Some(true) {
+            0.65 * pace * n
         } else {
-            (self.goal - b.pos).length()
+            0.
         };
-        let brake = (remaining * n * 9.).sqrt();
+        let brake = (self.remaining(b) * n * 9. + exit * exit).sqrt();
         self.elapsed += dt;
-        let desired = (pace * n).min(brake) * alignment * smooth(self.elapsed / 0.22) * fade;
+        let desired = (pace * n).min(brake) * alignment * smooth(self.elapsed / 0.22) * effort;
         self.velocity += (desired - self.velocity).clamp(-dt * n * 8., dt * n * 5.);
         let step = self.velocity * dt;
         let mid = (self.progress + 0.5 * step / tangent.length().max(0.01)).min(1.);
         self.progress = (self.progress + step / self.sample(mid).1.length().max(0.01)).min(1.);
-        b.pos = self.sample(self.progress).0;
+        let (at, derivative) = self.sample(self.progress);
+        b.pos = at;
+        // While held, the solver skips free integration. Preserve the
+        // outgoing tangent before clamping the last fraction of a step.
+        // Facing reverses on a backstep, this velocity must not.
+        b.velocity = derivative.normalize_or_zero() * self.velocity;
         b.lift = 0.;
         if self.needs_leg() {
             self.velocity = 0.;

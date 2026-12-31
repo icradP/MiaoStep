@@ -10,7 +10,19 @@ impl World {
 
         if age >= self.mind.watch_seconds.max(0.18) {
             out.next = Some(
-                if deliver && cfg.toy_invite && (b.pos - mouse).length() < 3.5 * r + 10. {
+                if self.solo.game == Some(Game::Push)
+                    && self.pending.is_none()
+                    && tick.board.ink.enabled()
+                    && b.lift < 0.5
+                    && (b.pos - tick.ground).length() < tick.points * 1.2
+                    && self.behavior.sees(b, tick.ground, self.yaw)
+                    && tick.chalk_scoop(b.pos).is_some()
+                {
+                    // One recovery per push. On approach, recheck the actual
+                    // rolling ball; the position at release is never a target.
+                    self.solo.recovering_push = true;
+                    Phase::Approach
+                } else if deliver && cfg.toy_invite && (b.pos - mouse).length() < 3.5 * r + 10. {
                     Phase::Offer
                 } else if self.solo.game.is_some() {
                     Phase::Next

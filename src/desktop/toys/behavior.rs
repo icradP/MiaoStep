@@ -458,6 +458,10 @@ impl World {
             let mark = match self.phase {
                 Phase::Flight => Some(self.behavior.landing),
                 Phase::Spring => Some(self.solo.landing),
+                Phase::Hook if self.chalk_hook.is_some() => self
+                    .chalk_hook
+                    .map(|start| start + (self.rescue - self.release_point)),
+                Phase::Carry if self.solo.game == Some(Game::Push) => None,
                 Phase::Carry
                 | Phase::Hook
                 | Phase::Reach
@@ -541,16 +545,6 @@ impl World {
         if rally {
             self.solo.rally.switch_route(cfg.toy_push_route);
         }
-        if phase == Phase::Carry
-            && rally
-            && self.solo.rally.needs_leg()
-            && self.finish_leg(cfg, ground, points, board)
-        {
-            self.release_point = self.balls[self.which].pos;
-            self.balls[self.which].velocity = Vec2::ZERO;
-            self.enter(Phase::Release);
-        }
-        let phase = self.phase;
         if phase == Phase::Carry && rally && self.solo.rally.needs_leg() {
             let rolls = [
                 self.next(),
@@ -566,6 +560,17 @@ impl World {
             self.solo
                 .rally
                 .plan(&self.balls[self.which], board, points, self.dir, rolls, cfg);
+        }
+        if phase == Phase::Carry
+            && rally
+            && self.age >= 1.35
+            && self
+                .solo
+                .rally
+                .approaching_end(&self.balls[self.which], points)
+        {
+            let release = self.finish_leg(cfg, ground, points, board);
+            self.solo.rally.release_at_end = Some(release);
         }
         let tick = Tick {
             dt,

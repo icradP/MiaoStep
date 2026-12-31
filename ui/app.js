@@ -1558,7 +1558,7 @@
         h('span',{class:'row-hint'},'按住左键画线，松开可另起一笔。Esc 或右键收起粉笔。')),
       h('div',{class:'fence-actions'},button('chalk_undo','撤销'),button('chalk_clear','清空'),button('chalk_toggle','拿起粉笔',true)));
     return makeSection('粉笔围栏',[row,...chalkShortcuts()],
-      '暂停跟随后，小猫能绕过线头，不能穿过白线。画圈后可以提起小猫放到另一侧。球和跟随模式不受限。退出喵步会清空白线。');
+      '暂停跟随后，小猫能绕过线头，不能穿过白线。画圈后可以提起小猫放到另一侧。球可滚过白线，停在线边时小猫可以伸爪捞回。跟随时不受限，退出喵步会清空白线。');
   }
 
   function buildFencePage() {
@@ -3803,7 +3803,7 @@
     if(s.toys_enabled) {
       toys.push(
         toggleRow('toy_mixed','混合球款','依次展示毛线球、网球、足球和星扣球，保留每个玩具的大小。',renderCurrentPage),
-        sliderRow('toy_inertia','滚动惯性',0.3,3,0.05,'倍',{hint:'数值越大，松开后滚得越远。'}),
+        sliderRow('toy_inertia','滚动惯性',0.3,3,0.05,'倍',{hint:'轻推松手或小猫松爪后，球会继续滚动。数值越大，滚得越远。'}),
         toggleRow('toy_fetch','抛球巡回','暂停跟随后生效。小猫会追上球，回推时跟着鼠标的新位置转向。', renderCurrentPage),
         toggleRow('toy_autoplay','小猫自己玩','暂停跟随后，小猫会自己挑球，也可能邀请你一起玩。', renderCurrentPage),
         ...(includeFollow?[toggleRow('follow_enabled','跟随鼠标','两种绘制方式都可以跟随。开启跟随时，小猫不会自主巡回或玩球。',renderCurrentPage)]:[])

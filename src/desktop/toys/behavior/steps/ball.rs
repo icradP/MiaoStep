@@ -40,9 +40,15 @@ impl World {
 
         let remaining = self.mood.push_time(cfg) - age;
         let endless = remaining.is_infinite() && self.pending.is_none();
-        let fade = if endless { 1. } else { smooth(remaining / 0.4) };
+        // Ease the paws off the moving ball instead of braking it to
+        // rest. When interrupted, keep the last completed push intact.
+        let effort = 0.62 + 0.38 * smooth(remaining / 0.4);
         out.paw = 1.;
-        self.dir = self.solo.rally.step(b, self.yaw, travel_dt, points, fade);
+        let interrupted = !rally || self.pending.is_some();
+        if !interrupted {
+            self.dir = self.solo.rally.step(b, self.yaw, travel_dt, points, effort);
+            b.velocity *= cfg.follow_speed;
+        }
         out.aim = self.dir;
         let facing = vec2(self.yaw.sin(), self.yaw.cos() * GROUND_Y).normalize_or_zero();
         out.at = advance(
@@ -50,8 +56,8 @@ impl World {
             tick.stand(board, b.pos, facing),
             travel_dt * points * 2.1,
         );
-        if !rally || (!endless && remaining <= 0.) || self.pending.is_some() {
-            b.velocity = Vec2::ZERO;
+        let end = self.solo.rally.needs_leg() && self.solo.rally.release_at_end == Some(true);
+        if interrupted || end || (!endless && remaining <= 0.) {
             self.release_point = b.pos;
             out.next = Some(Phase::Release);
         }
@@ -88,7 +94,9 @@ impl World {
         // and eases off within a paw length of the hand-off.
         let effort = smooth(age / 0.21);
         let settle = smooth(dist / (points * 0.35));
-        let pace = (0.47 + 1.38 * settle) * points;
+        let placing = self.solo.target().is_some() || deliver;
+        let exit = if placing { 0.47 } else { 1.1 };
+        let pace = (exit + (1.85 - exit) * settle) * points;
         let alignment = if deliver {
             smooth(self.dir.dot(to_goal.normalize_or_zero()) / 0.90)
         } else {
@@ -96,7 +104,11 @@ impl World {
         };
         let step = (travel_dt * pace * effort * alignment).min(to_goal.length());
         self.fly_time += step / r;
-        b.pos = board.limit(b.pos + self.dir * step, r + 2.);
+        let old = b.pos;
+        b.pos = board.limit(old + self.dir * step, r + 2.);
+        if !placing {
+            b.velocity = (b.pos - old).normalize_or_zero() * (pace * effort * cfg.follow_speed);
+        }
         b.lift = effort
             * settle
             * r
@@ -114,24 +126,17 @@ impl World {
         // A moving cursor may outrun a delivery. A corner slot is
         // stationary, even across a very wide screen. Never mark a
         // ball as packed before it actually reaches its own slot.
-        if dist < 3. {
+        if dist < 3. || (!placing && (b.pos - self.destination).length() < 3.) {
             b.lift = 0.;
-            b.velocity = self.dir
-                * if self.solo.target().is_some() {
-                    b.pos = self.destination;
-                    // Protect this slot as soon as the paws come
-                    // off, including the pause to watch the ball.
-                    self.solo.park(self.which);
-                    0.
-                } else if deliver {
-                    // Integrate the same exponential drag as step().
-                    // Leave about a quarter-radius gap to the tip,
-                    // even with the slipperiest toy setting.
-                    let coast = tick.coast_distance() * 2.65 / cfg.toy_inertia;
-                    (r * 2.).clamp(36., 48.).min(coast + 2.5)
-                } else {
-                    (points * 1.4).min(420.)
-                };
+            if self.solo.target().is_some() {
+                b.pos = self.destination;
+                self.solo.park(self.which);
+                b.velocity = Vec2::ZERO;
+            } else if deliver {
+                // Keep a short controlled roll up to the tip.
+                let coast = tick.coast_distance() * 2.65 / cfg.toy_inertia;
+                b.velocity = self.dir * (r * 2.).clamp(36., 48.).min(coast + 2.5);
+            }
             self.release_point = b.pos;
             out.next = Some(Phase::Release);
         }

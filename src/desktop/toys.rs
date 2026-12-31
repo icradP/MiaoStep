@@ -216,11 +216,22 @@ impl Grab {
         b.flight_left = 0.;
     }
 
-    fn throw_velocity(&self, radius: f32) -> Vec2 {
-        if self.travel < radius.max(6.) || self.quiet > 0.065 || self.speed.length() < 145. {
+    fn release_velocity(&self) -> Vec2 {
+        // A gentle drag rolls too. Filter click jitter and a deliberate
+        // stop separately from the threshold for inviting a fetch.
+        if self.tap.is_some() || self.quiet > 0.065 {
             return Vec2::ZERO;
         }
-        self.speed * 0.95
+        let velocity = self.speed * (0.95 * smooth((self.travel - 1.) / 4.));
+        if velocity.length() < 2.5 {
+            Vec2::ZERO
+        } else {
+            velocity
+        }
+    }
+
+    fn thrown(&self, radius: f32) -> bool {
+        self.travel >= radius.max(6.) && self.speed.length() >= 145.
     }
 }
 
@@ -461,6 +472,8 @@ pub(crate) struct World {
     // Preserve a fetch while the cat is crossing a disconnected fence.
     resume_fetch: Option<usize>,
     rescue: Vec2,
+    // The ball can straddle chalk. Only the forepaws may reach over it.
+    chalk_hook: Option<Vec2>,
     destination: Vec2,
     fly_time: f32,
     age: f32,
@@ -521,6 +534,7 @@ impl World {
         self.mood.reset_round();
         self.lure = Default::default();
         self.solo = Solo::default();
+        self.chalk_hook = None;
         self.portal = None;
         self.behavior.clear();
         self.phase = Phase::Rest;
@@ -730,11 +744,8 @@ impl World {
             let tap = grab
                 .tap
                 .filter(|_| cfg.actions_enabled && cfg.strike_enabled && cfg.follow_enabled);
-            let launch = if grab.tap.is_some() {
-                Vec2::ZERO
-            } else {
-                grab.throw_velocity(b.radius)
-            };
+            let launch = grab.release_velocity();
+            let thrown = grab.thrown(b.radius) && launch != Vec2::ZERO;
             self.grab = None;
             // Mouse-up distinguishes a tap from a drag. Only a rendered
             // paw can give a tapped ball its impulse.
@@ -757,7 +768,7 @@ impl World {
                 && self.mood.rest <= 0.
                 && !cfg.follow_enabled
                 && !self.behavior.blocked
-                && launch != Vec2::ZERO
+                && thrown
             {
                 self.which = index;
                 self.fetching = true;
@@ -1165,6 +1176,7 @@ impl World {
 
 #[cfg(test)]
 mod tests {
+    mod coast;
     mod pounce;
     use super::*;
     use crate::desktop::Pet;
@@ -2534,7 +2546,15 @@ mod tests {
         }
         assert!((539..=542).contains(&carry), "{carry} {legs}");
         assert!(legs >= 3 && bearings.iter().any(|d| d.dot(bearings[0]).abs() < 0.85));
-        assert_eq!(p.toys.balls[0].velocity, Vec2::ZERO);
+        let at = p.toys.balls[0].pos;
+        let momentum = p.toys.balls[0].velocity;
+        assert!(momentum.length() > 25.);
+        for _ in 0..12 {
+            p.sample(scene());
+        }
+        let b = &p.toys.balls[0];
+        assert!((b.pos - at).dot(momentum.normalize_or_zero()) > b.radius * 0.5);
+        assert!(b.velocity.length() > 0. && b.velocity.length() < momentum.length());
     }
 
     #[test]

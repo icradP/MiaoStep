@@ -146,6 +146,73 @@ impl Barrier<'_> {
         from.lerp(to, (t - 0.02 / (to - from).length().max(0.01)).max(0.))
     }
 
+    // A ball may be just beyond the line, or too close to leave
+    // space to walk around it. Work in the unprojected plane. Return
+    // a planted foot position and an inward pull, both in screen units.
+    // The near side is always chosen from the cat's current feet.
+    pub(crate) fn scoop(
+        self,
+        feet: Vec2,
+        ball: Vec2,
+        r: f32,
+        n: f32,
+        fits: impl Fn(Vec2, Vec2) -> bool,
+    ) -> Option<(Vec2, Vec2)> {
+        self.ink?;
+        let at = ball * self.scale;
+        let p = desk(at);
+        let cat = desk(feet * self.scale);
+        let margin = (r + 0.26 * n) * self.scale;
+        let search = Self {
+            radius: margin,
+            ..self
+        };
+        let mut best = margin;
+        let mut inward = Vec2::ZERO;
+        search.near(at, at, |line| {
+            let q = line.closest(p);
+            let gap = (q - p).length();
+            if gap >= best {
+                return;
+            }
+            let axis = line.b - line.a;
+            let normal = if gap > 0.01 {
+                (p - q) / gap
+            } else if axis.length_squared() > 0.01 {
+                vec2(-axis.y, axis.x).normalize_or_zero()
+            } else {
+                (cat - p).normalize_or_zero()
+            };
+            inward = if normal.dot(cat - q) < 0. {
+                -normal
+            } else {
+                normal
+            };
+            best = gap;
+        });
+        if inward == Vec2::ZERO {
+            return None;
+        }
+        let angle = inward.y.atan2(inward.x);
+        // At a bend the perpendicular may meet another stroke. Look
+        // for a diagonal stance with room for the entire backstep.
+        for k in [0, 1, -1, 2, -2, 3, -3, 4, -4] {
+            let (y, x) = (angle + k as f32 * std::f32::consts::FRAC_PI_8).sin_cos();
+            let dir = project(vec2(x, y));
+            for reach in [0.15, 0.20, 0.25] {
+                let stance = ball + dir * (r + n * reach);
+                if !self.clear(feet, stance) || self.separate(stance, 0.).is_some() {
+                    continue;
+                }
+                let pull = dir * (r + 0.55 * n);
+                if self.clear(stance, stance + pull) && fits(stance, pull) {
+                    return Some((stance, pull));
+                }
+            }
+        }
+        None
+    }
+
     // Respond even if the new stroke meets a stationary pet. The step is
     // speed limited and itself swept, so it cannot eject it through a corner.
     pub fn separate(self, from: Vec2, dt: f32) -> Option<Vec2> {

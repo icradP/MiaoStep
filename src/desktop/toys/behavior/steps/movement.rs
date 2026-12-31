@@ -140,14 +140,25 @@ impl World {
             // the ball only makes sense after the cat decides to push.
             self.destination = b.pos + (b.pos - ground).normalize_or_zero() * points;
         }
-        let home = board.limit(b.pos, points * 0.63 + r);
+        let scoop = tick.chalk_scoop(b.pos);
+        if self.solo.recovering_push && scoop.is_none() {
+            self.solo.recovering_push = false;
+            out.next = Some(Phase::Next);
+            return;
+        }
+        let home = scoop.map_or_else(
+            || board.limit(b.pos, points * 0.63 + r),
+            |(_, pull)| b.pos + pull,
+        );
         let hook = (home - b.pos).length() > r * 0.22;
         let toward = (self.destination - b.pos).normalize_or_zero();
         if toward != Vec2::ZERO {
             self.dir = toward;
         }
         let behind = tick.stand(board, b.pos, self.dir);
-        let aim_at = if hook {
+        let aim_at = if let Some((stand, _)) = scoop {
+            stand
+        } else if hook {
             board.stance(
                 b.pos + (home - b.pos).normalize_or_zero() * (r + 0.13 * points),
                 points,
@@ -176,7 +187,9 @@ impl World {
         };
         let remaining = aim_at - ground;
         let d = remaining.length();
-        let face = if hook {
+        let face = if scoop.is_some() {
+            floor(b.pos, r) - ground
+        } else if hook {
             b.pos - ground
         } else {
             self.dir * (points * 0.23)
@@ -229,9 +242,9 @@ impl World {
         if d < 2.5
             && yaw_error < 0.22
             && (hook || (behind - ground).length() < 2.5)
-            && b.velocity.length() < 65.
+            && b.velocity.length() < if scoop.is_some() { points * 0.12 } else { 65. }
         {
-            if !board.ink.clear(ground, floor(b.pos, r)) {
+            if scoop.is_none() && !board.ink.clear(ground, floor(b.pos, r)) {
                 out.next = Some(Phase::Finish);
                 return;
             }
@@ -241,6 +254,7 @@ impl World {
                 b.velocity = Vec2::ZERO;
                 self.release_point = b.pos;
                 self.rescue = home;
+                self.chalk_hook = scoop.map(|_| out.at);
                 out.next = Some(Phase::Hook);
             } else if self.solo.practicing() {
                 b.velocity = Vec2::ZERO;
@@ -274,25 +288,43 @@ impl World {
         // Walk in from the open side, hook it out and step back
         // with it. Then change sides for the actual push.
         out.aim = self.release_point - self.rescue;
-        let u = smooth((age - 0.18) / 0.52);
+        let distance = (self.rescue - self.release_point).length();
+        let duration = if self.chalk_hook.is_some() {
+            (1.5 * distance / (points * 1.65 * cfg.follow_speed)).max(0.52)
+        } else {
+            0.52
+        };
+        let u = smooth((age - 0.18) / duration);
         let inward = (self.rescue - self.release_point).normalize_or_zero();
         b.pos = self.release_point.lerp(self.rescue, u);
         b.lift = (u * std::f32::consts::PI).sin().abs() * 0.22 * r;
-        out.paw = smooth(age / 0.16) * smooth((0.84 - age) / 0.18);
-        let space = CROUCH_ROOM * (out.paw * points);
-        let local = board.local(b.pos);
-        let area = Board::rect(local.min - space, local.max + vec2(space.x, 0.));
-        out.at = advance(
-            ground,
-            tick.stand(area, b.pos, -inward),
-            travel_dt * points * 1.65,
-        );
-        if age > 0.84 {
+        let end = duration + 0.32;
+        out.paw = smooth(age / 0.16) * smooth((end - age) / 0.18);
+        if let Some(start) = self.chalk_hook {
+            // Keep both feet on this side while the paw tips bridge the line.
+            out.at = start + (b.pos - self.release_point);
+        } else {
+            let space = CROUCH_ROOM * (out.paw * points);
+            let local = board.local(b.pos);
+            let area = Board::rect(local.min - space, local.max + vec2(space.x, 0.));
+            out.at = advance(
+                ground,
+                tick.stand(area, b.pos, -inward),
+                travel_dt * points * 1.65,
+            );
+        }
+        if age > end {
+            self.chalk_hook = None;
             b.lift = 0.;
             if self.solo.practicing() {
                 self.destination = b.pos + self.solo.direction(board, out.at, b, points) * points;
             }
-            out.next = Some(Phase::Approach);
+            out.next = Some(if self.solo.recovering_push {
+                self.solo.recovering_push = false;
+                Phase::Next
+            } else {
+                Phase::Approach
+            });
         }
     }
 }

@@ -164,6 +164,7 @@ impl Rack {
 #[derive(Default)]
 pub(super) struct Solo {
     pub rally: super::rally::Rally,
+    pub recovering_push: bool,
     pub slip: f32,
     pub stride_roll: f32,
     pub speed_roll: f32,
@@ -235,7 +236,8 @@ impl Solo {
             let a = axis.y.atan2(axis.x) + n as f32 * TAU / 12.;
             let dir = vec2(a.cos(), a.sin());
             let behind = b.pos - dir * points * 0.98;
-            let room = (area.stance(behind, points) - behind).length() / points;
+            let space = area.ink.limit(ground, area.stance(behind, points));
+            let room = (space - behind).length() / points;
             let score = dir.dot(axis) - room * 2.35;
             if score > best.0 {
                 best = (score, dir);
@@ -253,7 +255,9 @@ impl Solo {
         } else {
             0.8
         };
-        self.retreat = area.stance(ground - dir * n * distance, n);
+        self.retreat = area
+            .ink
+            .limit(ground, area.stance(ground - dir * n * distance, n));
         if !cfg.backstep {
             self.retreat = ground;
         }

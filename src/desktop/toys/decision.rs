@@ -130,7 +130,7 @@ impl World {
             }
         }
         let away = (feet - b.pos).normalize_or_zero();
-        let back = board.stance(feet + away * n, n);
+        let back = board.ink.limit(feet, board.stance(feet + away * n, n));
         Situation {
             speed: b.velocity.length() / n,
             distance: (b.pos - feet).length() / n,
