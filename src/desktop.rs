@@ -118,15 +118,15 @@ struct Pursuit {
     contact_left: f32,
     previous: Option<Vec2>,
     behind: Vec2,
+    unpainted_travel: Vec2,
 }
 
 impl Pursuit {
-    // Selection may engage while the pointer is far ahead of the pet.
-    // The grip can reach faster than a run, but cannot discard an entire
-    // screen of pursuit in one tick. Only limit motion into that gap.
+    // A grip can reach faster than a run. Limit the final pose in world
+    // space, including a heel turn that puts the tip on the other side.
     fn reach_grip(&mut self, origin: Vec2, held: Vec2, previous: Vec2, budget: f32) -> Vec2 {
         let delta = held - previous;
-        if delta.length_squared() <= budget * budget || (held - origin).dot(self.behind) <= 0. {
+        if delta.length_squared() <= budget * budget {
             return held;
         }
         let reached = previous + delta.normalize_or_zero() * budget;
@@ -1399,8 +1399,12 @@ impl Pet {
             .air_pat
             .advance(&mut scene.motion, landing, point, input.points);
         if input.paint == 0 {
+            // Button packets may advance pursuit between visible frames.
+            // Count only the net strides already taken, never raw cursor travel.
+            self.pursuit.unpainted_travel += step;
             return Frame::default();
         }
+        let unpainted = std::mem::take(&mut self.pursuit.unpainted_travel);
         let ball = self.pointer.held.is_some()
             || (scene.motion.settings.yarn() && scene.motion.settings.yarn_collision);
         let original_grip = scene.motion.push_grip();
@@ -1463,7 +1467,7 @@ impl Pet {
         } else {
             scene.motion.desktop_trail()
         };
-        let origin = trail - hot / density - self.pursuit.behind - self.pursuit.spacing;
+        let chase = trail - hot / density - self.pursuit.behind - self.pursuit.spacing;
         // The physical pointer is the origin of our desktop coordinates.
         // Include both pursuit stages, pointer form and monitor clipping.
         let fallen = scene.motion.fallen();
@@ -1476,7 +1480,7 @@ impl Pet {
         // the body. The ground-plane projection keeps diagonals aligned.
         scene.render.drag_view = 0.;
         let origin = if let Some(portal) = &mut self.portal {
-            portal.origin(input, origin, &self.displays, &mut self.placement)
+            portal.origin(input, chase, &self.displays, &mut self.placement)
         } else if let Some((reach, weight)) = grip {
             let (sn, cs) = state.1.sin_cos();
             let direction = vec2(sn, cs * GROUND_Y);
@@ -1495,20 +1499,9 @@ impl Pet {
             state.0.tail_curl_side += 0.87 * up;
             let distance =
                 (reach + 21. * up) * scene.cats[scene.index].cursor_scale * input.points / 190.;
-            let held = origin.lerp(-foot - vec2(sn, cs * pitch) * distance, weight);
-            if !ball
-                && !self.attached
-                && parked_gaze.is_none()
-                && let Some(last) = self.last_ground
-            {
-                let budget = (1550. * self.tracking.speed + 5. * input.points) * dt;
-                self.pursuit
-                    .reach_grip(origin, held, last - point - foot, budget)
-            } else {
-                held
-            }
+            chase.lerp(-foot - vec2(sn, cs * pitch) * distance, weight)
         } else {
-            origin
+            chase
         };
         let origin = if tunneling || self.pounce.airborne() || fallen {
             origin
@@ -1530,6 +1523,20 @@ impl Pet {
         let origin = transfer.map_or(origin, |turn| {
             turn.place(origin, point, foot, pitch, grip.is_some())
         });
+        let origin = if grip.is_some()
+            && !ball
+            && !self.attached
+            && !tunneling
+            && parked_gaze.is_none()
+            && let Some(last) = self.last_ground
+        {
+            let budget =
+                (1550. * self.tracking.speed + 5. * input.points) * dt + unpainted.length();
+            self.pursuit
+                .reach_grip(chase, origin, last - point - foot, budget)
+        } else {
+            origin
+        };
         let origin = anchor.map_or(origin, |(base, gain)| {
             (base - point - foot).lerp(origin, gain)
         });
@@ -2417,22 +2424,27 @@ mod tests {
         assert_eq!(pet.scene.render.lift, 0.);
     }
 
+    fn selection_pet(speed: f32) -> Pet {
+        let mut pet = Pet::new();
+        let cfg = &mut pet.scene.motion.settings;
+        cfg.cursor = "ring".into();
+        cfg.cursor_mode = false;
+        cfg.follow_enabled = true;
+        cfg.follow_speed = speed;
+        cfg.follow_gap = 0.;
+        cfg.follow_ms = 42;
+        cfg.text = true;
+        cfg.drag = true;
+        cfg.dash = false;
+        cfg.portal = false;
+        pet.sync_tracking();
+        pet
+    }
+
     #[test]
     fn distant_selection_cannot_teleport_the_body_to_the_grip() {
         for hz in [60, 120] {
-            let mut pet = Pet::new();
-            let cfg = &mut pet.scene.motion.settings;
-            cfg.cursor = "ring".into();
-            cfg.cursor_mode = false;
-            cfg.follow_enabled = true;
-            cfg.follow_speed = 1.;
-            cfg.follow_gap = 0.;
-            cfg.follow_ms = 42;
-            cfg.text = true;
-            cfg.drag = true;
-            cfg.dash = false;
-            cfg.portal = false;
-            pet.sync_tracking();
+            let mut pet = selection_pet(1.);
             let mut last = None;
             let mut max_step = 0_f32;
             for tick in 0..hz {
@@ -2466,6 +2478,55 @@ mod tests {
                 }
             }
             assert!(max_step < 95., "{max_step} points in one step at {hz}Hz");
+        }
+    }
+
+    #[test]
+    fn distant_selection_reversal_turns_without_snapping_to_the_pointer() {
+        for (hz, speed, axis) in [(60, 1., vec2(1., 0.)), (120, 0.5, vec2(-0.8, 0.6))] {
+            let mut pet = selection_pet(speed);
+            let dt = 1. / hz as f32;
+            let mut turned = false;
+            let mut last = None;
+            for tick in 0..hz {
+                let distance = if tick < hz / 10 {
+                    0.
+                } else if tick < 14 * hz / 60 {
+                    1300.
+                } else {
+                    90.
+                };
+                let p = vec2(2000., 2000.) + axis * distance;
+                let frame = pet.sample(Input {
+                    x: p.x,
+                    y: p.y,
+                    left: p.x,
+                    right: 4000. - p.x,
+                    top: p.y,
+                    bottom: 4000. - p.y,
+                    dt,
+                    scale: 1.,
+                    points: 190.,
+                    role: 1,
+                    buttons: u8::from(tick > 0 && tick < hz * 3 / 4),
+                    paint: 1,
+                    ..Input::default()
+                });
+                let ground = pet.last_ground.unwrap();
+                if let Some(prev) = last.replace(ground) {
+                    let step = (ground - prev).length();
+                    let budget = (1550. * speed + 5. * 190.) * dt;
+                    assert!(
+                        step <= budget + 0.01,
+                        "{hz}Hz tick {tick}: {step} > {budget}"
+                    );
+                }
+                turned |= pet.scene.render.gaze.pivot > 0.5;
+                if tick == hz / 2 {
+                    check_grip(&pet, &frame);
+                }
+            }
+            assert!(turned);
         }
     }
 

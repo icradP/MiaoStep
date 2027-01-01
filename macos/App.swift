@@ -205,6 +205,42 @@ final class PetSurface {
     }
 }
 
+// A caught ball can slide with the cat's chest without spinning. The
+// bitmap revision describes the artwork, independently of its placement.
+private final class ToySurface {
+    let windows: [PetSurface]
+    private var cached: (revision: UInt64, bounds: NSRect, image: CGImage)?
+
+    init(screens: [NSScreen]) {
+        windows = screens.map { screen in
+            let surface = PetSurface(screen: screen)
+            surface.panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue - 1)
+            return surface
+        }
+    }
+
+    func hide() {
+        windows.forEach { $0.hide() }
+        cached = nil
+    }
+
+    func present(_ toy: MiaoToy, at bounds: NSRect, makeImage: (UnsafePointer<UInt32>, Int) -> CGImage?) {
+        let image: CGImage
+        if let cached, cached.revision == toy.revision, cached.image.width == Int(toy.pixels) {
+            guard cached.bounds != bounds else { return }
+            image = cached.image
+        } else {
+            guard let data = toy.data, let next = makeImage(data, Int(toy.pixels)) else {
+                hide()
+                return
+            }
+            image = next
+        }
+        for window in windows { window.present(image, at: bounds) }
+        cached = (toy.revision, bounds, image)
+    }
+}
+
 final class MiaoStep: NSObject, NSApplicationDelegate {
     private static let sizes = [("随屏幕自动缩放", 0), ("迷你 (64)", 64), ("精巧 (88)", 88),
                                 ("紧凑 (112)", 112), ("小 (152)", 152), ("中 (190)", 190), ("大 (224)", 224)]
@@ -227,8 +263,7 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
     private var screenFrames: [NSRect] = []
     private var surfaces: [PetSurface] = []
     private var markerSurfaces: [PetSurface] = []
-    private var toySurfaces: [[PetSurface]] = []
-    private var toyRevisions: [UInt64] = []
+    private var toySurfaces: [ToySurface] = []
     private var installedCursor: NSCursor?
     private var previousCursor: NSCursor?
     private var entrySurfaces: [PetSurface] = []
@@ -388,7 +423,7 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
         if hit == 1 {
             group = surfaces
         } else if hit >= 2 && hit - 2 < toySurfaces.count {
-            group = toySurfaces[hit - 2]
+            group = toySurfaces[hit - 2].windows
         } else {
             setInteractive(nil)
             return
@@ -410,8 +445,7 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
         interiors.removeAll()
         focus.stop()
         releaseCursor()
-        for group in toySurfaces { group.forEach { $0.hide() } }
-        toyRevisions = Array(repeating: 0, count: toySurfaces.count)
+        for toy in toySurfaces { toy.hide() }
         markerSurfaces.forEach { $0.hide() }
         surfaces.forEach { $0.hide() }
         entrySurfaces.forEach { $0.hide() }
@@ -422,7 +456,6 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
         chalk.resetSurfaces()
         hideSurfaces()
         toySurfaces.removeAll()
-        toyRevisions.removeAll()
         markerSurfaces.removeAll()
         entrySurfaces.removeAll()
         screens = NSScreen.screens
@@ -693,19 +726,27 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
         let n = Int(frame.pixels)
         guard n > 0, let pixels = frame.data else { return }
         let width = CGFloat(frame.points)
+        func desktopBounds(_ dx: Float, _ dy: Float, _ width: CGFloat) -> NSRect {
+            let x = point.x + CGFloat(dx)
+            let y = point.y - CGFloat(dy) - width
+            return NSRect(x: (x * scale).rounded() / scale, y: (y * scale).rounded() / scale,
+                          width: width, height: width)
+        }
+        func makeImage(_ data: UnsafePointer<UInt32>, _ n: Int) -> CGImage? {
+            guard let provider = CGDataProvider(data: Data(bytes: data, count: n * n * 4) as CFData)
+            else { return nil }
+            return CGImage(
+                width: n, height: n, bitsPerComponent: 8, bitsPerPixel: 32,
+                bytesPerRow: n * 4, space: colors,
+                bitmapInfo: [
+                    .byteOrder32Little, CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue),
+                ],
+                provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+        }
         func present(_ data: UnsafePointer<UInt32>, _ dx: Float, _ dy: Float,
                      on windows: [PetSurface], count: Int, extent: CGFloat, primary: Bool = false) -> NSRect {
-            let n = count
             let width = extent
-            guard let provider = CGDataProvider(data: Data(bytes: data, count: n * n * 4) as CFData),
-                let image = CGImage(
-                    width: n, height: n, bitsPerComponent: 8, bitsPerPixel: 32,
-                    bytesPerRow: n * 4, space: colors,
-                    bitmapInfo: [
-                        .byteOrder32Little, CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue),
-                    ],
-                    provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
-            else {
+            guard let image = makeImage(data, count) else {
                 windows.forEach { $0.hide() }
                 if primary { releaseCursor() }
                 return .zero
@@ -740,10 +781,7 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
                     installedCursor?.set()
                 } else { releaseCursor() }
             }
-            let x = point.x + CGFloat(dx)
-            let y = point.y - CGFloat(dy) - width
-            let bounds = NSRect(
-                x: (x * scale).rounded() / scale, y: (y * scale).rounded() / scale, width: width, height: width)
+            let bounds = desktopBounds(dx, dy, width)
             for surface in windows { surface.present(image, at: bounds) }
             return bounds
         }
@@ -753,25 +791,16 @@ final class MiaoStep: NSObject, NSApplicationDelegate {
         CATransaction.setDisableActions(true)
         let count = Int(frame.toy_count)
         while toySurfaces.count > count {
-            toySurfaces.removeLast().forEach { $0.hide() }
-            toyRevisions.removeLast()
+            toySurfaces.removeLast().hide()
         }
         if let toys = frame.toys {
             for index in 0..<count {
                 if index >= toySurfaces.count {
-                    toySurfaces.append(screens.map { screen in
-                        let surface = PetSurface(screen: screen)
-                        surface.panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue - 1)
-                        return surface
-                    })
-                    toyRevisions.append(0)
+                    toySurfaces.append(ToySurface(screens: screens))
                 }
                 let toy = toys[index]
-                if let data = toy.data, toyRevisions[index] != toy.revision {
-                    _ = present(data, toy.x, toy.y, on: toySurfaces[index],
-                                count: Int(toy.pixels), extent: CGFloat(toy.points))
-                    toyRevisions[index] = toy.revision
-                }
+                let bounds = desktopBounds(toy.x, toy.y, CGFloat(toy.points))
+                toySurfaces[index].present(toy, at: bounds, makeImage: makeImage)
             }
         }
         if let entry = frame.entry_data {
