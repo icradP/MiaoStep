@@ -625,6 +625,28 @@ pub(crate) fn frame_period(hz: u32) -> Duration {
     // on very fast panels and during remote/virtual display transitions.
     Duration::from_secs_f64(1. / f64::from(if hz < 2 { 60 } else { hz.clamp(30, 144) }))
 }
+// A blocked window submission can put a long pause immediately before a
+// normal paint. Don't spend the entire pause on a single roaming stride.
+// Remember the actual interval too, so intentionally slow idle frames and
+// machines running below the target rate keep their own clock.
+#[derive(Default)]
+struct AnimationClock {
+    period: Duration,
+    previous_free: Option<f32>,
+}
+
+impl AnimationClock {
+    fn step(&mut self, elapsed: Duration, free: bool) -> f32 {
+        let raw = elapsed.as_secs_f32().clamp(0.001, 0.08);
+        let previous = std::mem::replace(&mut self.previous_free, free.then_some(raw));
+        if free && let Some(last) = previous {
+            raw.min(1.5 * last.max(self.period.as_secs_f32()))
+        } else {
+            raw
+        }
+    }
+}
+
 pub(crate) fn next_frame(due: Instant, finished: Instant, interval: Duration) -> Instant {
     // A late frame is already paid for. Render the next one immediately,
     // discarding any further backlog, instead of adding a full extra sleep.
@@ -1138,13 +1160,13 @@ impl Canvas {
             })
         }
     }
-    fn paint(&self, h: HWND, at: POINT, pixels: &[u32]) -> Result<(), String> {
-        if pixels.len() != self.n * self.n {
+    fn paint(&self, h: HWND, at: POINT, pixels: &[u32], side: usize) -> Result<(), String> {
+        if side == 0 || side > self.n || pixels.len() != side * side {
             return Err("透明图层尺寸不一致".into());
         }
         let dims = SIZE {
-            cx: self.n as i32,
-            cy: self.n as i32,
+            cx: side as i32,
+            cy: side as i32,
         };
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
@@ -1153,7 +1175,16 @@ impl Canvas {
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         unsafe {
-            std::ptr::copy_nonoverlapping(pixels.as_ptr(), self.pixels, pixels.len());
+            if side == self.n {
+                std::ptr::copy_nonoverlapping(pixels.as_ptr(), self.pixels, pixels.len());
+            } else {
+                // The DIB's stride stays fixed. Only the top-left side ×
+                // side square is submitted, so stale padding is invisible
+                // and the native hit window retains the exact logical size.
+                for (y, row) in pixels.chunks_exact(side).enumerate() {
+                    std::ptr::copy_nonoverlapping(row.as_ptr(), self.pixels.add(y * self.n), side);
+                }
+            }
             if UpdateLayeredWindow(
                 h,
                 null_mut(),
@@ -1218,13 +1249,13 @@ struct Overlays {
     main: Option<Pet>,
     entry: Option<Pet>,
     marker: Option<Pet>,
-    toys: Vec<(Pet, u64)>,
+    toys: Vec<(Pet, u64, POINT)>,
 }
 
 impl Overlays {
     fn hide(&mut self) {
         self.targets.clear();
-        for (toy, _) in &mut self.toys {
+        for (toy, ..) in &mut self.toys {
             toy.hide();
         }
         self.hide_pet();
@@ -1234,24 +1265,30 @@ impl Overlays {
         self.toys.truncate(engine.toys.balls.len());
         for (index, toy) in engine.toys.balls.iter().enumerate() {
             if self.toys.len() <= index {
-                self.toys.push((Pet::new(toy.art.side)?, 0));
+                self.toys
+                    .push((Pet::new(toy.art.side)?, 0, POINT::default()));
                 if let Some(cat) = &mut self.main {
                     cat.last_foreground = null_mut();
                 }
             }
-            let (panel, revision) = &mut self.toys[index];
+            let (panel, revision, previous) = &mut self.toys[index];
+            let at = toy.origin(crate::pose::Vec2::ZERO) * scale;
+            let point = POINT {
+                x: at.x.round() as i32,
+                y: at.y.round() as i32,
+            };
             if !panel.visible || *revision != toy.art.revision {
-                let at = toy.origin(crate::pose::Vec2::ZERO) * scale;
-                let point = POINT {
-                    x: at.x.round() as i32,
-                    y: at.y.round() as i32,
-                };
                 // A stationary toy can miss a foreground change. Its next
                 // repaint must stay under the cat's per-pixel depth pass.
                 let below = self.main.as_ref().filter(|p| p.visible).map(|p| p.h);
                 panel.draw_layer(point, toy.art.displayed(), toy.art.side, true, below)?;
                 *revision = toy.art.revision;
+            } else if point.x != previous.x || point.y != previous.y {
+                // During a catch the texture follows the shared tilt. Its
+                // revision need not change when the projected center moves.
+                panel.move_to(point)?;
             }
+            *previous = point;
         }
         Ok(())
     }
@@ -1370,6 +1407,23 @@ impl Pet {
             self.visible = false;
         }
     }
+    fn move_to(&self, pos: POINT) -> Result<(), String> {
+        unsafe {
+            if SetWindowPos(
+                self.h,
+                null_mut(),
+                pos.x,
+                pos.y,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_NOSIZE,
+            ) == 0
+            {
+                return Err(error());
+            }
+        }
+        Ok(())
+    }
     fn draw(&mut self, pos: POINT, pixels: &[u32], n: usize, show: bool) -> Result<(), String> {
         self.draw_layer(pos, pixels, n, show, None)
     }
@@ -1381,10 +1435,15 @@ impl Pet {
         show: bool,
         below: Option<HWND>,
     ) -> Result<(), String> {
-        if self.canvas.n != n {
-            self.canvas = Canvas::new(n)?;
+        // Perspective changes a ball's projected diameter by a few
+        // pixels per frame. Reuse the DC and bitmap through those changes,
+        // but let a large size reduction release the old backing store.
+        let capacity = self.canvas.n;
+        if n > capacity || n * 2 < capacity {
+            let gradual = n > capacity && n - capacity < capacity / 4;
+            self.canvas = Canvas::new(if gradual { n + n / 8 } else { n })?;
         }
-        self.canvas.paint(self.h, pos, pixels)?;
+        self.canvas.paint(self.h, pos, pixels, n)?;
         if show {
             unsafe {
                 let app = GetForegroundWindow();
@@ -1466,6 +1525,48 @@ fn visible_cursor(info: &CURSORINFO) -> bool {
     info.flags & CURSOR_SHOWING != 0
         && info.flags & CURSOR_SUPPRESSED == 0
         && !info.hCursor.is_null()
+}
+
+// ShowCursor(false) and SetCursor(NULL) are common while typing or
+// replacing drag feedback. Neither invalidates the desktop coordinates.
+// A parked pet has its own timeline and never needs a cursor bitmap.
+#[derive(PartialEq, Debug)]
+enum Presentation {
+    Paint,
+    Retain,
+    Hide,
+}
+
+#[derive(Default)]
+struct CursorGap(Option<Instant>);
+
+impl CursorGap {
+    fn presentation(
+        &mut self,
+        sample: Option<&CURSORINFO>,
+        following: bool,
+        suspended: bool,
+        have_frame: bool,
+        now: Instant,
+    ) -> Presentation {
+        if suspended || sample.is_some_and(|s| s.flags & CURSOR_SUPPRESSED != 0) {
+            self.0 = None;
+            return Presentation::Hide;
+        }
+        if sample.is_some_and(|s| !following || visible_cursor(s)) {
+            self.0 = None;
+            return Presentation::Paint;
+        }
+        // Keep the last complete composition briefly, including its toy
+        // layers. Never extrapolate the pointer or re-arm a hidden window.
+        if have_frame
+            && now.saturating_duration_since(*self.0.get_or_insert(now)) < Duration::from_millis(64)
+        {
+            Presentation::Retain
+        } else {
+            Presentation::Hide
+        }
+    }
 }
 #[cfg(test)]
 impl Scene {
@@ -1598,7 +1699,10 @@ fn other_cursor_active() -> bool {
 // A one-shot high-resolution deadline replaces WM_TIMER's coarse ticks.
 // Posted messages still wake this thread immediately. No global timer
 // resolution changes and no busy waits, with a timeout fallback on old builds.
-pub(crate) struct Pacer(Option<Owned>);
+pub(crate) struct Pacer {
+    timer: Option<Owned>,
+    armed: std::cell::Cell<Option<Instant>>,
+}
 impl Pacer {
     pub(crate) fn new() -> Self {
         let h = unsafe {
@@ -1609,7 +1713,10 @@ impl Pacer {
                 TIMER_ALL_ACCESS,
             )
         };
-        Self((!h.is_null()).then(|| Owned(h)))
+        Self {
+            timer: (!h.is_null()).then(|| Owned(h)),
+            armed: Default::default(),
+        }
     }
     pub(crate) fn wait(&self, until: Instant) -> Result<(), String> {
         let Some(left) = until.checked_duration_since(Instant::now()) else {
@@ -1618,11 +1725,24 @@ impl Pacer {
         let millis = left.as_millis().min(1000) as u32 + 1;
         let ticks = -(left.as_nanos().div_ceil(100) as i64).max(1);
         unsafe {
-            let success = if let Some(t) = &self.0
-                && SetWaitableTimer(t.0, &ticks, 0, None, null(), 0) != 0
+            // Raw input can wake us many times within a single frame.
+            // A message does not consume the auto-reset timer signal.
+            let success = if let Some(t) = &self.timer
+                && (self.armed.get() == Some(until)
+                    || SetWaitableTimer(t.0, &ticks, 0, None, null(), 0) != 0)
             {
-                MsgWaitForMultipleObjectsEx(1, &t.0, millis + 4, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+                let result = MsgWaitForMultipleObjectsEx(
+                    1,
+                    &t.0,
+                    millis + 4,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                );
+                self.armed
+                    .set((result == WAIT_OBJECT_0 + 1).then_some(until));
+                result
             } else {
+                self.armed.set(None);
                 MsgWaitForMultipleObjectsEx(0, null(), millis, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
             };
             if success == WAIT_FAILED {
@@ -2197,7 +2317,9 @@ pub fn run(smoke: bool) -> Result<(), String> {
             let mut last = Instant::now();
             let mut next = last;
             let mut active_period = frame_period(engine.scene.motion.settings.fps);
+            let mut animation = AnimationClock::default();
             let mut prev = None::<POINT>;
+            let mut cursor_gap = CursorGap::default();
             let mut last_text = false;
             let mut displays = Displays::default();
             let mut shortcuts = hotkeys::Hotkeys::new(h);
@@ -2534,7 +2656,25 @@ pub fn run(smoke: bool) -> Result<(), String> {
                     chalk_pad.present(&mut engine.chalk, &mut pet)?;
                 }
                 let sample = (!suspended).then(cursor_sample).flatten();
-                let Some(info) = sample.filter(visible_cursor) else {
+                let following = engine.scene.motion.settings.follow_enabled;
+                let presentation = cursor_gap.presentation(
+                    sample.as_ref(),
+                    following,
+                    suspended,
+                    prev.is_some(),
+                    now,
+                );
+                let Some(info) = sample.filter(|_| presentation == Presentation::Paint) else {
+                    // Even a short interruption may hide a release. Do not
+                    // replay queued edges when the pointer becomes visible.
+                    let held = sample.is_some_and(|s| s.flags & CURSOR_SUPPRESSED == 0)
+                        && key_down(if swapped { VK_RBUTTON } else { VK_LBUTTON });
+                    pending.cursor_gap(&mut engine.scene.motion, held);
+                    if presentation == Presentation::Retain {
+                        last = now;
+                        next = now + active_period.min(Duration::from_millis(17));
+                        continue;
+                    }
                     sampler.pause();
                     engine.lighting.clear();
                     pet.hide();
@@ -2546,17 +2686,12 @@ pub fn run(smoke: bool) -> Result<(), String> {
                     }
                     prev = None;
                     place = Placement::default();
-                    // A missing sample, session suspension or touch suppression
-                    // cannot prove that a physical press remained continuous.
-                    let held = sample.is_some_and(|s| s.flags & CURSOR_SUPPRESSED == 0)
-                        && key_down(if swapped { VK_RBUTTON } else { VK_LBUTTON });
-                    pending.cursor_gap(&mut engine.scene.motion, held);
                     sound.clear();
                     next = cursor_retry(&mut last, now, suspended);
                     continue;
                 };
                 let pt = info.ptScreenPos;
-                let active_role = role(info.hCursor);
+                let active_role = if following { role(info.hCursor) } else { None };
                 // A pointer crossing a DPI boundary must not rescale or
                 // reset a stationary pet's toys, gaze or current chase.
                 let anchor = engine
@@ -2633,9 +2768,14 @@ pub fn run(smoke: bool) -> Result<(), String> {
                 let (buttons, repressed, wheel, press_text) =
                     pending.sample_at(&mut engine.scene.motion, pt, held, text);
                 let dt = if prev.is_none() {
+                    animation = AnimationClock::default();
                     1. / 60.
                 } else {
-                    now.duration_since(last).as_secs_f32().clamp(0.001, 0.08)
+                    let free = !following
+                        && !engine.chalk.active
+                        && buttons | held | repressed == 0
+                        && wheel == 0;
+                    animation.step(now.duration_since(last), free)
                 };
                 prev = Some(pt);
                 last = now;
@@ -2682,9 +2822,9 @@ pub fn run(smoke: bool) -> Result<(), String> {
                     // bytes remain valid until asynchronous playback ends.
                     PlaySoundW(wav.as_ptr(), std::ptr::null_mut(), 0x04 | 0x02 | 0x01);
                 }
-                pet.show_toys(&engine, input.scale)?;
-                if engine.scene.motion.settings.follow_enabled {
+                if following {
                     pet.targets.clear();
+                    pet.show_toys(&engine, input.scale)?;
                 }
                 if !engine.chalk.active
                     && attached
@@ -2708,15 +2848,22 @@ pub fn run(smoke: bool) -> Result<(), String> {
                 pet.yarn(pt, &engine.pointer, input.scale)?;
                 // The frame origin is relative to the exact sample that drove
                 // pursuit. Re-sampling here would add a second pointer delta.
-                place.desktop_feedback(
-                    &engine.scene.motion,
-                    active_role.is_none().then_some(info.hCursor),
-                );
+                if following {
+                    place.desktop_feedback(
+                        &engine.scene.motion,
+                        active_role.is_none().then_some(info.hCursor),
+                    );
+                }
                 let position = place.present(&engine, &screen, pt, &input, &frame);
                 let trail = desktop::portal_layer(&engine, pt, &input);
-                if !engine.chalk.active && !engine.scene.motion.settings.follow_enabled {
-                    pet.targets
-                        .present(&engine, position, screen.n, input.scale)?;
+                if !following {
+                    if !engine.chalk.active {
+                        pet.targets
+                            .present(&engine, position, screen.n, input.scale)?;
+                    }
+                    // Keep the two visible submissions adjacent. Updating
+                    // input masks between them can split a contact pose.
+                    pet.show_toys(&engine, input.scale)?;
                 }
                 if pet.draw(position, &engine.pixels, screen.n, trail).is_err() {
                     pet.hide();
@@ -2732,6 +2879,7 @@ pub fn run(smoke: bool) -> Result<(), String> {
                 } else {
                     active_period.max(frame.interval())
                 };
+                animation.period = interval;
                 next = next_frame(next, Instant::now(), interval);
             }
             pet.hide();
@@ -2757,6 +2905,155 @@ pub fn run(smoke: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cursor_visibility_does_not_reset_a_parked_cat_or_its_toys() {
+        let mut gap = CursorGap::default();
+        let start = Instant::now();
+        let mut mouse = CURSORINFO::default();
+        // Both a hidden cursor and a visible cursor without an image.
+        for flags in [0, CURSOR_SHOWING] {
+            mouse.flags = flags;
+            for ms in [0, 16, 130, 3000] {
+                let t = start + Duration::from_millis(ms);
+                assert_eq!(
+                    gap.presentation(Some(&mouse), false, false, true, t),
+                    Presentation::Paint
+                );
+            }
+        }
+        mouse.flags = CURSOR_SUPPRESSED;
+        assert_eq!(
+            gap.presentation(Some(&mouse), false, false, true, start),
+            Presentation::Hide
+        );
+        assert_eq!(
+            gap.presentation(None, false, true, true, start),
+            Presentation::Hide
+        );
+    }
+
+    #[test]
+    fn brief_cursor_handoffs_retain_one_frame_but_never_override_suspension() {
+        use Presentation::*;
+        let t = Instant::now();
+        let mut gap = CursorGap::default();
+        let hidden = CURSORINFO::default();
+        let visible = CURSORINFO {
+            flags: CURSOR_SHOWING,
+            hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
+            ..Default::default()
+        };
+        let mut sample = |info, ms, suspended, have_frame| {
+            gap.presentation(
+                info,
+                true,
+                suspended,
+                have_frame,
+                t + Duration::from_millis(ms),
+            )
+        };
+        assert_eq!(sample(None, 0, false, false), Hide);
+        assert_eq!(sample(Some(&visible), 16, false, false), Paint);
+        assert_eq!(sample(Some(&hidden), 32, false, true), Retain);
+        assert_eq!(sample(None, 48, false, true), Retain);
+        assert_eq!(sample(Some(&visible), 64, false, true), Paint);
+        assert_eq!(sample(None, 105, false, true), Retain);
+        assert_eq!(sample(Some(&hidden), 169, false, true), Hide);
+        assert_eq!(sample(Some(&visible), 185, false, false), Paint);
+        assert_eq!(sample(None, 201, false, true), Retain);
+        assert_eq!(sample(None, 202, true, true), Hide);
+    }
+
+    #[test]
+    fn resizing_a_hidden_toy_keeps_its_pixels_and_reuses_the_dib() {
+        let mut layer = Pet::new(342).unwrap();
+        let bitmap = layer.canvas.bitmap;
+        for n in [342, 330, 311, 290, 312, 342] {
+            let pixels: Vec<_> = (0..n * n).map(|i| 0xff00_0000 | i as u32).collect();
+            layer.draw(POINT::default(), &pixels, n, false).unwrap();
+            assert_eq!(bitmap, layer.canvas.bitmap);
+            let mut rect = RECT::default();
+            unsafe {
+                assert_eq!(IsWindowVisible(layer.h), 0);
+                assert_ne!(GetWindowRect(layer.h, &mut rect), 0);
+                assert_eq!(rect.right - rect.left, n as i32);
+                assert_eq!(rect.bottom - rect.top, n as i32);
+                GdiFlush();
+                for (y, row) in pixels.chunks_exact(n).enumerate() {
+                    let ptr = layer.canvas.pixels.add(y * layer.canvas.n);
+                    assert_eq!(std::slice::from_raw_parts(ptr, n), row);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn input_wakes_reuse_a_timer_until_the_frame_deadline_changes() {
+        let clock = Pacer::new();
+        if clock.timer.is_none() {
+            return; // The timeout fallback does not arm a timer.
+        }
+        let due = Instant::now() + Duration::from_secs(5);
+        let mut msg = MSG::default();
+        const PING: u32 = WM_APP + 777;
+        // Only the caller's test queue is touched. No cursor or global
+        // input injection is needed to exercise the native wait path.
+        unsafe {
+            PeekMessageW(&mut msg, null_mut(), PING, PING, PM_NOREMOVE);
+            for deadline in [due, due, due - Duration::from_secs(1)] {
+                assert_ne!(PostThreadMessageW(GetCurrentThreadId(), PING, 0, 0), 0);
+                clock.wait(deadline).unwrap();
+                assert_ne!(PeekMessageW(&mut msg, null_mut(), PING, PING, PM_REMOVE), 0);
+                assert_eq!(clock.armed.get(), Some(deadline));
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_stall_cannot_become_a_full_roaming_leap() {
+        for ms in [39, 62, 120] {
+            let mut clock = AnimationClock {
+                period: frame_period(60),
+                ..Default::default()
+            };
+            let dt = clock.period;
+            assert_eq!(clock.step(dt, true), dt.as_secs_f32());
+            let step = clock.step(Duration::from_millis(ms), true);
+            assert!((step - 0.025).abs() < 0.00001);
+            for _ in 0..4 {
+                assert_eq!(clock.step(dt, true), dt.as_secs_f32());
+            }
+        }
+    }
+
+    #[test]
+    fn idle_cadence_sustained_load_and_input_keep_elapsed_time() {
+        let mut clock = AnimationClock {
+            period: frame_period(120),
+            ..Default::default()
+        };
+        clock.step(clock.period, true);
+        let idle = |fps| {
+            crate::desktop::Frame {
+                fps,
+                ..Default::default()
+            }
+            .interval()
+        };
+        clock.period = idle(24);
+        assert_eq!(clock.step(clock.period, true), clock.period.as_secs_f32());
+        clock.period = idle(12);
+        assert_eq!(clock.step(clock.period, true), 0.08);
+        clock.period = frame_period(60);
+        clock.step(clock.period, true);
+        let slow = Duration::from_millis(50);
+        assert!(clock.step(slow, true) < 0.05);
+        assert_eq!(clock.step(slow, true), 0.05);
+        clock.step(clock.period, true);
+        assert_eq!(clock.step(slow, false), 0.05);
+        assert_eq!(clock.step(slow, true), 0.05);
+    }
+
     #[test]
     fn active_refresh_and_frame_overruns() {
         assert_eq!(frame_period(0), frame_period(60));

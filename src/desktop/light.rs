@@ -504,6 +504,57 @@ impl Shader {
     // Keep premultiplied alpha and every hit-test pixel unchanged.
     #[inline]
     fn tint(&self, pixel: u32, beam: Vec3, amount: f32, reflection: f32, visibility: f32) -> u32 {
+        // Work in BGRA order so the byte lanes can be packed directly back
+        // into the desktop bitmap. Preserve the scalar arithmetic order.
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::*;
+            // SAFETY: SSE2 is part of the x86-64 baseline. No loads from
+            // pointers, alignment assumptions or writes outside registers.
+            unsafe {
+                let bytes = _mm_cvtsi32_si128(pixel as i32);
+                let zero = _mm_setzero_si128();
+                let words = _mm_unpacklo_epi8(bytes, zero);
+                let c = _mm_cvtepi32_ps(_mm_unpacklo_epi16(words, zero));
+                let a = _mm_shuffle_ps::<0xff>(c, c);
+                let light = _mm_setr_ps(beam.z, beam.y, beam.x, 0.);
+                let light = _mm_min_ps(_mm_max_ps(light, _mm_setzero_ps()), _mm_set1_ps(1.));
+                let slope = _mm_sub_ps(_mm_mul_ps(_mm_set1_ps(0.72), light), _mm_set1_ps(0.61));
+                let diffuse = _mm_mul_ps(
+                    c,
+                    _mm_sub_ps(
+                        _mm_mul_ps(_mm_set1_ps(amount), slope),
+                        _mm_set1_ps(0.13 * (1. - visibility)),
+                    ),
+                );
+                let reflected =
+                    _mm_mul_ps(_mm_mul_ps(_mm_sub_ps(a, c), light), _mm_set1_ps(reflection));
+                let lit = _mm_add_ps(
+                    c,
+                    _mm_mul_ps(_mm_set1_ps(self.power), _mm_add_ps(diffuse, reflected)),
+                );
+                let half = _mm_set1_ps(0.5);
+                let rounded = _mm_and_ps(_mm_cmpge_ps(lit, half), _mm_add_ps(lit, half));
+                let channels = _mm_cvttps_epi32(_mm_min_ps(rounded, a));
+                let pairs = _mm_packs_epi32(channels, zero);
+                let rgb = _mm_cvtsi128_si32(_mm_packus_epi16(pairs, zero)) as u32;
+                (pixel & 0xff00_0000) | (rgb & 0x00ff_ffff)
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        self.tint_scalar(pixel, beam, amount, reflection, visibility)
+    }
+
+    #[cfg(any(test, not(target_arch = "x86_64")))]
+    #[inline]
+    fn tint_scalar(
+        &self,
+        pixel: u32,
+        beam: Vec3,
+        amount: f32,
+        reflection: f32,
+        visibility: f32,
+    ) -> u32 {
         let [a, r, g, b] = pixel.to_be_bytes();
         let channel = |c: u8, l: f32| {
             let l = l.clamp(0., 1.);
@@ -588,6 +639,26 @@ impl super::Pet {
 mod tests {
     use super::*;
     use crate::yarn::{Design, Pointer, Style};
+
+    #[test]
+    fn packed_lighting_keeps_the_scalar_premultiplied_bytes() {
+        let mut noise = 0xc792_882bu32;
+        for power in [0, 14, 74, 100] {
+            let shader = Light::color(0xa047f3, power).shader();
+            for i in 0..16384 {
+                noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+                let [a, r, g, b] = noise.to_be_bytes();
+                let p = u32::from_be_bytes([a, r.min(a), g.min(a), b.min(a)]);
+                let beam = vec3(r as f32 / 145. - 0.3, g as f32 / 242., 1. - b as f32 / 213.);
+                let k = (i & 127) as f32 / 110.;
+                let v = (i >> 7) as f32 / 127.;
+                assert_eq!(
+                    shader.tint(p, beam, k, k * 0.46, v),
+                    shader.tint_scalar(p, beam, k, k * 0.46, v)
+                );
+            }
+        }
+    }
 
     fn lit() -> Settings {
         Settings {

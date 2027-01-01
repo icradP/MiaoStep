@@ -119,15 +119,62 @@ impl Trial {
             .iter()
             .map(|&(left, top, size, res, _)| (left, top, size, res))
             .collect();
-        let mut bytes = serde_json::to_vec(&(f.fps.clamp(8, 120), layers)).ok()?;
+        let fps = f.fps.clamp(8, 120);
+        let compact = query_param(query, "crop") == Some("1");
+        let mut regions = Vec::with_capacity(planes.len());
+        for &(_, _, _, res, pixels) in &planes {
+            let image = pixels.get(..res.checked_mul(res)?)?;
+            regions.push(if compact {
+                visible_region(image, res)
+            } else {
+                [0, 0, res, res]
+            });
+        }
+        // Keep the original canvas dimensions and logical origin. Only
+        // the bytes crossing the WebView boundary are cropped.
+        let mut bytes = if compact {
+            serde_json::to_vec(&(fps, &layers, &regions)).ok()?
+        } else {
+            serde_json::to_vec(&(fps, &layers)).ok()?
+        };
+        bytes.reserve_exact(1 + regions.iter().map(|r| r[2] * r[3] * 4).sum::<usize>());
         bytes.push(b'\n');
-        for (_, _, _, res, pixels) in planes {
+        for ((_, _, _, res, pixels), [x, y, w, h]) in planes.into_iter().zip(regions) {
+            if w == 0 || h == 0 {
+                continue;
+            }
             let offset = bytes.len();
-            let count = res.checked_mul(res)?;
-            bytes.resize(offset + count * 4, 0);
-            premul_bgra_to_straight_rgba(pixels.get(..count)?, &mut bytes[offset..]);
+            bytes.resize(offset + w * h * 4, 0);
+            for (row, dst) in pixels[y * res..]
+                .chunks_exact(res)
+                .zip(bytes[offset..].chunks_exact_mut(w * 4))
+            {
+                premul_bgra_to_straight_rgba(&row[x..x + w], dst);
+            }
         }
         Some(bytes)
+    }
+}
+
+// Include even the faintest shadow and one-alpha outlines. The zero-area
+// result tells the view to clear a fully transparent portal layer.
+fn visible_region(pixels: &[u32], n: usize) -> [usize; 4] {
+    if n == 0 {
+        return [0; 4];
+    }
+    let (mut left, mut right, mut top, mut bottom) = (n, 0, n, 0);
+    for (y, row) in pixels.chunks_exact(n).enumerate() {
+        if let Some(x) = row.iter().position(|p| *p >> 24 != 0) {
+            left = left.min(x);
+            right = right.max(1 + row.iter().rposition(|p| *p >> 24 != 0).unwrap_or(x));
+            top = top.min(y);
+            bottom = y + 1;
+        }
+    }
+    if right == 0 {
+        [0; 4]
+    } else {
+        [left, top, right - left, bottom - top]
     }
 }
 
@@ -141,6 +188,49 @@ impl Drop for Trial {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_bounds_keep_single_alpha_edges_and_empty_planes() {
+        let mut pixels = [0; 49];
+        assert_eq!(visible_region(&pixels, 7), [0; 4]);
+        pixels[12] = 0x0100_0000;
+        pixels[29] = 0xffff_ffff;
+        assert_eq!(visible_region(&pixels, 7), [1, 1, 5, 4]);
+        pixels[0] = 0x0101_0101;
+        pixels[48] = 0x0100_0000;
+        assert_eq!(visible_region(&pixels, 7), [0, 0, 7, 7]);
+    }
+
+    #[test]
+    fn cropped_trial_reconstructs_every_rgba_byte_at_full_density() {
+        let mut cfg = Settings::desktop();
+        cfg.cursor = "ring".into();
+        cfg.size_points = 256;
+        cfg.auto_size = false;
+        let mut t = Trial::new(&Cat::default(), &cfg);
+        for x in [15, 180, 311, 489] {
+            let q = format!("id={}&w=500&h=380&x={x}&y=160&scale=2&crop=1", t.id);
+            let packet = t.frame(&q).unwrap();
+            let split = packet.iter().position(|&b| b == b'\n').unwrap();
+            type Packet = (u32, Vec<(f32, f32, f32, usize)>, Vec<[usize; 4]>);
+            let (_, layers, regions): Packet = serde_json::from_slice(&packet[..split]).unwrap();
+            assert_eq!(layers.len(), 1);
+            let n = layers[0].3;
+            assert_eq!(n, 512);
+            let [l, top, w, h] = regions[0];
+            let payload = &packet[split + 1..];
+            assert_eq!(payload.len(), w * h * 4);
+            assert!(payload.len() < n * n * 2);
+            let mut decoded = vec![0; n * n * 4];
+            for (y, row) in payload.chunks_exact(w * 4).enumerate() {
+                let start = ((top + y) * n + l) * 4;
+                decoded[start..start + row.len()].copy_from_slice(row);
+            }
+            let mut full = vec![0; n * n * 4];
+            premul_bgra_to_straight_rgba(&t.pet.pixels, &mut full);
+            assert!(decoded == full);
+        }
+    }
 
     #[test]
     fn private_trial_follows_with_the_desktop_hidden_and_never_spawns_its_toys() {

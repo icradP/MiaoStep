@@ -4267,16 +4267,23 @@
     const bytes = new Uint8Array(buffer);
     const split = bytes.indexOf(10);
     if (split < 0) throw new Error('试玩画面格式错误');
-    const [fps, layers] = JSON.parse(trialDecoder.decode(bytes.subarray(0, split)));
+    const [fps, layers, regions] = JSON.parse(trialDecoder.decode(bytes.subarray(0, split)));
     let offset = split + 1;
     layers.forEach(([x, y, size, n], i) => {
       const canvas = trialSprites.children[i] || trialSprites.appendChild(h('canvas'));
-      if (canvas.width !== n) canvas.width = canvas.height = n;
+      if (canvas.width !== n || canvas.height !== n) canvas.width = canvas.height = n;
       canvas.style.width = canvas.style.height = size + 'px';
       canvas.style.transform = 'translate(' + x + 'px,' + y + 'px)';
-      const pixels = new Uint8ClampedArray(buffer, offset, n * n * 4);
-      canvas.getContext('2d').putImageData(new ImageData(pixels, n, n), 0, 0);
-      offset += pixels.length;
+      const [left, top, width, height] = regions?.[i] || [0, 0, n, n];
+      const ctx = canvas.getContext('2d');
+      // Keep the backing store stable. Clear and replace in the same
+      // paint task so a moving edge can never leave its old shadow behind.
+      if (width !== n || height !== n) ctx.clearRect(0, 0, n, n);
+      if (width && height) {
+        const pixels = new Uint8ClampedArray(buffer, offset, width * height * 4);
+        ctx.putImageData(new ImageData(pixels, width, height), left, top);
+        offset += pixels.length;
+      }
     });
     while (trialSprites.children.length > layers.length) trialSprites.lastChild.remove();
     trialArea.classList.toggle('ready', layers.length > 0);
@@ -4303,7 +4310,7 @@
     const edge = t.edges.shift();
     const {x, y, buttons, peak} = edge || t;
     const query = new URLSearchParams({
-      id:t.id, w, h, x:Math.round(x ?? w / 2), y:Math.round(y ?? h / 2),
+      id:t.id, crop:1, w, h, x:Math.round(x ?? w / 2), y:Math.round(y ?? h / 2),
       buttons, peak:Math.round(peak), wheel:edge ? 0 : Math.round(t.wheel),
       scale:Math.min(window.devicePixelRatio || 1, 2),
       edge:Math.min(screen.width, screen.height) || 1080, hover:t.inside ? 1 : 0,

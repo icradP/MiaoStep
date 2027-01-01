@@ -121,6 +121,20 @@ struct Pursuit {
 }
 
 impl Pursuit {
+    // Selection may engage while the pointer is far ahead of the pet.
+    // The grip can reach faster than a run, but cannot discard an entire
+    // screen of pursuit in one tick. Only limit motion into that gap.
+    fn reach_grip(&mut self, origin: Vec2, held: Vec2, previous: Vec2, budget: f32) -> Vec2 {
+        let delta = held - previous;
+        if delta.length_squared() <= budget * budget || (held - origin).dot(self.behind) <= 0. {
+            return held;
+        }
+        let reached = previous + delta.normalize_or_zero() * budget;
+        // Resume a released drag from the feet's actual progress.
+        self.behind += origin - reached;
+        reached
+    }
+
     // A desktop overlay can run the whole way across the display. Unlike a
     // cursor bitmap it is not confined to a few dozen pixels around the tip.
     // Feed this travel to the gait as well, so feet keep moving after a flick.
@@ -1481,7 +1495,18 @@ impl Pet {
             state.0.tail_curl_side += 0.87 * up;
             let distance =
                 (reach + 21. * up) * scene.cats[scene.index].cursor_scale * input.points / 190.;
-            origin.lerp(-foot - vec2(sn, cs * pitch) * distance, weight)
+            let held = origin.lerp(-foot - vec2(sn, cs * pitch) * distance, weight);
+            if !ball
+                && !self.attached
+                && parked_gaze.is_none()
+                && let Some(last) = self.last_ground
+            {
+                let budget = (1550. * self.tracking.speed + 5. * input.points) * dt;
+                self.pursuit
+                    .reach_grip(origin, held, last - point - foot, budget)
+            } else {
+                held
+            }
         } else {
             origin
         };
@@ -2390,6 +2415,58 @@ mod tests {
             "grip {gap:?} width {width}"
         );
         assert_eq!(pet.scene.render.lift, 0.);
+    }
+
+    #[test]
+    fn distant_selection_cannot_teleport_the_body_to_the_grip() {
+        for hz in [60, 120] {
+            let mut pet = Pet::new();
+            let cfg = &mut pet.scene.motion.settings;
+            cfg.cursor = "ring".into();
+            cfg.cursor_mode = false;
+            cfg.follow_enabled = true;
+            cfg.follow_speed = 1.;
+            cfg.follow_gap = 0.;
+            cfg.follow_ms = 42;
+            cfg.text = true;
+            cfg.drag = true;
+            cfg.dash = false;
+            cfg.portal = false;
+            pet.sync_tracking();
+            let mut last = None;
+            let mut max_step = 0_f32;
+            for tick in 0..hz {
+                let x = if tick == 0 {
+                    720.
+                } else {
+                    1240. + (tick as f32 / hz as f32 * 500.).min(160.)
+                };
+                let frame = pet.sample(Input {
+                    x,
+                    y: 540.,
+                    left: x,
+                    right: 1920. - x,
+                    top: 540.,
+                    bottom: 540.,
+                    dt: 1. / hz as f32,
+                    scale: 1.,
+                    points: 190.,
+                    role: 1,
+                    buttons: u8::from(tick > 0 && tick < hz * 3 / 4),
+                    paint: 1,
+                    ..Input::default()
+                });
+                let ground = pet.last_ground.unwrap();
+                if let Some(prev) = last.replace(ground) {
+                    max_step = max_step.max((ground - prev).length());
+                }
+                if tick == hz / 2 {
+                    assert!(pet.scene.motion.is_dragging());
+                    check_grip(&pet, &frame);
+                }
+            }
+            assert!(max_step < 95., "{max_step} points in one step at {hz}Hz");
+        }
     }
 
     // A click still winding up must not pin the forepaws to the next

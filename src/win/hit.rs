@@ -49,11 +49,15 @@ impl Targets {
             }
             let (panel, old, previous) = &mut self.balls[i];
             if panel.visible
-                && old.x == origin.x
-                && old.y == origin.y
                 && *previous == radius
                 && panel.last_foreground == unsafe { GetForegroundWindow() }
             {
+                // A rolling ball changes texture every frame, but its native
+                // hit circle only translates. Keep the existing alpha mask.
+                if old.x != origin.x || old.y != origin.y {
+                    panel.move_to(origin)?;
+                    *old = origin;
+                }
                 continue;
             }
             self.circle.resize(size * size, 0);

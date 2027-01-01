@@ -445,6 +445,23 @@ impl Raster {
         let il = 1. / l2.max(0.000001);
         let tilt = dr / c.max(0.000001).sqrt();
         let slope = delta.z / (c * (c + delta.z * delta.z)).max(0.000001).sqrt();
+        #[cfg(target_arch = "x86_64")]
+        let avx = PACKED && c > 0.00001 && std::is_x86_feature_detected!("avx");
+        #[cfg(target_arch = "x86_64")]
+        let rect = if avx && rect.l < rect.r {
+            // bounds() adds ten model units, beyond the 9.6 distance
+            // cutoff. Finish the row in full vectors when there is room
+            // in the canvas, even for short, overlapping ear segments.
+            let r = rect.l + (rect.r - rect.l).next_multiple_of(8);
+            let rect = Box2 {
+                r: r.min(self.n),
+                ..rect
+            };
+            self.touched.include(rect);
+            rect
+        } else {
+            rect
+        };
         for j in rect.t..rect.b {
             let y = (self.oy - j as f32) * inv - a.y;
             let start = rect.l;
@@ -454,12 +471,30 @@ impl Raster {
             ))]
             let start = if PACKED && c > 0.00001 {
                 let row = &mut self.scratch[j * self.n + start..j * self.n + rect.r];
+                #[cfg(target_arch = "x86_64")]
+                let (row, start) = if avx {
+                    let (groups, rest) = row.as_chunks_mut::<8>();
+                    // SAFETY: AVX support (including OS context switching) was
+                    // checked above. Only complete groups are passed here.
+                    unsafe {
+                        wide::sweep8(
+                            groups, start, self.ox, inv, a, ra, delta, dr, y, l2, c, il, tilt,
+                            slope, k,
+                        );
+                    }
+                    (rest, start + groups.len() * 8)
+                } else {
+                    (row, start)
+                };
                 let groups = row.as_chunks_mut::<4>().0;
                 // SAFETY: SSE2 is baseline on x86-64. ARM requires NEON above.
-                unsafe {
-                    wide::sweep(
-                        groups, start, self.ox, inv, a, ra, delta, dr, y, l2, c, il, tilt, slope, k,
-                    );
+                if !groups.is_empty() {
+                    unsafe {
+                        wide::sweep(
+                            groups, start, self.ox, inv, a, ra, delta, dr, y, l2, c, il, tilt,
+                            slope, k,
+                        );
+                    }
                 }
                 start + 4 * groups.len()
             } else {
@@ -595,6 +630,54 @@ impl Raster {
             _ => self.resolve_into(buf, out, aa, edge, shadow, mark, shift),
         }
     }
+    fn resolve_body(&self, buf: &mut [u32], edge: u32) {
+        let rect = self.painted;
+        if rect.l >= rect.r {
+            return;
+        }
+        let scale = self.scale;
+        let ink = self.line.map_or(0., |(_, width)| width * 0.45);
+        for y in rect.t..rect.b {
+            let range = y * self.n + rect.l..y * self.n + rect.r;
+            for (dst, p) in buf[range.clone()].iter_mut().zip(&self.pixels[range]) {
+                if p.edge > 4.1 {
+                    continue;
+                }
+                let alpha = clamp(0.5 + (OUTLINE - p.edge) * scale);
+                if alpha == 0. {
+                    continue;
+                }
+                if alpha == 1. && (p.d + ink) * scale <= -0.5 {
+                    *dst = p.color | 0xff00_0000;
+                    continue;
+                }
+                let rgb = self.edge_color(*p, edge);
+                if alpha == 1. {
+                    *dst = rgb | 0xff00_0000;
+                } else {
+                    let byte = |c: u32| (c as f32 * alpha + 0.5) as u32;
+                    *dst = byte(255) << 24
+                        | byte(rgb >> 16 & 255) << 16
+                        | byte(rgb >> 8 & 255) << 8
+                        | byte(rgb & 255);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn edge_color(&self, p: Pixel, edge: u32) -> u32 {
+        if let Some((ink, w)) = self.line {
+            mix(
+                edge,
+                mix(ink, p.color, 0.5 - (p.d + w * 0.45) * self.scale),
+                0.5 + (w * 0.55 - p.d) * self.scale,
+            )
+        } else {
+            mix(edge, p.color, 0.5 - p.d * self.scale)
+        }
+    }
+
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn resolve_into(
@@ -615,6 +698,13 @@ impl Raster {
             buf.resize(len, 0);
         }
         let [rx, ry, opacity] = shadow;
+        // Native-size desktop images have a separate floor shadow and
+        // pointer. Resolve them directly without marker distance, shadow
+        // geometry or sample accumulation on every pixel.
+        if aa == 1 && self.n == out && self.scale >= 0.5 && opacity == 0. && mark.is_none() {
+            self.resolve_body(buf, edge);
+            return;
+        }
         let (mx, my) = mark.map_or((-1000., -1000.), |(x, y)| {
             (
                 (x as f32 + 0.5) * aa as f32 - 0.5,
@@ -650,15 +740,7 @@ impl Raster {
                         }
                         let shade = opacity * clamp(1. - sx * sx - sy * sy).powi(2);
                         let stroke = clamp(0.5 + (OUTLINE - p.edge) * self.scale);
-                        let mut rgb = if let Some((ink, w)) = self.line {
-                            mix(
-                                edge,
-                                mix(ink, p.color, 0.5 - (p.d + w * 0.45) * self.scale),
-                                0.5 + (w * 0.55 - p.d) * self.scale,
-                            )
-                        } else {
-                            mix(edge, p.color, 0.5 - p.d * self.scale)
-                        };
+                        let mut rgb = self.edge_color(p, edge);
                         let mut alpha = stroke + shade * (1. - stroke);
                         if stroke < 1. && alpha > 0. {
                             rgb = mix(0, rgb, stroke / alpha)
@@ -724,6 +806,29 @@ mod tests {
                 }
                 for (j, (p, s)) in packed.scratch.iter().zip(&individual.scratch).enumerate() {
                     assert_eq!((p.d, p.z), (s.d, s.z), "canvas {n}, turn {i}, sample {j}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn native_body_resolve_matches_full_composition_at_every_edge() {
+        for n in [96, 189, 256, 512] {
+            let mut r = Raster::new(n, 190., 126.);
+            for line in [None, Some((0xc08060, 0.9))] {
+                r.line = line;
+                for x in [-93., 9.25, 84.75] {
+                    r.clear();
+                    let a = v(x, 12., 5.);
+                    r.sweep(a, 22., a + v(13., 37., -4.), 9., 1.2);
+                    r.layer(4., 1., |_| 0x182af0);
+                    r.sweep(a, 10., a + v(-21., 10., 17.), 3., 1.5);
+                    r.layer(1., 0.9, |_| 0xf8a256);
+                    let body = r.finish(n, 0xfff9ed, [30., 15., 0.], None, V::ZERO);
+                    // An off-canvas marker selects the general compositor
+                    // while contributing no samples.
+                    let full = r.finish(n, 0xfff9ed, [30., 15., 0.], Some((2048, 2048)), V::ZERO);
+                    assert!(body == full, "size {n}, ink {line:?}, x={x}");
                 }
             }
         }

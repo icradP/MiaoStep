@@ -33,8 +33,8 @@ impl Worker {
             .spawn(move || {
                 // All GDI objects belong exclusively to this worker and are
                 // released on the same thread when the sender disconnects.
-                let mut small = None;
-                let mut detailed = None;
+                let mut small: Option<SurfaceGrid> = None;
+                let mut detailed: Option<SurfaceGrid> = None;
                 while let Ok(requests) = jobs.recv() {
                     let mut batch = Vec::with_capacity(requests.len());
                     for r in requests {
@@ -43,12 +43,16 @@ impl Worker {
                         } else {
                             (&mut small, light::W, light::H)
                         };
-                        if slot.is_none() {
-                            *slot = SurfaceGrid::new(w, h);
-                        }
-                        let pixels = slot.as_mut().and_then(|grid| grid.read(r.bounds));
+                        // A mode change can invalidate the cached DIB. Try
+                        // a fresh surface on this worker before dropping the
+                        // light and gaze for a whole sampling interval.
+                        let mut pixels = slot.as_mut().and_then(|grid| grid.read(r.bounds));
                         if pixels.is_none() {
-                            *slot = None;
+                            *slot = SurfaceGrid::new(w, h);
+                            pixels = slot.as_mut().and_then(|grid| grid.read(r.bounds));
+                            if pixels.is_none() {
+                                *slot = None;
+                            }
                         }
                         batch.push(Reading { request: r, pixels });
                     }
