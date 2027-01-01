@@ -143,8 +143,8 @@ fn a_ball_outside_paw_range_is_never_pulled_through_chalk() {
 
 #[test]
 fn perspective_cannot_flip_the_edge_decision_during_approach() {
-    // At this distance the projected radius changes sides of the hook
-    // threshold as the cat steps forward and back. The ball stays still.
+    // These two positions straddle the hook threshold. A stationary
+    // ball must stay on the same side as the cat steps forward and back.
     for (hz, y, expected_hooks) in [
         (60, 86.05, 1),
         (30, 86.05, 1),
@@ -162,7 +162,6 @@ fn perspective_cannot_flip_the_edge_decision_during_approach() {
         p.sync_tracking();
         let w = &mut p.toys;
         w.balls[0].pos = ball;
-        w.balls[0].radius = w.balls[0].rest_radius(input.points);
         w.solo.game = Some(Game::Push);
         w.mind.plan = PlayPlan::Playing;
         w.behavior.chase = Some(behavior::Chase::Run);

@@ -67,6 +67,11 @@ impl Default for Design {
     }
 }
 impl Design {
+    // The configured size is a diameter in percent of the logical canvas.
+    pub(crate) fn radius(&self, points: f32) -> f32 {
+        points * self.size / 200.
+    }
+
     pub(crate) fn preset(&self, style: Style) -> Self {
         if self.style == style {
             return self.clone();
@@ -184,7 +189,7 @@ impl Settings {
     }
     pub(crate) fn radius(&self, points: f32) -> f32 {
         if self.yarn() {
-            points * self.yarn_model.size / 200.
+            self.yarn_model.radius(points)
         } else {
             self.cursor_radius.min(0.16 * points)
         }

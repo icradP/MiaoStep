@@ -170,19 +170,16 @@ impl Solo {
             points,
             board,
             cfg,
+            r,
             ..
         } = tick;
         self.start = ground;
         self.mark = b.pos;
-        // A ball behind the cat looks smaller during the run-up. At
-        // contact both share a floor depth. Aim for its radius there,
-        // without dragging the endpoint as perspective changes in flight.
-        let r = b.rest_radius(points);
         let center = floor(b.pos, r);
         let approach = (center - ground).normalize_or_zero();
         let yaw = bearing(approach);
         let paws = b.pos + pin_placement(yaw, r, points).0;
-        let front = Tick { r, ..tick }.stand(board, b.pos, approach);
+        let front = tick.stand(board, b.pos, approach);
         self.impact = rig.grip(r, points);
         let target = match self.impact {
             Landing::Pin => paws,

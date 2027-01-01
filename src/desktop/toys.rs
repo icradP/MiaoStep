@@ -120,10 +120,6 @@ pub(crate) struct Toy {
     pub(super) radius: f32,
 }
 impl Toy {
-    fn rest_radius(&self, n: f32) -> f32 {
-        n * self.model.size / 200.
-    }
-
     pub(crate) fn contains(&self, p: Vec2) -> bool {
         let (center, radius) = self.circle();
         (p - center).length_squared() <= radius * radius
@@ -603,7 +599,7 @@ impl World {
         }
         while self.balls.len() < count {
             let model = self.design(cfg, self.balls.len());
-            let radius = i.points * model.size / 200.;
+            let radius = model.radius(i.points);
             let mut pos = ground;
             for k in 0..18 {
                 let a = self.next() * std::f32::consts::TAU;
@@ -859,16 +855,9 @@ impl World {
         let mut before = [Vec2::ZERO; 24];
         for (out, b) in before.iter_mut().zip(&mut self.balls) {
             *out = b.pos;
-            let nominal = b.rest_radius(i.points);
-            let depth =
-                (b.pos.y + nominal * crate::motion::GROUND_HEIGHT - ground.y) / i.points.max(1.);
-            let projected = nominal * (1. - 0.15 * smooth(-depth / 0.68));
-            let delta = projected - b.radius;
-            b.radius += if delta.abs() < 0.01 {
-                delta
-            } else {
-                delta * (1. - (-12. * dt).exp())
-            };
+            // Depth affects occlusion only. Physics, paws and rasterization
+            // share the same radius even as the cat walks past the toy.
+            b.radius = b.model.radius(i.points);
         }
         self.protected = self
             .protected
@@ -1478,6 +1467,54 @@ mod tests {
             100,
         );
         assert!(canvas == p.pixels);
+    }
+
+    #[test]
+    fn toy_sizes_follow_each_setting_independently_of_cat_depth() {
+        use crate::yarn::ToySlot;
+        let mut cfg = Settings {
+            toy_count: 2,
+            toy_mixed: false,
+            toy_autoplay: false,
+            toy_slots: vec![
+                ToySlot {
+                    style: Style::Yarn,
+                    size: 18.,
+                },
+                ToySlot {
+                    style: Style::Tennis,
+                    size: 35.,
+                },
+            ],
+            ..config()
+        };
+        let input = Input {
+            points: 123.,
+            scale: 2.,
+            ..scene()
+        };
+        for follow in [false, true] {
+            cfg.follow_enabled = follow;
+            cfg.toy_slots[0].size = 18.;
+            let mut w = world(&cfg);
+            w.balls[0].pos = vec2(240., 320.);
+            w.balls[1].pos = vec2(680., 320.);
+            let mut sides = None;
+            for y in [100., 320., 570., 440., 100.] {
+                w.update(&cfg, input, vec2(460., y), 0.);
+                for (b, slot) in w.balls.iter().zip(&cfg.toy_slots) {
+                    assert_eq!(b.radius, input.points * slot.size / 200.);
+                }
+                let sizes = [w.balls[0].size, w.balls[1].size];
+                assert_eq!(*sides.get_or_insert(sizes), sizes);
+            }
+            cfg.toy_slots[0].size = 25.;
+            w.sync(&cfg);
+            w.update(&cfg, input, vec2(460., 570.), 0.);
+            assert_eq!(w.balls[0].radius, input.points * 25. / 200.);
+            assert!(w.balls[0].size > sides.unwrap()[0]);
+            assert_eq!(w.balls[1].size, sides.unwrap()[1]);
+        }
     }
 
     #[test]

@@ -1435,9 +1435,8 @@ impl Pet {
         show: bool,
         below: Option<HWND>,
     ) -> Result<(), String> {
-        // Perspective changes a ball's projected diameter by a few
-        // pixels per frame. Reuse the DC and bitmap through those changes,
-        // but let a large size reduction release the old backing store.
+        // Reuse the DC and bitmap through gradual canvas size changes,
+        // but release excess backing storage after a large reduction.
         let capacity = self.canvas.n;
         if n > capacity || n * 2 < capacity {
             let gradual = n > capacity && n - capacity < capacity / 4;
