@@ -146,11 +146,14 @@ impl World {
             out.next = Some(Phase::Next);
             return;
         }
+        // Perspective changes r as the cat moves. A stationary ball near
+        // a wall must not switch between circling and hooking on each step.
+        let radius = b.rest_radius(points);
         let home = scoop.map_or_else(
-            || board.limit(b.pos, points * 0.63 + r),
+            || board.limit(b.pos, points * 0.63 + radius),
             |(_, pull)| b.pos + pull,
         );
-        let hook = (home - b.pos).length() > r * 0.22;
+        let hook = scoop.is_some() || (home - b.pos).length() > radius * 0.22;
         let toward = (self.destination - b.pos).normalize_or_zero();
         if toward != Vec2::ZERO {
             self.dir = toward;
@@ -160,7 +163,7 @@ impl World {
             stand
         } else if hook {
             board.stance(
-                b.pos + (home - b.pos).normalize_or_zero() * (r + 0.13 * points),
+                b.pos + (home - b.pos).normalize_or_zero() * (radius + 0.13 * points),
                 points,
             )
         } else {

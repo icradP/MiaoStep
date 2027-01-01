@@ -141,6 +141,57 @@ fn a_ball_outside_paw_range_is_never_pulled_through_chalk() {
     }
 }
 
+#[test]
+fn perspective_cannot_flip_the_edge_decision_during_approach() {
+    // At this distance the projected radius changes sides of the hook
+    // threshold as the cat steps forward and back. The ball stays still.
+    for (hz, y, expected_hooks) in [
+        (60, 86.05, 1),
+        (30, 86.05, 1),
+        (120, 86.05, 1),
+        (60, 86.2, 0),
+    ] {
+        let ball = vec2(707., y);
+        let mut p = player();
+        let input = Input {
+            points: 123.,
+            dt: 1. / hz as f32,
+            ..scene()
+        };
+        p.scene.motion.settings.toy_size = 18.;
+        p.sync_tracking();
+        let w = &mut p.toys;
+        w.balls[0].pos = ball;
+        w.balls[0].radius = w.balls[0].rest_radius(input.points);
+        w.solo.game = Some(Game::Push);
+        w.mind.plan = PlayPlan::Playing;
+        w.behavior.chase = Some(behavior::Chase::Run);
+        w.destination = ball - vec2(input.points, 0.);
+        w.yaw = 2.8;
+        w.enter(Phase::Approach);
+        p.last_ground = Some(ball + vec2(11., 23.));
+        let mut hooks = 0;
+        for _ in 0..hz * 6 {
+            let before = p.toys.phase;
+            let last = p.last_ground.unwrap();
+            p.sample(input);
+            let w = &p.toys;
+            assert!(
+                (p.last_ground.unwrap() - last).length() <= input.points * input.dt * 4.55 + 0.01
+            );
+            if before != Phase::Hook && w.phase == Phase::Hook {
+                hooks += 1;
+            }
+            if w.phase == Phase::Carry {
+                break;
+            }
+        }
+        assert_eq!(p.toys.phase, Phase::Carry, "{hz} Hz, {hooks} hooks");
+        assert_eq!(hooks, expected_hooks);
+        assert_eq!(p.toys.balls[0].pos.y > ball.y, expected_hooks != 0);
+    }
+}
+
 fn pushing(inertia: f32) -> Pet {
     let mut p = player();
     let s = &mut p.scene.motion.settings;
